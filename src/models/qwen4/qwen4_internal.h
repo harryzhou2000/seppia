@@ -291,6 +291,12 @@ struct State {
     cuda::Event fork_event;
     cuda::Event join_event;
 
+    cuda::ReadOnlyRegistration ple_mapping;
+    kernels_q4::TreePleView ple_view{};
+    cuda::DeviceBuffer ple_cache;
+    std::array<uint32_t, 16> ple_hits{};
+    uint64_t ple_lookups = 0;
+    uint64_t ple_validated = 0;
     cuda::OwnedStream ple_copy_stream;
     cuda::Event ple_ready_event;
     cuda::Event ple_consumed_event;
@@ -427,6 +433,7 @@ class Qwen4Runtime final : public ModelRuntime {
                               CancelToken cancel);
     void clear_graphs();
     void report_graphs();
+    void prepare_tree_ple();
     void cache_fp8_rows();
     nn::Linear make_linear(const weights::Dense& w) const noexcept;
     nn::LmHead make_lm_head() const noexcept;

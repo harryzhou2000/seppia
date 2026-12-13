@@ -157,6 +157,13 @@ Options options_from_env(Options base) {
         else throw std::invalid_argument("SEPPIA_QWEN4_TREE must be off, treeconv or fulltree");
     }
     if (tree.enabled()) {
+        const auto ple = env::str("SEPPIA_TREE_PLE");
+        if (ple == "host") tree.ple = draft::TreePle::host;
+        else if (ple == "shadow") tree.ple = draft::TreePle::shadow;
+        else if (ple == "mapped") tree.ple = draft::TreePle::mapped;
+        else if (ple == "cached") tree.ple = draft::TreePle::cached;
+        else if (!ple.empty())
+            throw std::invalid_argument("SEPPIA_TREE_PLE must be host, shadow, mapped or cached");
         const auto choice = env::str("SEPPIA_TREE_DECISION");
         if (choice == "host") tree.decision = draft::TreeDecision::host;
         else if (choice == "shadow") tree.decision = draft::TreeDecision::shadow;

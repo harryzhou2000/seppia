@@ -50,6 +50,10 @@ class PleHostTable {
 
     bool load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle);
 
+    const std::byte* contiguous_data() const noexcept {
+        return shards_.size() == 1 && shards_[0].row_begin == 0 &&
+               shards_[0].row_count == total_rows_ ? shards_[0].data : nullptr;
+    }
     bool loaded() const noexcept { return !shards_.empty(); }
     const PleParams& params() const noexcept { return params_; }
     weights::Storage storage() const noexcept { return storage_; }

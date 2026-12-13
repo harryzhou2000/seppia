@@ -404,6 +404,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen4/tree_decode.cpp
     src/models/qwen4/kernels/gdn_panel.cu
     src/models/qwen4/kernels/tree_decision.cu
+    src/models/qwen4/kernels/tree_ple.cu
     src/models/qwen4/vision.cpp
     src/models/qwen4/kernels/vision/vision.cu
   )

@@ -517,6 +517,18 @@ void Qwen4Runtime::stage_ple_async(std::span<const int32_t> tokens,
     SEPPIA_CHECK(n_tokens <= state_->ple_max_stage_tokens,
                  "qwen4: PLE token chunk exceeds staging capacity");
     const std::size_t n_rows = static_cast<std::size_t>(n_tokens) * pp.n_heads;
+    const bool mapped = tree && state_->ple_view.table;
+    if (mapped) {
+        auto& view = state_->ple_view;
+        const auto n = prev_tokens.size();
+        view.prior[0] = n ? prev_tokens[n - 1] : view.eos;
+        view.prior[1] = n >= 2 ? prev_tokens[n - 2] : view.eos;
+        kernels_q4::gather_tree_ple(view, state_->dev_tokens, state_->paths(), n_tokens,
+                                    state_->ple_dev_raw.data(), stream_.get());
+        state_->ple_dev_in_use = false;
+        state_->ple_lookups += n_rows;
+        if (cfg_.tree.ple != draft::TreePle::shadow) return;
+    }
     state_->ple_row_ids.resize(n_rows);
     if (tree) {
         std::array<int32_t, 16> history{};
@@ -545,6 +557,16 @@ void Qwen4Runtime::stage_ple_async(std::span<const int32_t> tokens,
     std::byte* host_dst = state_->ple_host_ring[slot].data();
     weights_->ple_table.gather_rows_raw(state_->ple_row_ids, host_dst);
 
+    if (mapped) {
+        std::array<std::byte, 8 * 16 * 72> actual{};
+        const auto bytes = n_rows * state_->ple_row_bytes;
+        CUDA_CHECK(cudaMemcpyAsync(actual.data(), state_->ple_dev_raw.data(), bytes,
+                                   cudaMemcpyDeviceToHost, stream_.get()));
+        cuda::sync_download(stream_.get());
+        SEPPIA_CHECK(std::memcmp(actual.data(), host_dst, bytes) == 0, "PLE gather mismatch");
+        state_->ple_validated += n_rows;
+        return;
+    }
     if (tree) {
         // The next target graph reads this staging buffer on the same stream.
         state_->ple_dev_in_use = false;

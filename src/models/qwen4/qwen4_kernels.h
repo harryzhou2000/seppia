@@ -136,6 +136,24 @@ void save_delta(WideDelta* dst, const __nv_bfloat16* raw, int stride,
                 int rows, cudaStream_t stream);
 void restore_history(const WideTape* tape, const WideHistory& dest, cudaStream_t stream);
 
+struct TreePleView {
+    static constexpr int slots = 4096;
+    static constexpr int words = 18;
+    static constexpr int heads = 16;
+    static constexpr std::size_t cache_bytes =
+        sizeof(uint32_t) * heads * (1 + slots * (1 + words));
+    const uint32_t* table = nullptr;
+    uint32_t* cache = nullptr;
+    uint64_t multipliers[3]{};
+    uint32_t sizes[heads]{};
+    uint32_t offsets[heads]{};
+    int eos = 0;
+    int prior[2]{};
+};
+
+void gather_tree_ple(const TreePleView& view, const int32_t* tokens, const uint32_t* paths,
+                     int count, void* output, cudaStream_t stream);
+
 struct TreeLimits {
     int32_t stops[8]{};
     int stop_count = 0;

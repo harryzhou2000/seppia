@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -192,6 +193,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                      state_->num_gdn == 30 && state_->num_full == 10 && state_->has_ple,
                      "Qwen4 trees require 35B-A3B with host PLE, speculation and FP8 KV");
         weights_->ple_table.wait_prefault();
+        if (cfg_.tree.ple != draft::TreePle::host) prepare_tree_ple();
         log::info(cfg_.tree.mode == draft::TreeMode::treeconv ?
                   "qwen4 tree=treeconv" : "qwen4 tree=fulltree");
     }
@@ -221,6 +223,47 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     }
 }
 
+void Qwen4Runtime::prepare_tree_ple() {
+    const auto& table = weights_->ple_table;
+    const auto& pp = table.params();
+    const auto* data = table.contiguous_data();
+    const auto bytes = table.row_bytes() * table.total_rows();
+    auto& view = state_->ple_view;
+    if (!data || reinterpret_cast<std::uintptr_t>(data) % 4 ||
+        table.storage() != weights::Storage::iq4_nl || table.row_bytes() != 72 ||
+        pp.ngram_size != 3 || pp.n_heads != 16 || pp.heads_per_ngram != 8) {
+        perf::state().note("tree_ple_host", "requires one contiguous IQ4_NL Engram tensor");
+        return;
+    }
+    for (int h = 0; h < 16; ++h) {
+        const auto size = pp.head_vocab_sizes[h];
+        const auto start = pp.head_offsets[h];
+        SEPPIA_CHECK(size && static_cast<uint64_t>(start) + size <= table.total_rows(),
+                     "PLE head extends beyond mapped rows");
+        view.sizes[h] = size;
+        view.offsets[h] = start;
+    }
+    std::copy_n(pp.multipliers.begin(), 3, view.multipliers);
+    view.eos = pp.eos_token_id;
+    std::string error;
+    constexpr std::size_t headroom = std::size_t{4} << 30;
+    const auto begin = std::chrono::steady_clock::now();
+    if (!state_->ple_mapping.try_register(data, bytes, headroom, error)) {
+        perf::state().note("tree_ple_host", error.c_str());
+        return;
+    }
+    view.table = static_cast<const uint32_t*>(state_->ple_mapping.device_ptr());
+    if (cfg_.tree.ple == draft::TreePle::cached || cfg_.tree.ple == draft::TreePle::shadow) {
+        state_->ple_cache = cuda::DeviceBuffer(kernels_q4::TreePleView::cache_bytes);
+        state_->ple_cache.zero_async(stream_.get());
+        view.cache = static_cast<uint32_t*>(state_->ple_cache.data());
+    }
+    const auto ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - begin).count();
+    std::fprintf(stderr, "[tree-ple] registered=%zu cache=%zu setup_ms=%.3f\n",
+                 state_->ple_mapping.bytes(), state_->ple_cache.bytes(), ms);
+}
+
 void Qwen4Runtime::clear_graphs() {
     if (cfg_.tree.enabled() && state_) {
         for (const auto& entry : graphs_.entries) {
@@ -232,6 +275,21 @@ void Qwen4Runtime::clear_graphs() {
 }
 
 void Qwen4Runtime::report_graphs() {
+    if (state_->ple_lookups) {
+        unsigned hits = 0;
+        if (state_->ple_view.cache) {
+            auto& counts = state_->ple_hits;
+            CUDA_CHECK(cudaMemcpyAsync(counts.data(), state_->ple_view.cache, sizeof(counts),
+                                       cudaMemcpyDeviceToHost, stream_.get()));
+            cuda::sync_download(stream_.get());
+            for (const auto count : counts) hits += count;
+            CUDA_CHECK(cudaMemsetAsync(state_->ple_view.cache, 0, sizeof(counts), stream_.get()));
+        }
+        std::fprintf(stderr, "[tree-ple] rows=%llu checked=%llu hits=%u\n",
+                     static_cast<unsigned long long>(state_->ple_lookups),
+                     static_cast<unsigned long long>(state_->ple_validated), hits);
+        state_->ple_lookups = state_->ple_validated = 0;
+    }
     for (int snap = 0; snap < 2; ++snap) {
         for (int sparse = 0; sparse < 2; ++sparse) {
             for (int row = 0; row < k_max_decode_m; ++row) {

@@ -43,7 +43,10 @@ enum class TreeMode : uint8_t { off, treeconv, fulltree };
 
 enum class TreeDecision : uint8_t { host, shadow, device };
 
+enum class TreePle : uint8_t { host, shadow, mapped, cached };
+
 struct TreeOptions {
+    TreePle ple = TreePle::host;
     TreeDecision decision = TreeDecision::host;
     TreeMode mode = TreeMode::off;
     bool pack_fp8 = true;
