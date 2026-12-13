@@ -49,7 +49,7 @@ void conv1d_silu_strided(const __nv_bfloat16* x, int x_row_stride, const float* 
                          const float* state_in, float* state_out, __nv_bfloat16* out, int tokens,
                          int channels, int conv_k, cudaStream_t stream,
                          float* state_snapshots = nullptr, int commit_tokens = -1,
-                         int snap_tokens = -1);
+                         int snap_tokens = -1, const uint32_t* paths = nullptr);
 
 void compute_gates(const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
                    const float* dt_bias, int tokens, int v_heads, float* g_out, float* beta_out,
@@ -134,7 +134,8 @@ bool recurrent_step_fused_norm_gated_q8(
     float* state_out, const __nv_bfloat16* z, int z_stride, const float* norm_w,
     __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters, int tokens,
     cudaStream_t stream, __half* state_snapshots = nullptr, int commit_tokens = -1,
-    int snap_tokens = -1, int ba_stride = 0);
+    int snap_tokens = -1, int ba_stride = 0,
+    const uint32_t* paths = nullptr, float* branches = nullptr);
 
 [[nodiscard]] std::size_t prefill_workspace_bytes(const Shape& shape, int tokens) noexcept;
 

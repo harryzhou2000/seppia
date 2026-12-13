@@ -73,7 +73,7 @@ __global__ void __launch_bounds__(k_decode_threads)
 conv1d_decode_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
                      const WeightT* __restrict__ weight, const float* state_in, float* state_out,
                      __nv_bfloat16* __restrict__ out, float* __restrict__ state_snapshots,
-                     int tokens, int channels, int eff_commit, int eff_snap) {
+                     int tokens, int channels, int eff_commit, int eff_snap, const uint32_t* paths) {
     const int c = static_cast<int>(blockIdx.x) * k_decode_threads + static_cast<int>(threadIdx.x);
     if (c >= channels) return;
 
@@ -90,6 +90,15 @@ conv1d_decode_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
     }
 
     for (int t = 0; t < tokens; ++t) {
+        if (paths && t > 0) {
+            const int parent = (paths[t] >> 27) & 7;
+            if (parent != t - 1) {
+#pragma unroll
+                for (int j = 0; j < k_conv - 1; ++j) {
+                    hist[j] = state_snapshots[(parent * (k_conv - 1) + j) * channels + c];
+                }
+            }
+        }
         const std::size_t x_idx = static_cast<std::size_t>(t) * x_row_stride + c;
         const std::size_t out_idx = static_cast<std::size_t>(t) * channels + c;
         const float xt = __bfloat162float(x[x_idx]);
@@ -205,11 +214,59 @@ conv1d_state_epilogue_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stri
     }
 }
 
+// One CTA owns every history and tree row for the same 32 channels.
+// The block barrier must precede row 7's in-place state update.
+template<bool Audit, class WeightT>
+__global__ void __launch_bounds__(256)
+branch_conv_kernel(const __nv_bfloat16* __restrict__ x, int stride,
+                   const WeightT* __restrict__ weight, const float* state_in, float* state_out,
+                   __nv_bfloat16* __restrict__ y, float* __restrict__ snapshots,
+                   const uint32_t* __restrict__ paths) {
+    constexpr int channels = 8192;
+    const int lane = threadIdx.x & 31, t = threadIdx.x >> 5;
+    const int col = blockIdx.x * 32 + lane;
+    const uint32_t path = paths[t];
+    const int depth = (path >> 24) & 7;
+    __shared__ float window[11][32];
+    const float current = __bfloat162float(x[t*stride + col]);
+    float w[4];
+    load_weights<WeightT,4>(weight, col, w);
+    if (t < 3) window[t][lane] = state_in[t*channels + col];
+    window[t+3][lane] = current;
+    __syncthreads();
+    float history[3];
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int d = depth + i - 3;
+        const int source = d < 0 ? 3 + d : 3 + int((path >> (3*d)) & 7);
+        history[i] = window[source][lane];
+    }
+    float acc = w[0] * history[0];
+    acc = fmaf(w[1], history[1], acc);
+    acc = fmaf(w[2], history[2], acc);
+    acc = fmaf(w[3], current, acc);
+    const auto result = __float2bfloat16_rn(silu_f32(acc));
+    float* dst = t == 7 ? state_out : snapshots + t*3*channels;
+    if constexpr (Audit) {
+        if (__bfloat16_as_ushort(result) != __bfloat16_as_ushort(y[t*channels+col]) ||
+            __float_as_uint(history[1]) != __float_as_uint(dst[col]) ||
+            __float_as_uint(history[2]) != __float_as_uint(dst[channels+col]) ||
+            __float_as_uint(current) != __float_as_uint(dst[2*channels+col])) {
+            asm volatile("trap;");
+        }
+    } else {
+        y[t*channels + col] = result;
+        dst[col] = history[1];
+        dst[channels+col] = history[2];
+        dst[2*channels+col] = current;
+    }
+}
+
 template <class WeightT, int k_conv>
 void launch_conv1d_k(const __nv_bfloat16* x, int x_row_stride, const WeightT* weight,
                      const float* state_in, float* state_out, __nv_bfloat16* out, int tokens,
                      int channels, cudaStream_t stream, float* state_snapshots, int eff_commit,
-                     int eff_snap) {
+                     int eff_snap, const uint32_t* paths) {
     if (tokens == 1 && state_snapshots == nullptr && eff_commit == 1 && state_in != nullptr &&
         state_out != nullptr && out != nullptr) {
         const int grid_c = math::ceil_div(channels, k_decode_threads);
@@ -219,11 +276,20 @@ void launch_conv1d_k(const __nv_bfloat16* x, int x_row_stride, const WeightT* we
         return;
     }
 
+    if constexpr (k_conv == 4) {
+        if (paths && tokens == 8 && channels == 8192 && eff_commit == 8 && eff_snap == 7 &&
+            state_in && state_out && out && state_snapshots) {
+            branch_conv_kernel<false><<<256,256,0,stream>>>(x, x_row_stride, weight, state_in, state_out,
+                                                           out, state_snapshots, paths);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     if (tokens <= k_decode_max_tokens || state_snapshots != nullptr || out == nullptr) {
         const int grid_c = math::ceil_div(channels, k_decode_threads);
         conv1d_decode_kernel<WeightT, k_conv><<<grid_c, k_decode_threads, 0, stream>>>(
             x, x_row_stride, weight, state_in, state_out, out, state_snapshots, tokens, channels,
-            eff_commit, eff_snap);
+            eff_commit, eff_snap, paths);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -246,7 +312,7 @@ template <class WeightT>
 void launch_conv1d(const __nv_bfloat16* x, int x_row_stride, const WeightT* weight,
                    const float* state_in, float* state_out, __nv_bfloat16* out, int tokens,
                    int channels, int conv_k, cudaStream_t stream, float* state_snapshots,
-                   int commit_tokens, int snap_tokens) {
+                   int commit_tokens, int snap_tokens, const uint32_t* paths = nullptr) {
     SEPPIA_CHECK(tokens >= 0 && channels > 0 && x_row_stride >= channels,
                  "gdn::conv1d_silu: invalid tokens, channels, or stride");
     SEPPIA_CHECK(conv_k >= 2 && conv_k <= 4, "gdn::conv1d_silu: conv_k must be in [2, 4]");
@@ -259,15 +325,15 @@ void launch_conv1d(const __nv_bfloat16* x, int x_row_stride, const WeightT* weig
     switch (conv_k) {
         case 2:
             launch_conv1d_k<WeightT, 2>(x, x_row_stride, weight, state_in, state_out, out, tokens,
-                                        channels, stream, state_snapshots, eff_commit, eff_snap);
+                                        channels, stream, state_snapshots, eff_commit, eff_snap, paths);
             break;
         case 3:
             launch_conv1d_k<WeightT, 3>(x, x_row_stride, weight, state_in, state_out, out, tokens,
-                                        channels, stream, state_snapshots, eff_commit, eff_snap);
+                                        channels, stream, state_snapshots, eff_commit, eff_snap, paths);
             break;
         case 4:
             launch_conv1d_k<WeightT, 4>(x, x_row_stride, weight, state_in, state_out, out, tokens,
-                                        channels, stream, state_snapshots, eff_commit, eff_snap);
+                                        channels, stream, state_snapshots, eff_commit, eff_snap, paths);
             break;
     }
 }
@@ -291,9 +357,9 @@ void conv1d_silu(const __nv_bfloat16* x, const __nv_bfloat16* weight, const floa
 void conv1d_silu_strided(const __nv_bfloat16* x, int x_row_stride, const float* weight,
                          const float* state_in, float* state_out, __nv_bfloat16* out, int tokens,
                          int channels, int conv_k, cudaStream_t stream, float* state_snapshots,
-                         int commit_tokens, int snap_tokens) {
+                         int commit_tokens, int snap_tokens, const uint32_t* paths) {
     launch_conv1d<float>(x, x_row_stride, weight, state_in, state_out, out, tokens, channels,
-                         conv_k, stream, state_snapshots, commit_tokens, snap_tokens);
+                         conv_k, stream, state_snapshots, commit_tokens, snap_tokens, paths);
 }
 
 }  // namespace seppia::kernels::gdn

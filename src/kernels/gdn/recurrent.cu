@@ -297,7 +297,7 @@ recurrent_step_norm_gated_128_q8_kernel(
     const __nv_bfloat16* __restrict__ z, int z_stride, const float* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
     int32_t* __restrict__ head_counters, int k_heads, int v_heads, int v_per_k, int tokens,
-    float eps, int eff_commit, int eff_snap) {
+    float eps, int eff_commit, int eff_snap, const uint32_t* paths, float* branches) {
     using V = VecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -321,8 +321,14 @@ recurrent_step_norm_gated_128_q8_kernel(
                              static_cast<std::size_t>(i0);
     const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
 
-    Vec s0 = state_in ? V::template load_state<float>(state_in + off0) : V::zero();
-    Vec s1 = state_in ? V::template load_state<float>(state_in + off1) : V::zero();
+
+    // Bit 31 of the root is sent only on a consecutive eight-row verification.
+    const bool held = paths && (paths[0] >> 31);
+    const auto* prev = held ? state_snapshots + 1 * 524288 : nullptr;
+    Vec s0 = held ? V::template load_state<__half>(prev + off0) :
+                      state_in ? V::template load_state<float>(state_in + off0) : V::zero();
+    Vec s1 = held ? V::template load_state<__half>(prev + off1) :
+                      state_in ? V::template load_state<float>(state_in + off1) : V::zero();
     if (eff_commit == 0 && state_out) {
         V::template store_state<float>(state_out + off0, s0);
         V::template store_state<float>(state_out + off1, s1);
@@ -331,7 +337,27 @@ recurrent_step_norm_gated_128_q8_kernel(
     const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
     const float dt_b = dt_bias[h];
 
+    const bool compact = paths && tokens == 8 && v_heads == 32 &&
+                         state_snapshots && eff_snap == 7 && eff_commit == tokens;
+    unsigned stashed = 0;
+    // No other lane ever reads this lane's values.
+    __shared__ Vec cache[2][2][k_threads];
     for (int t = 0; t < tokens; ++t) {
+        // Each lane always owns the same two vectors. Only nonadjacent
+        // children need their parent stashed. Never round an internal edge.
+        const unsigned path = paths ? paths[t] : 0;
+        const int parent = (path >> 27) & 7;
+        if (paths && t && parent != t - 1) {
+            const int slot = __popc(stashed & ((1u << parent) - 1u));
+            if (slot < 2) {
+                s0 = cache[slot][0][threadIdx.x];
+                s1 = cache[slot][1][threadIdx.x];
+            } else {
+            const auto base = static_cast<std::size_t>(parent) * state_layer_stride;
+            s0 = V::template load_state<float>(branches + base + off0);
+            s1 = V::template load_state<float>(branches + base + off1);
+            }
+        }
         Vec qv = V::load_bf16(q + static_cast<std::size_t>(t) * q_stride +
                               static_cast<std::size_t>(hk) * k_head_dim + i0);
         Vec kv = V::load_bf16(k + static_cast<std::size_t>(t) * k_stride +
@@ -366,7 +392,31 @@ recurrent_step_norm_gated_128_q8_kernel(
             detail::store_out_pair<__nv_bfloat16>(out + row_base + j0, o0, o1);
         }
 
-        if (state_snapshots && t < eff_snap) {
+        if (path & (1u << 30)) {
+            const int slot = __popc(stashed);
+            stashed |= 1u << t;
+            if (slot < 2) {
+                cache[slot][0][threadIdx.x] = s0;
+                cache[slot][1][threadIdx.x] = s1;
+            } else {
+            const auto base = static_cast<std::size_t>(t) * state_layer_stride;
+            V::template store_state<float>(branches + base + off0, s0);
+            V::template store_state<float>(branches + base + off1, s1);
+            }
+        }
+        if (compact) {
+            // Save the operands already computed by the normal forward pass.
+            // Block y=0 owns the key and decay, every warp owns two deltas.
+            float* const update = reinterpret_cast<float*>(state_snapshots) +
+                                  0 + (t * 32 + h) * 260;
+            if (blockIdx.y == 0 && wid == 0) {
+                *reinterpret_cast<float4*>(update + i0) = kv;
+                if (!lane) update[256] = decay;
+            }
+            if (!lane) *reinterpret_cast<float2*>(update + 128 + j0) =
+                make_float2(delta0, delta1);
+        }
+        if (!compact && state_snapshots && t < eff_snap) {
             const std::size_t snap_base = static_cast<std::size_t>(t) * state_layer_stride;
             V::template store_state<__half>(state_snapshots + snap_base + off0, s0);
             V::template store_state<__half>(state_snapshots + snap_base + off1, s1);
@@ -398,7 +448,179 @@ recurrent_step_norm_gated_128_q8_kernel(
         }
     }
 
-    if (eff_commit == tokens && state_out) {
+    if (!compact && eff_commit == tokens && state_out) {
+        V::template store_state<float>(state_out + off0, s0);
+        V::template store_state<float>(state_out + off1, s1);
+    }
+}
+
+template <bool k_tiled_heads>
+__global__ void __launch_bounds__(k_threads, 6)
+branch_eight_kernel(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v, int q_stride, int k_stride, int v_stride,
+    const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
+    const float* __restrict__ a_log, const float* __restrict__ dt_bias, bool a_is_neg_exp,
+    int gate_stride, const float* state_in, float* state_out, __half* __restrict__ state_snapshots,
+    const __nv_bfloat16* __restrict__ z, int z_stride, const float* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
+    int32_t* __restrict__ head_counters, int k_heads, int v_heads, int v_per_k, int tokens,
+    float eps, int eff_commit, int eff_snap, const uint32_t* paths, float* branches) {
+    tokens = 8;
+    v_heads = 32;
+    eff_snap = 7;
+    eff_commit = 8;
+    using V = VecTraits<128>;
+    using Vec = typename V::Vec;
+    constexpr int k_head_dim = 128;
+    constexpr int k_elems = V::k_elems;
+    const float inv_sqrt_d = rsqrtf(static_cast<float>(k_head_dim));
+
+    __shared__ int s_is_last;
+
+    const int h = static_cast<int>(blockIdx.x);
+    const int hk = detail::key_head_of<k_tiled_heads>(h, k_heads, v_per_k);
+    const int wid = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int j0 = static_cast<int>(blockIdx.y) * k_cta_rows + wid * k_rows_per_warp;
+    const int i0 = lane * k_elems;
+
+    const std::size_t state_head_stride =
+        static_cast<std::size_t>(k_head_dim) * static_cast<std::size_t>(k_head_dim);
+    const std::size_t state_layer_stride = static_cast<std::size_t>(v_heads) * state_head_stride;
+    const std::size_t off0 = static_cast<std::size_t>(h) * state_head_stride +
+                             static_cast<std::size_t>(j0) * k_head_dim +
+                             static_cast<std::size_t>(i0);
+    const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
+
+
+    // Bit 31 of the root is sent only on a consecutive eight-row verification.
+    const bool held = paths && (paths[0] >> 31);
+    const auto* prev = held ? state_snapshots + 1 * 524288 : nullptr;
+    Vec s0 = held ? V::template load_state<__half>(prev + off0) :
+                      state_in ? V::template load_state<float>(state_in + off0) : V::zero();
+    Vec s1 = held ? V::template load_state<__half>(prev + off1) :
+                      state_in ? V::template load_state<float>(state_in + off1) : V::zero();
+    if (eff_commit == 0 && state_out) {
+        V::template store_state<float>(state_out + off0, s0);
+        V::template store_state<float>(state_out + off1, s1);
+    }
+
+    const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
+    const float dt_b = dt_bias[h];
+
+    constexpr bool compact = true;
+    unsigned stashed = 0;
+    // No other lane ever reads this lane's values.
+    __shared__ Vec cache[2][2][k_threads];
+#pragma unroll 8
+    for (int t = 0; t < tokens; ++t) {
+        // Each lane always owns the same two vectors. Only nonadjacent
+        // children need their parent stashed. Never round an internal edge.
+        const unsigned path = paths[t];
+        const int parent = (path >> 27) & 7;
+        if (t && parent != t - 1) {
+            const int slot = __popc(stashed & ((1u << parent) - 1u));
+            if (slot < 2) {
+                s0 = cache[slot][0][threadIdx.x];
+                s1 = cache[slot][1][threadIdx.x];
+            } else {
+            const auto base = static_cast<std::size_t>(parent) * state_layer_stride;
+            s0 = V::template load_state<float>(branches + base + off0);
+            s1 = V::template load_state<float>(branches + base + off1);
+            }
+        }
+        Vec qv = V::load_bf16(q + static_cast<std::size_t>(t) * q_stride +
+                              static_cast<std::size_t>(hk) * k_head_dim + i0);
+        Vec kv = V::load_bf16(k + static_cast<std::size_t>(t) * k_stride +
+                              static_cast<std::size_t>(hk) * k_head_dim + i0);
+        const float qinv = rsqrtf(warp_reduce_sum(V::dot(qv, qv)) + eps) * inv_sqrt_d;
+        const float kinv = rsqrtf(warp_reduce_sum(V::dot(kv, kv)) + eps);
+        qv = V::scale(qv, qinv);
+        kv = V::scale(kv, kinv);
+
+        const std::size_t gh = static_cast<std::size_t>(t) * gate_stride + h;
+        const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[gh]) + dt_b);
+        const float decay = expf(g_val);
+        const float beta_t = sigmoid_f32(__bfloat162float(b[gh]));
+
+        s0 = V::scale(s0, decay);
+        s1 = V::scale(s1, decay);
+        const float kv_mem0 = warp_reduce_sum(V::dot(s0, kv));
+        const float kv_mem1 = warp_reduce_sum(V::dot(s1, kv));
+        const std::size_t v_base =
+            static_cast<std::size_t>(t) * v_stride + static_cast<std::size_t>(h) * k_head_dim + j0;
+        const float2 vf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(v + v_base));
+        const float delta0 = (vf.x - kv_mem0) * beta_t;
+        const float delta1 = (vf.y - kv_mem1) * beta_t;
+        s0 = V::fma(kv, delta0, s0);
+        s1 = V::fma(kv, delta1, s1);
+
+        const float o0 = warp_reduce_sum(V::dot(s0, qv));
+        const float o1 = warp_reduce_sum(V::dot(s1, qv));
+        const int row = t * v_heads + h;
+        const std::size_t row_base = static_cast<std::size_t>(row) * k_head_dim;
+        if (lane == 0) {
+            detail::store_out_pair<__nv_bfloat16>(out + row_base + j0, o0, o1);
+        }
+
+        if (path & (1u << 30)) {
+            const int slot = __popc(stashed);
+            stashed |= 1u << t;
+            if (slot < 2) {
+                cache[slot][0][threadIdx.x] = s0;
+                cache[slot][1][threadIdx.x] = s1;
+            } else {
+            const auto base = static_cast<std::size_t>(t) * state_layer_stride;
+            V::template store_state<float>(branches + base + off0, s0);
+            V::template store_state<float>(branches + base + off1, s1);
+            }
+        }
+        if (compact) {
+            // Save the operands already computed by the normal forward pass.
+            // Block y=0 owns the key and decay, every warp owns two deltas.
+            float* const update = reinterpret_cast<float*>(state_snapshots) +
+                                  0 + (t * 32 + h) * 260;
+            if (blockIdx.y == 0 && wid == 0) {
+                *reinterpret_cast<float4*>(update + i0) = kv;
+                if (!lane) update[256] = decay;
+            }
+            if (!lane) *reinterpret_cast<float2*>(update + 128 + j0) =
+                make_float2(delta0, delta1);
+        }
+        if (!compact && state_snapshots && t < eff_snap) {
+            const std::size_t snap_base = static_cast<std::size_t>(t) * state_layer_stride;
+            V::template store_state<__half>(state_snapshots + snap_base + off0, s0);
+            V::template store_state<__half>(state_snapshots + snap_base + off1, s1);
+        }
+        if (t + 1 == eff_commit && eff_commit < tokens && state_out) {
+            V::template store_state<float>(state_out + off0, s0);
+            V::template store_state<float>(state_out + off1, s1);
+        }
+    }
+
+    // __threadfence flushes CTA out stores to L2 before last-CTA ld.global.cg norm reads them.
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        const int prev = atomicAdd(head_counters + h, 1);
+        s_is_last = (prev == static_cast<int>(gridDim.y) - 1) ? 1 : 0;
+    }
+    __syncthreads();
+
+    if (s_is_last) {
+        if (threadIdx.x == 0) head_counters[h] = 0;
+        for (int t = wid; t < tokens; t += k_warps) {
+            const int row = t * v_heads + h;
+            const std::size_t row_base = static_cast<std::size_t>(row) * k_head_dim;
+            const std::size_t z_off = static_cast<std::size_t>(t) * z_stride +
+                                      static_cast<std::size_t>(h) * k_head_dim;
+            detail::rms_norm_gated_128_warp<__nv_bfloat16, float, true, true>(
+                out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane);
+        }
+    }
+
+    if (!compact && eff_commit == tokens && state_out) {
         V::template store_state<float>(state_out + off0, s0);
         V::template store_state<float>(state_out + off1, s1);
     }
@@ -638,7 +860,7 @@ bool recurrent_step_fused_norm_gated_q8(
     float* state_out, const __nv_bfloat16* z, int z_stride, const float* norm_w,
     __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters, int tokens,
     cudaStream_t stream, __half* state_snapshots, int commit_tokens, int snap_tokens,
-    int ba_stride) {
+    int ba_stride, const uint32_t* paths, float* branches) {
     detail::validate_delta_shape(shape, q, k, v, q_stride, k_stride, v_stride, out, tokens);
     SEPPIA_CHECK(commit_tokens <= tokens,
                  "gdn::recurrent_step_fused_norm_gated_q8: commit_tokens exceeds tokens");
@@ -662,23 +884,39 @@ bool recurrent_step_fused_norm_gated_q8(
         const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
         const dim3 grid(static_cast<unsigned>(shape.v_heads),
                         static_cast<unsigned>(shape.head_dim / k_cta_rows));
+        if (paths && tokens == 8 && shape.v_heads == 32 &&
+            state_snapshots && eff_snap == 7 && eff_commit == tokens) {
         if (shape.head_map == HeadMap::tiled) {
+            branch_eight_kernel<true><<<grid, k_threads, 0, stream>>>(
+                q, k, v, q_stride, k_stride, v_stride, a, b, a_log, dt_bias, a_is_neg_exp,
+                gate_stride, state_in, state_out, state_snapshots, z, eff_z_stride, norm_w, out,
+                q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads,
+                shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps, eff_commit, eff_snap, paths, branches);
+        } else {
+            branch_eight_kernel<false><<<grid, k_threads, 0, stream>>>(
+                q, k, v, q_stride, k_stride, v_stride, a, b, a_log, dt_bias, a_is_neg_exp,
+                gate_stride, state_in, state_out, state_snapshots, z, eff_z_stride, norm_w, out,
+                q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads,
+                shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps, eff_commit, eff_snap, paths, branches);
+        }
+        } else if (shape.head_map == HeadMap::tiled) {
             recurrent_step_norm_gated_128_q8_kernel<true><<<grid, k_threads, 0, stream>>>(
                 q, k, v, q_stride, k_stride, v_stride, a, b, a_log, dt_bias, a_is_neg_exp,
                 gate_stride, state_in, state_out, state_snapshots, z, eff_z_stride, norm_w, out,
                 q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads,
-                shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps, eff_commit, eff_snap);
+                shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps, eff_commit, eff_snap, paths, branches);
         } else {
             recurrent_step_norm_gated_128_q8_kernel<false><<<grid, k_threads, 0, stream>>>(
                 q, k, v, q_stride, k_stride, v_stride, a, b, a_log, dt_bias, a_is_neg_exp,
                 gate_stride, state_in, state_out, state_snapshots, z, eff_z_stride, norm_w, out,
                 q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads,
-                shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps, eff_commit, eff_snap);
+                shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps, eff_commit, eff_snap, paths, branches);
         }
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
 
+    SEPPIA_CHECK(!paths, "Tree verification requires the fused GDN path");
     recurrent_step_fused_snap16(shape, q, k, v, q_stride, k_stride, v_stride, a, b, a_log, dt_bias,
                                 a_is_neg_exp, state_in, state_out, out, tokens, stream,
                                 state_snapshots, commit_tokens, snap_tokens, ba_stride);
