@@ -39,7 +39,19 @@ enum class Mode : uint8_t {
     greedy_only,
 };
 
+enum class TreeMode : uint8_t { off, treeconv, fulltree };
+
+struct TreeOptions {
+    TreeMode mode = TreeMode::off;
+    bool pack_fp8 = true;
+    bool pack_gdn = true;
+    bool pack_hc = true;
+
+    bool enabled() const noexcept { return mode != TreeMode::off; }
+};
+
 struct Settings {
+    TreeOptions tree{};
     float min_confidence = 0.8f;
     bool min_confidence_explicit = false;
     std::optional<std::filesystem::path> weights_path;
@@ -71,6 +83,7 @@ struct SharedWeights {
     weights::Dense unembed{};
     int valid_vocab_size = 0;
     bool embed_on_host = false;
+    TreeMode tree_mode = TreeMode::off;
 };
 
 class Drafter {
@@ -85,6 +98,7 @@ class Drafter {
     virtual uint64_t fingerprint_hash() const noexcept = 0;
     virtual Proposal proposal_buffers() const noexcept = 0;
 
+    virtual void set_suffix(const int32_t*, Stream) {}
     virtual void set_sampling(int32_t /*top_k*/, float /*top_p*/) noexcept {}
     virtual void reset(Stream stream) = 0;
 

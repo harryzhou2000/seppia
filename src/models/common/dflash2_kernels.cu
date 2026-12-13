@@ -1753,7 +1753,7 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                      const int32_t* __restrict__ top_k_dev, const float* __restrict__ top_p_dev,
                      const uint64_t* __restrict__ seed_dev,
                      int32_t* __restrict__ sparse_ids_out,
-                     float* __restrict__ sparse_probs_out, float step_cost_ratio, float c0_ratio) {
+                     float* __restrict__ sparse_probs_out, float step_cost_ratio, float c0_ratio, int tree_policy, const int32_t* suffix) {
     constexpr int k_warps = 16;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1762,6 +1762,13 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     __shared__ __align__(16) float sm_ph[k_max_selector_rank];
     __shared__ float sm_scores[k_max_top_k];
     __shared__ int32_t sm_pred_tok;
+    __shared__ int sm_depth[8];
+    __shared__ float sm_mass[8];
+    __shared__ float sm_frontier[7][32];
+    __shared__ int sm_suffix[8];
+    __shared__ int sm_children[8];
+    const bool tree_mode = tree_policy != 0 && slots == 7 &&
+        (temp_dev ? __ldg(temp_dev) : temp_scalar) <= 0.0f;
     __shared__ int sm_stop;
 
     float cum_surv = 1.0f;
@@ -1771,14 +1778,18 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     float best_rate = (adaptive && c0_ratio > 0.0f) ? (1.0f / c0_ratio) : 0.0f;
 
     if (tid == 0) {
+        sm_depth[0] = 0;
+        sm_mass[0] = 1.0f;
+        sm_suffix[0] = suffix && suffix[0] >= 6 ? 1 : 0;
         sm_pred_tok = anchor_dev != nullptr ? *anchor_dev : anchor_scalar;
         sm_stop = 0;
     }
 
     const bool vec8 = (rank & 7) == 0;
 
-    for (int slot = 0; slot < slots; ++slot) {
+    for (int it = 0; it < slots; ++it) {
         __syncthreads();
+        const int slot = tree_mode ? sm_depth[it] : it;
         const int32_t pred_tok = sm_pred_tok;
         const std::size_t h_off = static_cast<std::size_t>(slot) * static_cast<std::size_t>(rank);
 
@@ -1962,7 +1973,102 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
             const float temperature = temp_dev != nullptr ? __ldg(temp_dev) : temp_scalar;
             const bool stochastic =
                 (temperature > 0.0f) && (sparse_ids_out != nullptr) && (sparse_probs_out != nullptr);
-            if (stochastic) {
+            // Called only by warp zero after computing the transition logits for the
+            // current parent. One lane owns one candidate rank in each frontier row.
+            // The parent index equals the iteration at which we first expand that node.
+            if (tree_mode) {
+                constexpr unsigned mask = 0xffffffffu;
+                const int expected = sm_suffix[it] ? suffix[slot + 1] : -1;
+                const bool hit = expected >= 0 && lane < top_k && cand_ids[slot * top_k + lane] == expected;
+                const int found = __ffs(__ballot_sync(mask, hit)) - 1;
+                int replace = top_k - 1;
+                if (tree_policy == 3) {
+                    const float neg = lane < top_k ? -sm_scores[lane] : -INFINITY;
+                    const float worst = warp_max(neg);
+                    replace = __ffs(__ballot_sync(mask, neg == worst)) - 1;
+                }
+                const int graft = expected < 0 ? -1 : (found >= 0 ? found : replace);
+                if (lane == 0) {
+                    sm_children[it] = 0;
+                    sm_suffix[it] = graft + 1;
+                }
+                const float score = lane < top_k ? sm_scores[lane] +
+                    (hit ? 0.35f * static_cast<float>(suffix[0] - 5) : 0.0f) : -INFINITY;
+                const float mx = warp_max(score);
+                const float weight = lane < top_k ? expf((score - mx) * (tree_policy == 3 ? 0.80f : 1.0f)) : 0.0f;
+                const float denom = warp_sum(weight);
+                const float mass = denom > 0.0f && isfinite(denom) ?
+                    sm_mass[it] * (tree_policy == 3 ? 0.95f : 1.0f) * (weight / denom) : 0.0f;
+                sm_frontier[it][lane] = lane < top_k ? mass : -1.0f;
+                if (found < 0 && lane == graft) {
+                    const float confidence = it == 0 ?
+                        fminf(0.50f, 0.08f * static_cast<float>(suffix[0] - 4)) : 0.80f;
+                    sm_frontier[it][lane] = sm_mass[it] * confidence;
+                }
+                __syncwarp();
+
+                // Compare siblings with their original normalizer, even after consuming
+                // a higher-ranked candidate. Ties go to earlier parents, then lower ranks.
+                float value = -1.0f;
+                int key = INT_MAX;
+                for (int parent = 0; parent <= it; ++parent) {
+                    const float candidate = (tree_policy == 3 && sm_children[parent] >= 4) ? -1.0f : sm_frontier[parent][lane];
+                    if (candidate > value) {
+                        value = candidate;
+                        key = parent * 32 + lane;
+                    }
+                }
+            #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float v = __shfl_xor_sync(mask, value, off);
+                    const int k = __shfl_xor_sync(mask, key, off);
+                    if (v > value || (v == value && k < key)) {
+                        key = k;
+                        value = v;
+                    }
+                }
+                if (lane == 0) {
+                    const int parent = key / 32;
+                    const int rank_id = key & 31;
+                    const int depth = sm_depth[parent];
+                    sm_frontier[parent][rank_id] = -1.0f;
+                    ++sm_children[parent];
+                    sm_depth[it + 1] = depth + 1;
+                    sm_mass[it + 1] = value;
+                    const bool follows = sm_suffix[parent] == rank_id + 1;
+                    sm_suffix[it + 1] = follows ? 1 : 0;
+                    sm_pred_tok = follows ? suffix[depth + 1] : cand_ids[depth * top_k + rank_id];
+                    draft_tokens_out[it] = (0x10 + parent) * (1 << 24) + sm_pred_tok;
+                    if (draft_confidences_out) draft_confidences_out[it] = value;
+                    if (adaptive && tree_policy == 3) {
+                        // Select among prefixes of the same best-first tree. Every
+                        // retained node still has its parent, even if it is a sibling.
+                        exp_toks += value;
+                        const float scale = fmaxf(0.0f, step_cost_ratio - 0.001f);
+                        const float cost = 8.95f + scale * (it == 2 ? 0.f : it == 4 ? 0.72f : 1.43f);
+                        const float rate = exp_toks / cost;
+                        if (it == 2 || ((it == 4 || it == 6) && rate >= best_rate)) {
+                            best_rate = rate;
+                            best_k = it + 1;
+                        }
+                    } else if (adaptive && tree_policy == 1) {
+                        if (it == 0) {
+                            best_k = 0;
+                            best_rate = 1.0f / 7.15f;
+                        }
+                        exp_toks += value;
+                        const float cost = it == 0 ? 8.25f : it <= 2 ? 8.99f :
+                            it == 3 ? 9.52f : it == 4 ? 9.89f : it == 5 ? 10.28f : 10.93f;
+                        const float rate = exp_toks / cost;
+                        if (rate > best_rate) {
+                            best_rate = rate;
+                            best_k = it + 1;
+                        }
+                    } else {
+                        best_k = slots;
+                    }
+                }
+            } else if (stochastic) {
                 const int top_k_req = top_k_dev != nullptr ? __ldg(top_k_dev) : 0;
                 const float top_p = top_p_dev != nullptr ? __ldg(top_p_dev) : 1.0f;
                 const uint64_t seed = seed_dev != nullptr ? __ldg(seed_dev) : 0ULL;
@@ -2443,7 +2549,7 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    float* draft_confidences_out, float conf_threshold, Stream stream,
                    const int32_t* top_k_dev, const float* top_p_dev, const uint64_t* seed_dev,
                    int32_t* sparse_ids_out, float* sparse_probs_out, float step_cost_ratio,
-                   float c0_ratio) {
+                   float c0_ratio, int tree_policy, const int32_t* suffix) {
     SEPPIA_CHECK(cand_ids != nullptr && unary_logits != nullptr && h_sel != nullptr &&
                      pred_codebook.data != nullptr && succ_codebook.data != nullptr &&
                      draft_tokens_out != nullptr,
@@ -2461,7 +2567,7 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
             cand_ids, unary_logits, h_sel, pred_codebook.data, ps, succ_codebook.data, ss,
             anchor_dev, anchor_token, temperature_dev, temperature, slots, top_k, rank, post_softcap,
             draft_tokens_out, draft_count_out, draft_confidences_out, conf_threshold, top_k_dev,
-            top_p_dev, seed_dev, sparse_ids_out, sparse_probs_out, step_cost_ratio, c0_ratio);
+            top_p_dev, seed_dev, sparse_ids_out, sparse_probs_out, step_cost_ratio, c0_ratio, tree_policy, suffix);
     };
     if (pred_codebook.format == weights::DenseFormat::int4) {
         SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr &&

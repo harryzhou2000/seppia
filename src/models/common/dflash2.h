@@ -135,14 +135,16 @@ struct DeviceParams {
     int32_t top_k;
     float top_p;
     uint64_t seed;
+    int32_t draft_count;
     int32_t draft_tokens[k_max_block_size];
     float draft_confidences[k_max_block_size];
     int32_t sparse_ids[k_max_block_size * k_max_top_k];
     float sparse_probs[k_max_block_size * k_max_top_k];
-    int32_t draft_count;
+    int32_t suffix[8];
 };
 
 static_assert(std::is_trivially_copyable_v<DeviceParams>);
+static_assert(offsetof(DeviceParams, draft_tokens) == offsetof(DeviceParams, draft_count) + 4);
 static_assert(!std::is_polymorphic_v<DeviceParams>);
 
 namespace kernels {
@@ -227,7 +229,7 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    const int32_t* top_k_dev = nullptr, const float* top_p_dev = nullptr,
                    const uint64_t* seed_dev = nullptr, int32_t* sparse_ids_out = nullptr,
                    float* sparse_probs_out = nullptr, float step_cost_ratio = 0.0f,
-                   float c0_ratio = 0.0f);
+                   float c0_ratio = 0.0f, int tree_policy = 0, const int32_t* suffix = nullptr);
 
 }
 
@@ -285,6 +287,7 @@ class DFlash2 final : public draft::Drafter {
 
     void commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
+    void set_suffix(const int32_t* hint, Stream stream) override;
     void set_sampling(int32_t top_k, float top_p) noexcept override;
 
   private:
@@ -304,6 +307,7 @@ class DFlash2 final : public draft::Drafter {
     void run_draft_pass(nn::Ctx& c, int tier_idx) const;
     void run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                           const int64_t* start_pos_dev, int64_t start_pos) const;
+    bool skip_tree_ = false;
     draft::Proposal make_proposal(bool stochastic) const noexcept;
     void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
                       float temperature, uint64_t seed, Stream stream);

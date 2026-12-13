@@ -55,6 +55,7 @@ struct DraftView {
     float min_confidence = 0.0f;
     float step_cost_ratio = 0.0f;
     float c0_ratio = 0.0f;
+    int tree_policy = 0;
     nn::Embedding embed{};
     nn::LmHead lm_head{};
     nn::RmsNorm<__nv_bfloat16> final_norm{};
@@ -461,7 +462,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                &v.params->draft_count, v.params->draft_confidences,
                                v.min_confidence, c.stream, &v.params->top_k, &v.params->top_p,
                                &v.params->seed, v.params->sparse_ids, v.params->sparse_probs,
-                               v.step_cost_ratio, v.c0_ratio);
+                               v.step_cost_ratio, v.c0_ratio, v.tree_policy, v.params->suffix);
     }
 }
 
@@ -1373,6 +1374,9 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx) const {
     dv.min_confidence = min_confidence_;
     dv.step_cost_ratio = step_cost_ratio_;
     dv.c0_ratio = c0_ratio_;
+    dv.tree_policy = shared_.tree_mode == draft::TreeMode::off ? 0 : 3;
+    if (dv.tree_policy && step_cost_ratio_ > 0.0f)
+        dv.step_cost_ratio = shared_.tree_mode == draft::TreeMode::treeconv ? 0.501f : 0.001f;
     dv.embed = {shared_.embed, shared_.embed_norm_dev, &paths_, cfg_.rms_norm_eps};
     dv.lm_head = {shared_.unembed, &facts_, &paths_, k_blas_ws_bytes};
     dv.final_norm = final_norm_;
@@ -1557,6 +1561,7 @@ draft::Proposal DFlash2::propose(int32_t anchor_token, int token_pos, float temp
     SEPPIA_CHECK(token_pos >= 0, "dflash2::propose: negative token_pos");
     const std::array<int32_t, 1> anchor_arr{safe_anchor};
     observe_tokens(anchor_arr);
+    if (skip_tree_) return {};
     launch_draft(safe_anchor, nullptr, token_pos, temperature, seed, stream);
     return make_proposal(temperature > 0.0f);
 }
@@ -1574,6 +1579,10 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
     const int commit_rows = static_cast<int>(verified_tokens.size());
     const int commit_start = first_verified_pos - 1;
     const int next_pos = commit_start + commit_rows;
+    if (skip_tree_) {
+        commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
+        return {};
+    }
     last_stream_ = stream;
 
     if (use_cuda_graphs_ && graph_ready_ && commit_rows <= cfg_.block_size &&
@@ -1646,6 +1655,13 @@ draft::Proposal DFlash2::override_proposal(std::span<const int32_t> tokens, Stre
     const int count = std::min(static_cast<int>(tokens.size()), max_tokens_);
     kernels::override_draft_tokens(params_dev_, tokens.data(), count, stream);
     return make_proposal(false);
+}
+
+void DFlash2::set_suffix(const int32_t* hint, Stream stream) {
+    skip_tree_ = hint[0] < 0;
+    if (skip_tree_) return;
+    CUDA_CHECK(cudaMemcpyAsync(params_dev_->suffix, hint, sizeof(params_dev_->suffix),
+                               cudaMemcpyHostToDevice, stream));
 }
 
 void DFlash2::set_sampling(int32_t top_k, float top_p) noexcept {

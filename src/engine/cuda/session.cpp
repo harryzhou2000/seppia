@@ -47,6 +47,7 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.use_pruned_unembed = allow_pruned_unembed;
     cfg.kv_grow = resolved.options.kv_grow;
     cfg.enable_spec = enable_spec;
+    cfg.tree = resolved.options.drafter.tree;
     cfg.vram_budget_bytes = resolved.vram_budget_bytes;
     cfg.moe_host_bytes = resolved.options.moe_host_bytes;
     return cfg;

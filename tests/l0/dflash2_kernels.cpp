@@ -590,7 +590,7 @@ void test_selector_walk(GpuContext& ctx) {
     std::vector<uint16_t> zero_h(static_cast<std::size_t>(slots) * rank, 0u);
     DeviceArray<uint16_t> zero_h_dev(zero_h);
     auto run_adaptive = [&](const std::vector<float>& u_logits, float step_cost, float c0,
-                            float temp) {
+                            float temp, int policy = 0, const int32_t* suffix = nullptr) {
         DeviceArray<float> u_dev(u_logits);
         DeviceArray<float> t_dev(std::vector<float>{temp});
         DeviceArray<int32_t> tk_dev(std::vector<int32_t>{top_k});
@@ -601,7 +601,7 @@ void test_selector_walk(GpuContext& ctx) {
             pred_bf16, succ_bf16, nullptr, anchor, t_dev.get(), temp, slots, top_k, rank, 0.0f,
             out_toks.get(), out_cnt.get(), out_conf.get(), 0.0f, ctx.stream.get(),
             tk_dev.get(), tp_dev.get(), sd_dev.get(), sparse_ids_dev.get(), sparse_probs_dev.get(),
-            step_cost, c0);
+            step_cost, c0, policy, suffix);
         ctx.sync();
         return out_cnt.download()[0];
     };
@@ -619,6 +619,51 @@ void test_selector_walk(GpuContext& ctx) {
     decay_u[top_k] = 12.0f;
     SEPPIA_TEST_CHECK(run_adaptive(decay_u, 0.095f, 0.80f, 0.0f) == 2);
     SEPPIA_TEST_CHECK(run_adaptive(decay_u, 0.095f, 0.80f, 0.8f) == 2);
+    SEPPIA_TEST_CHECK(run_adaptive(sharp_u, 0.095f, 0.80f, 0.0f, 1) == 7);
+    auto chain = out_toks.download();
+    SEPPIA_TEST_CHECK(run_adaptive(flat_u, 0.095f, 0.80f, 0.0f, 1) == 0);
+    SEPPIA_TEST_CHECK(run_adaptive(flat_u, 0.095f, 0.80f, 0.0f, 2) == 7);
+    auto siblings = out_toks.download();
+    for (int i = 0; i < slots; ++i) {
+        SEPPIA_TEST_EQ(chain[i] >> 24, i + 16);
+        SEPPIA_TEST_EQ(chain[i] & 0xffffff, cand_ids[i * top_k]);
+        SEPPIA_TEST_EQ(siblings[i] >> 24, 16);
+        SEPPIA_TEST_EQ(siblings[i] & 0xffffff, cand_ids[i]);
+    }
+    SEPPIA_TEST_CHECK(run_adaptive(decay_u, 0.095f, 0.80f, 0.8f, 1) == 2);
+    std::vector<int32_t> hint{16};
+    for (int i = 0; i < slots; ++i) {
+        int missing = 0;
+        const auto begin = cand_ids.begin() + i * top_k;
+        while (std::find(begin, begin + top_k, missing) != begin + top_k) ++missing;
+        hint.push_back(i == 0 ? cand_ids[3] : missing);
+    }
+    DeviceArray<int32_t> suffix_dev(hint);
+    SEPPIA_TEST_EQ(run_adaptive(flat_u, 0.095f, 0.80f, 0.0f, 2, suffix_dev.get()), 7);
+    const auto grafted = out_toks.download();
+    for (int i = 0; i < slots; ++i) {
+        SEPPIA_TEST_EQ(grafted[i] >> 24, i + 16);
+        SEPPIA_TEST_EQ(grafted[i] & 0xffffff, hint[i + 1]);
+    }
+    SEPPIA_TEST_EQ(run_adaptive(flat_u, 1.601f, 0.80f, 0.0f, 3), 3);
+    SEPPIA_TEST_EQ(run_adaptive(flat_u, 0.095f, 0.80f, 0.0f, 3), 5);
+    SEPPIA_TEST_EQ(run_adaptive(flat_u, 0.501f, 0.80f, 0.0f, 3), 5);
+    SEPPIA_TEST_EQ(run_adaptive(sharp_u, 0.501f, 0.80f, 0.0f, 3), 7);
+    SEPPIA_TEST_EQ(run_adaptive(flat_u, 0.001f, 0.80f, 0.0f, 3), 7);
+    auto bounded = out_toks.download();
+    int children[8]{};
+    for (int i = 0; i < slots; ++i) {
+        const int parent = (bounded[i] >> 24) - 16;
+        SEPPIA_TEST_CHECK(parent >= 0 && parent <= i);
+        SEPPIA_TEST_CHECK(++children[parent] <= 4);
+    }
+    SEPPIA_TEST_EQ(children[0], 4);
+    SEPPIA_TEST_EQ(run_adaptive(flat_u, 0.095f, 0.80f, 0.0f, 3, suffix_dev.get()), 7);
+    const auto injected = out_toks.download();
+    for (int i = 0; i < slots; ++i) {
+        SEPPIA_TEST_EQ(injected[i] >> 24, i + 16);
+        SEPPIA_TEST_EQ(injected[i] & 0xffffff, hint[i + 1]);
+    }
 }
 
 void test_int4_quant_and_gemv(GpuContext& ctx) {

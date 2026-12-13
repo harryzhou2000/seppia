@@ -108,6 +108,24 @@ void test_ctx_and_budget_parsers() {
 }
 
 void test_env_parsing() {
+    SEPPIA_TEST_CHECK(!Options{}.drafter.tree.enabled());
+    {
+        test::ScopedEnv mode("SEPPIA_QWEN4_TREE", "treeconv");
+        test::ScopedEnv pack("SEPPIA_TREE_PACK_GDN", "0");
+        const auto tree = options_from_env().drafter.tree;
+        SEPPIA_TEST_CHECK(tree.mode == draft::TreeMode::treeconv && !tree.pack_gdn);
+    }
+    {
+        test::ScopedEnv mode("SEPPIA_QWEN4_TREE", "fulltree");
+        SEPPIA_TEST_CHECK(options_from_env().drafter.tree.mode == draft::TreeMode::fulltree);
+    }
+    {
+        test::ScopedEnv mode("SEPPIA_QWEN4_TREE", "invalid");
+        bool rejected = false;
+        try { (void)options_from_env(); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        SEPPIA_TEST_CHECK(rejected);
+    }
     test::ScopedEnv e_model("SEPPIA_MODEL", "/tmp/inkling-test");
     test::ScopedEnv e_vision_path("SEPPIA_VISION_PATH", "/tmp/mmproj.gguf");
     test::ScopedEnv e_dev("SEPPIA_DEVICE", "1");

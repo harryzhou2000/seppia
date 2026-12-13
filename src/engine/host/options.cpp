@@ -149,6 +149,21 @@ Options options_from_env(Options base) {
     if (!base.ple_path.has_value()) {
         if (const std::string v = env::str("SEPPIA_PLE_PATH"); !v.empty()) base.ple_path = v;
     }
+    auto& tree = base.drafter.tree;
+    if (const std::string v = env::str("SEPPIA_QWEN4_TREE"); !v.empty()) {
+        if (v == "off") tree.mode = draft::TreeMode::off;
+        else if (v == "treeconv") tree.mode = draft::TreeMode::treeconv;
+        else if (v == "fulltree") tree.mode = draft::TreeMode::fulltree;
+        else throw std::invalid_argument("SEPPIA_QWEN4_TREE must be off, treeconv or fulltree");
+    }
+    if (tree.enabled()) {
+        if (!env::str("SEPPIA_TREE_PACK_FP8").empty())
+            tree.pack_fp8 = parse_env_bool("SEPPIA_TREE_PACK_FP8");
+        if (!env::str("SEPPIA_TREE_PACK_GDN").empty())
+            tree.pack_gdn = parse_env_bool("SEPPIA_TREE_PACK_GDN");
+        if (!env::str("SEPPIA_TREE_PACK_HC").empty())
+            tree.pack_hc = parse_env_bool("SEPPIA_TREE_PACK_HC");
+    }
     if (const std::string v = env::str("SEPPIA_DEVICE"); !v.empty()) {
         base.device_index = parse::number<int>("SEPPIA_DEVICE", v, v);
     }

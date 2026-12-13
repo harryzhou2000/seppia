@@ -69,6 +69,7 @@ struct RuntimeConfig {
     bool use_pruned_unembed = true;
     bool kv_grow = true;
     bool enable_spec = false;
+    draft::TreeOptions tree{};
     std::size_t vram_budget_bytes = 0;
     std::optional<std::size_t> moe_host_bytes;
 };
