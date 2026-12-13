@@ -77,6 +77,24 @@ class PinnedHost {
     bool is_pinned_ = false;
 };
 
+class ReadOnlyRegistration {
+  public:
+    ReadOnlyRegistration() noexcept = default;
+    ~ReadOnlyRegistration() noexcept;
+    ReadOnlyRegistration(const ReadOnlyRegistration&) = delete;
+    ReadOnlyRegistration& operator=(const ReadOnlyRegistration&) = delete;
+
+    bool try_register(const void* data, std::size_t bytes, std::size_t headroom,
+                      std::string& error);
+    const void* device_ptr() const noexcept { return device_; }
+    std::size_t bytes() const noexcept { return bytes_; }
+
+  private:
+    void* host_ = nullptr;
+    const void* device_ = nullptr;
+    std::size_t bytes_ = 0;
+};
+
 class MappedHost {
   public:
     MappedHost() noexcept = default;

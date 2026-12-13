@@ -286,6 +286,45 @@ void PinnedHost::reset() noexcept {
     mapped_bytes_ = 0;
 }
 
+ReadOnlyRegistration::~ReadOnlyRegistration() noexcept {
+    if (!host_) return;
+    (void)cudaHostUnregister(host_);
+    g_pinned_bytes.fetch_sub(bytes_, std::memory_order_acq_rel);
+}
+
+bool ReadOnlyRegistration::try_register(const void* data, std::size_t bytes,
+                                        std::size_t headroom, std::string& error) {
+    if (host_ || !data || bytes == 0) {
+        error = "invalid host mapping";
+        return false;
+    }
+    const auto offset = reinterpret_cast<std::uintptr_t>(data) % os::page_size_bytes();
+    if (bytes > std::numeric_limits<std::size_t>::max() - offset) {
+        error = "registration size overflow";
+        return false;
+    }
+    const auto budget = align_page_checked(bytes + offset);
+    if (!can_reserve_pin(budget, headroom, &error) || !reserve_pin_quota(budget, &error))
+        return false;
+    void* base = const_cast<void*>(data);
+    void* mapped = nullptr;
+    auto status = cudaHostRegister(base, bytes, cudaHostRegisterMapped | cudaHostRegisterReadOnly);
+    if (status == cudaSuccess) {
+        status = cudaHostGetDevicePointer(&mapped, base, 0);
+        if (status != cudaSuccess) (void)cudaHostUnregister(base);
+    }
+    if (status != cudaSuccess) {
+        g_pinned_bytes.fetch_sub(budget, std::memory_order_acq_rel);
+        (void)cudaGetLastError();
+        error = cudaGetErrorString(status);
+        return false;
+    }
+    host_ = base;
+    device_ = mapped;
+    bytes_ = budget;
+    return true;
+}
+
 MappedHost::MappedHost(std::size_t bytes) {
     if (bytes == 0) throw std::invalid_argument("cuda::MappedHost: bytes must be nonzero");
     std::string quota_err;
