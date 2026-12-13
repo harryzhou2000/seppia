@@ -290,6 +290,46 @@ void Qwen4Runtime::clear_graphs() {
     graphs_.clear();
 }
 
+void Qwen4Runtime::report_placement(const char* phase) {
+    const auto& s = *state_;
+    const auto& w = *weights_;
+    std::size_t kv = s.kv_fixed_arena.capacity_bytes() + s.qsa_tail_arena.capacity_bytes();
+    for (int f = 0; f < s.num_full; ++f) {
+        const auto i = static_cast<std::size_t>(f);
+        kv += s.kv_k_heaps[i].mapped_bytes() + s.kv_v_heaps[i].mapped_bytes() +
+              s.kv_aux_heaps[i].mapped_bytes() + s.qsa_pool_heaps[i].mapped_bytes();
+    }
+    std::size_t planes = 0;
+    for (const auto& mp : w.moe_cache_planes) planes += mp.heap.mapped_bytes();
+    const auto packs = s.projection_storage.capacity_bytes() + s.gdn_storage.capacity_bytes() +
+                       s.hc_storage.capacity_bytes();
+    const auto fixed = s.fixed_io_arena.capacity_bytes() + s.gdn_arena.capacity_bytes() +
+                       s.ple_state_arena.capacity_bytes() + s.ple_dev_raw.bytes() + s.ple_cache.bytes();
+    unsigned long long hits = 0, misses = 0, payload = 0;
+    const auto begin = std::chrono::steady_clock::now();
+    if (w.moe_cache_max_slots) {
+        cuda::sync_download(stream_.get());
+        for (const auto& layer : w.layers) {
+            const auto& t = layer.moe.cache;
+            if (!t.is_backed()) continue;
+            kernels::moe::cache::Stats stats{};
+            CUDA_CHECK(cudaMemcpy(&stats, t.stats, sizeof(stats), cudaMemcpyDeviceToHost));
+            hits += stats.hits;
+            misses += stats.misses;
+            for (int p = 0; p < t.plane_count; ++p) payload += stats.misses * t.planes[p].stride_bytes;
+        }
+    }
+    const auto ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - begin).count();
+    std::fprintf(stderr, "[tree-memory] phase=%s ctx=%d kv=%zu heap=%zu experts=%zu slots=%d "
+                 "host=%zu packs=%zu fixed=%zu decode=%zu prefill=%zu snapshots=%zu "
+                 "checkpoint=%zu hits=%llu misses=%llu payload=%llu maps=%d map_ms=%.3f read_ms=%.3f\n",
+                 phase, s.mapped_ctx, kv, w.heap.mapped_bytes(), planes, w.moe_cache_live_slots,
+                 w.moe_host_bytes, packs, fixed, s.decode_scratch.capacity_bytes(),
+                 s.prefill_scratch.capacity_bytes(), s.snap_arena.capacity_bytes(),
+                 s.checkpoint_arena.capacity_bytes(), hits, misses, payload, s.map_calls, s.map_ms, ms);
+}
+
 void Qwen4Runtime::report_graphs() {
     if (state_->ple_lookups) {
         unsigned hits = 0;
@@ -934,10 +974,17 @@ void Qwen4Runtime::set_kv_mapped_tokens(int target_tokens) {
     }
     const int clamped = std::clamp(target_tokens, state_->init_mapped_ctx, state_->max_ctx);
     if (clamped == state_->mapped_ctx) return;
+    const bool trace = cfg_.tree.enabled() && cfg_.tree.memory_stats;
+    const auto begin = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (clamped > state_->mapped_ctx) {
         grow_kv_mapped(clamped);
     } else {
         shrink_kv_mapped(clamped);
+    }
+    if (trace) {
+        ++state_->map_calls;
+        state_->map_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - begin).count();
     }
 }
 

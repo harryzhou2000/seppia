@@ -2140,6 +2140,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         encoded_imgs.clear();
     }
 
+    if (cfg_.tree.enabled() && cfg_.tree.memory_stats) report_placement("prefill");
     return PrefillResult{state_->dev_logits, done, false};
 }
 

@@ -445,6 +445,7 @@ SpecStats Qwen4Runtime::run_tree_decode(
     if (packed_rounds) std::fprintf(stderr, "[tree-packet] rounds=%d\n", packed_rounds);
     if (early_commits) std::fprintf(stderr, "[tree-commit] rounds=%d\n", early_commits);
     history.report(stats.generated_tokens);
+    if (cfg_.tree.memory_stats) report_placement("decode");
     report_graphs();
     return stats;
 }

@@ -177,6 +177,8 @@ struct GraphCounts {
 
 struct State {
     GraphCounts counts[2][2][8]{};
+    double map_ms = 0.0;
+    int map_calls = 0;
     kv::Format kv_fmt = kv::Format::fp8;
     int max_ctx = 0;
     int mapped_ctx = 0;
@@ -435,6 +437,7 @@ class Qwen4Runtime final : public ModelRuntime {
                               CancelToken cancel);
     void clear_graphs();
     void report_graphs();
+    void report_placement(const char* phase);
     void prepare_tree_ple();
     void cache_fp8_rows();
     nn::Linear make_linear(const weights::Dense& w) const noexcept;
