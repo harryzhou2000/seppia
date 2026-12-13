@@ -1,3 +1,4 @@
+#include "kernels/dense/hybrid_head.h"
 #include "kernels/common/topk.cuh"
 #include "kernels/dense/reduce.cuh"
 #include "core/cuda/memory.h"
@@ -1516,6 +1517,122 @@ gemv_mma_q5k_cpasync_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
     const int pm = tid >> 4;
     const int pr = tid & 15;
     if (pm < M && (r0 + pr) < w.rows) epi.store1(r0 + pr, pm, sum);
+}
+
+template <int Panels, int M, int ChunksPerStep, class Epi, bool Gather, l2::Evict Evict>
+__global__ void __launch_bounds__(256, 2)
+hybrid_q6_head_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
+                            const float2* __restrict__ q8_ds, uint32_t zero_opaque, Epi epi) {
+    static_assert(ChunksPerStep == 1 || ChunksPerStep == 2);
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
+    constexpr int k_warps = ChunksPerStep * 4;
+    constexpr int k_threads = k_warps * 32;
+    constexpr int k_step_bytes = ChunksPerStep * static_cast<int>(sizeof(BlockQ6_K));
+    constexpr int k_u4_row = (k_step_bytes + 14 + 15) / 16;
+    // Stride 15 (60 u32 = 28 mod 32) or 29 (116 u32 = 20 mod 32) avoids bank conflicts across rg=0..7.
+    constexpr int k_stride = k_u4_row + 1;
+    union Smem {
+        struct {
+            uint4 raw[2][16][k_stride];
+            uint8_t off[2][16];
+        } q;
+        float red[k_warps][M][17];
+    };
+    __shared__ Smem sm;
+
+    pdl_fence_and_launch(zero_opaque);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = static_cast<int>(blockIdx.x) * 16;
+    if (r0 >= w.rows) return;
+
+    const int nblocks = w.cols >> 5;
+    const int nchunks = w.cols >> 8;
+    const int nsteps = nchunks / ChunksPerStep;
+    const auto* w_bytes = static_cast<const uint8_t*>(w.data);
+    const uint64_t wpol = l2::policy<Evict>();
+
+    const int r_a = tid / k_u4_row;
+    const int o_a = tid - r_a * k_u4_row;
+    const int row_a = r0 + r_a;
+    const int phys_a =
+        (row_a < w.rows) ? ((Gather && w.row_map != nullptr) ? __ldg(w.row_map + row_a) : row_a)
+                         : 0;
+
+    const int idx_b = tid + k_threads;
+    const bool has_b = idx_b < 16 * k_u4_row;
+    const int r_b = has_b ? (idx_b / k_u4_row) : 0;
+    const int o_b = has_b ? (idx_b - r_b * k_u4_row) : 0;
+    const int row_b = r0 + r_b;
+    const int phys_b =
+        (has_b && row_b < w.rows)
+            ? ((Gather && w.row_map != nullptr) ? __ldg(w.row_map + row_b) : row_b)
+            : 0;
+
+    const std::size_t row_bytes = static_cast<std::size_t>(nchunks) * sizeof(BlockQ6_K);
+    const std::uintptr_t base_a =
+        reinterpret_cast<std::uintptr_t>(w_bytes) + static_cast<std::size_t>(phys_a) * row_bytes;
+    const std::uintptr_t base_b =
+        reinterpret_cast<std::uintptr_t>(w_bytes) + static_cast<std::size_t>(phys_b) * row_bytes;
+
+    auto issue_stage = [&](int step, int st) {
+        const std::size_t step_off = static_cast<std::size_t>(step) * k_step_bytes;
+        detail::cp_async16_slice<Evict>(&sm.q.raw[st][r_a][o_a], &sm.q.off[st][r_a],
+                                        base_a + step_off, k_step_bytes, o_a, wpol);
+        if (has_b) {
+            detail::cp_async16_slice<Evict>(&sm.q.raw[st][r_b][o_b], &sm.q.off[st][r_b],
+                                            base_b + step_off, k_step_bytes, o_b, wpol);
+        }
+        cp_async_commit();
+    };
+
+    if (nsteps > 0) issue_stage(0, 0);
+    float acc[Panels][4] = {};
+    const int row_base = static_cast<int>(blockIdx.y) * (8 * Panels);
+    const int cip = (ChunksPerStep == 2) ? (warp >> 2) : 0;
+    const int lw = warp & 3;
+    const int half = lw >> 1;
+    const int q = lw & 1;
+
+    for (int step = 0; step < nsteps; ++step) {
+        const int st = step & 1;
+        if (step + 1 < nsteps) {
+            issue_stage(step + 1, st ^ 1);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        const uint8_t* pa = reinterpret_cast<const uint8_t*>(sm.q.raw[st][rg]) + sm.q.off[st][rg] +
+                            cip * sizeof(BlockQ6_K);
+        const uint8_t* pb = reinterpret_cast<const uint8_t*>(sm.q.raw[st][rg + 8]) +
+                            sm.q.off[st][rg + 8] + cip * sizeof(BlockQ6_K);
+        const int blk_base = (step * ChunksPerStep + cip) << 3;
+#pragma unroll
+        for (int i = 0; i < Panels; ++i) {
+            const int offset = (row_base + i * 8) * nblocks;
+            auto load_xd = [&](int mi, int blk) {
+                return __ldg(q8_ds + offset + mi * nblocks + blk).x;
+            };
+            mma_q6k_smem_block<8>(pa, pb, half, q, rg, t, nblocks, blk_base,
+                                    q8_qs + offset * 8, load_xd, acc[i]);
+        }
+        if (step + 2 < nsteps) __syncthreads();
+    }
+
+#pragma unroll
+    for (int i = 0; i < Panels; ++i) {
+        const float sum = mma_cpasync_reduce_row<8, k_warps>(
+            sm.red, acc[i], tid, warp, rg, t, r0, w.rows);
+        const int pm = tid >> 4;
+        const int pr = tid & 15;
+        if (pm < 8 && (r0 + pr) < w.rows) epi.store1(r0 + pr, row_base + 8 * i + pm, sum);
+    }
 }
 
 template <int M, int ChunksPerStep, class Epi, bool Gather, l2::Evict Evict>
@@ -3910,4 +4027,33 @@ void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int va
     }
 }
 
+}  // namespace seppia::kernels::dense
+
+
+namespace seppia::kernels::dense {
+void hybrid_head(const void* x, int m, const weights::Dense& w, float* out, cudaStream_t stream) {
+    SEPPIA_CHECK(w.format == weights::DenseFormat::q6_k && w.cols == 2048 &&
+                 w.rows == 248320 && !w.row_map &&
+                 (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u &&
+                 (m == 16 || m == 32 || m == 64), "Unsupported hybrid head");
+    const auto q8 = q8_scratch_for_current_device();
+    static_assert(k_q8_slot_blocks >= 64 * 64);
+    auto run = [&](auto rows) {
+        constexpr int n = decltype(rows)::value;
+        constexpr int panels = n == 16 ? 2 : 4;
+        // Qwen4 has 2048 columns. Seppia's 2304-column HeadEpi adds a soft cap
+        // absent from this model. Match its actual GemvEpi, including BF16 rounding.
+        GemvEpi<8> epi{static_cast<const __nv_bfloat16*>(x), w.rows, out, nullptr};
+        quantize_x_q8_1_flat_kernel<n, false><<<n * 16, 128, 0, stream>>>(
+            epi.x, 2048, 64, q8.qs, q8.ds);
+        CUDA_CHECK(cudaGetLastError());
+        const dim3 grid(w.rows / 16, n / (8 * panels));
+        hybrid_q6_head_kernel<panels, 8, 2, GemvEpi<8>, false, l2::Evict::none>
+            <<<grid, 256, 0, stream>>>(w, q8.qs, q8.ds, 0u, epi);
+        CUDA_CHECK(cudaGetLastError());
+    };
+    if (m == 16) run(std::integral_constant<int, 16>{});
+    else if (m == 32) run(std::integral_constant<int, 32>{});
+    else run(std::integral_constant<int, 64>{});
+}
 }  // namespace seppia::kernels::dense
