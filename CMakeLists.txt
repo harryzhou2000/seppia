@@ -401,9 +401,18 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen4/qwen4_kernels.cu
     src/models/qwen4/qwen4_load.cpp
     src/models/qwen4/qwen4_spec.cpp
+    src/models/qwen4/tree_decode.cpp
+    src/models/qwen4/kernels/gdn_panel.cu
     src/models/qwen4/vision.cpp
     src/models/qwen4/kernels/vision/vision.cu
   )
+  if(SEPPIA_TREE_REPLAY_HEADER)
+    if(NOT SEPPIA_BUILD_TESTS OR NOT IS_ABSOLUTE "${SEPPIA_TREE_REPLAY_HEADER}" OR NOT EXISTS "${SEPPIA_TREE_REPLAY_HEADER}")
+      message(FATAL_ERROR "Tree replay requires a test build and an absolute header path")
+    endif()
+    set_source_files_properties(src/models/qwen4/tree_decode.cpp PROPERTIES
+      COMPILE_DEFINITIONS "SEPPIA_TREE_REPLAY_HEADER=\"${SEPPIA_TREE_REPLAY_HEADER}\"")
+  endif()
   target_link_libraries(seppia_model_qwen4 PUBLIC
     seppia_model_qwen4_host
     seppia_models_common

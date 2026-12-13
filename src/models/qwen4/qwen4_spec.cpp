@@ -2,6 +2,7 @@
 
 #include "core/cuda/check.h"
 #include "core/host/check.h"
+#include "core/host/perf.h"
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/qwen4_kernels.h"
 
@@ -42,6 +43,11 @@ int32_t sample_token_host(State& st, int vocab_size, Stream stream, const nn::Sa
 }
 
 void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
+    set_tree_inputs(tokens, position, nullptr);
+}
+
+void Qwen4Runtime::set_tree_inputs(std::span<const int32_t> tokens, int position,
+                                   const int* parents) {
     const int m = static_cast<int>(tokens.size());
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen4::set_inputs: invalid width");
     SEPPIA_CHECK(position >= 0 && position + m <= state_->max_ctx,
@@ -53,14 +59,27 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
     }
     state_->host_pos_pinned[0] = static_cast<int64_t>(position);
     state_->host_pos_pinned[1] = static_cast<int64_t>(position) + state_->rope_pos_delta;
+    // Bits 0..23 map depth to row, 24..26 are depth, 27..29 parent.
+    // Bit 30 requests an exact FP32 stash for a nonadjacent child.
+    auto& paths = state_->host_paths;
+    paths[0] = 0;
+    for (int i = 1; i < m; ++i) {
+        const int p = parents ? parents[i] : i - 1;
+        const auto depth = ((paths[p] >> 24) & 7) + 1u;
+        paths[i] = (paths[p] & 0xffffffu) | (static_cast<unsigned>(i) << (3 * depth)) |
+                   (depth << 24) | (static_cast<unsigned>(p) << 27);
+        if (p != i - 1) paths[p] |= 1u << 30;
+    }
+    std::memcpy(state_->host_pos_pinned + 2, paths, sizeof(paths));
+    if (state_->keep_half) {
+        SEPPIA_CHECK(parents && m == 8, "Unflushed recurrent state");
+        state_->host_pos_pinned[2] |= (int64_t{1} << 31);
+    }
     state_->last_set_m = m;
     state_->cur_pos = position;
 
     CUDA_CHECK(cudaMemcpyAsync(state_->dev_tokens, state_->host_tokens_pinned,
-                               static_cast<std::size_t>(m) * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream_.get()));
-    CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, state_->host_pos_pinned, 2 * sizeof(int64_t),
-                               cudaMemcpyHostToDevice, stream_.get()));
+                               64 + 6 * sizeof(int64_t), cudaMemcpyHostToDevice, stream_.get()));
 }
 
 const float* Qwen4Runtime::run_step(int m) { return run_decode_impl(m, true, false); }
@@ -265,6 +284,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
     kernels::head::SamplerRng rng{resolve_seed(sampling.seed), 0ULL};
     LogitModifier modifier;
     modifier.begin(state_->penalty_buf, sampling, prompt_ids, stream_.get());
+    if (cfg_.tree.enabled() &&
+        (sampler.params.temperature > 0 || modifier.is_active() || sampling.constraint ||
+         drafter.kind() != draft::Kind::dflash2 || drafter.max_tokens() != 7 ||
+         !drafter.has_taps() || num_taps_ == 0 || wants_raw_hc_)) {
+        perf::state().note("tree_bypass", "requires greedy DFlash2-7 without constraints or logit modifiers");
+        return run_plain_decode(first_logits_dev, start_pos, max_new_tokens, sampling, stop_ids,
+                                on_tokens, cancel, prompt_ids);
+    }
     const kernels::head::VerifyScratch vsc{state_->verify_probs, state_->verify_resid, nullptr,
                                            nullptr};
 
@@ -295,6 +322,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
     if (pos >= state_->max_ctx) {
         stats.finish = FinishReason::ctx_limit;
         return stats;
+    }
+
+    if (cfg_.tree.enabled()) {
+        return run_tree_decode(anchor, start_pos, max_new_tokens, stop_ids, drafter, sampler,
+                               rng.seed, on_tokens, cancel);
     }
 
     uint64_t draft_seed = rng.seed;

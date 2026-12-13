@@ -186,6 +186,15 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();
 
+    if (cfg_.tree.enabled()) {
+        SEPPIA_CHECK(cfg_.enable_spec && state_->kv_fmt == kv::Format::fp8 &&
+                     model_.hidden == 2048 && model_.vocab_size == 248320 &&
+                     state_->num_gdn == 30 && state_->num_full == 10 && state_->has_ple,
+                     "Qwen4 trees require 35B-A3B with host PLE, speculation and FP8 KV");
+        weights_->ple_table.wait_prefault();
+        log::info(cfg_.tree.mode == draft::TreeMode::treeconv ?
+                  "qwen4 tree=treeconv" : "qwen4 tree=fulltree");
+    }
     if (!cfg_.vision_disabled) {
         std::optional<std::filesystem::path> vpath = cfg_.vision_path;
         if (!vpath.has_value()) vpath = find_vision_weights(cfg_.model_path);
@@ -212,8 +221,33 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     }
 }
 
-Qwen4Runtime::~Qwen4Runtime() noexcept {
+void Qwen4Runtime::clear_graphs() {
+    if (cfg_.tree.enabled() && state_) {
+        for (const auto& entry : graphs_.entries) {
+            const auto& key = entry.key;
+            ++state_->counts[key.snapshots][key.sparse_qsa][key.m - 1].invalidations;
+        }
+    }
     graphs_.clear();
+}
+
+void Qwen4Runtime::report_graphs() {
+    for (int snap = 0; snap < 2; ++snap) {
+        for (int sparse = 0; sparse < 2; ++sparse) {
+            for (int row = 0; row < k_max_decode_m; ++row) {
+                auto& c = state_->counts[snap][sparse][row];
+                if (!(c.hits || c.captures || c.fallbacks || c.invalidations)) continue;
+                std::fprintf(stderr, "[tree-graph] m=%d snapshots=%d sparse=%d hits=%d "
+                             "captures=%d fallback=%d invalidations=%d\n", row + 1, snap, sparse,
+                             c.hits, c.captures, c.fallbacks, c.invalidations);
+                c = {};
+            }
+        }
+    }
+}
+
+Qwen4Runtime::~Qwen4Runtime() noexcept {
+    clear_graphs();
     vision_.reset();
     if (state_ && state_->ple_copy_stream) {
         cuda::drain_teardown(state_->ple_copy_stream.get());
@@ -227,6 +261,7 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
 
 draft::SharedWeights Qwen4Runtime::shared_drafter_weights() const noexcept {
     draft::SharedWeights sw{};
+    sw.tree_mode = cfg_.tree.mode;
     if (weights_ != nullptr) {
         sw.embed = weights_->embed;
         sw.embed_norm_dev = nullptr;
@@ -249,7 +284,7 @@ std::unique_ptr<draft::Drafter> Qwen4Runtime::make_native_drafter(
 
 void Qwen4Runtime::bind_drafter(draft::Drafter* drafter) {
     drafter_ = drafter;
-    graphs_.clear();
+    clear_graphs();
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
     num_taps_ = 0;
     wants_raw_hc_ = false;
@@ -411,7 +446,10 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             static_cast<std::size_t>(k_max_decode_m) * conv_elems * sizeof(float);
         const std::size_t rec_b =
             static_cast<std::size_t>(k_rec_snap_slots) * rec_elems * sizeof(__half);
-        const int num_regions = 2 * state_->num_gdn + (state_->has_ple ? 1 : 0);
+        SEPPIA_CHECK(!cfg_.tree.enabled() || (rec_elems == 32 * 128 * 128 && state_->num_gdn == 30),
+                     "unsupported recurrent shape for delta verification");
+        const int tree_layers = cfg_.tree.enabled() ? state_->num_full : 0;
+        const int num_regions = tree_layers + 2 * state_->num_gdn + (state_->has_ple ? 1 : 0);
         Bump b = Bump::measure();
         std::vector<std::size_t> cs_off(static_cast<std::size_t>(state_->num_gdn));
         std::vector<std::size_t> rs_off(static_cast<std::size_t>(state_->num_gdn));
@@ -424,9 +462,18 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             ps_off = model::bump_offset(b, static_cast<std::size_t>(k_max_decode_m) * ple_conv_state_bytes(model_),
                            k_align_bytes);
         }
+        const std::size_t ts_off = model::bump_offset(
+            b, static_cast<std::size_t>(tree_layers) * k_max_decode_m * tail_b,
+            k_align_bytes);
+        const std::size_t pool_off = model::bump_offset(
+            b, static_cast<std::size_t>(tree_layers) * k_max_decode_m * idx_hd,
+            k_align_bytes);
+        const std::size_t branches_off = model::bump_offset(
+            b, tree_layers ? k_rec_snap_slots * rec_elems * sizeof(float) : 0, k_align_bytes);
         const std::size_t rb_off = model::bump_offset(b, static_cast<std::size_t>(num_regions) * sizeof(kernels_q4::RollbackRegion), k_align_bytes);
         const std::size_t pl = b.used_bytes(k_align_bytes);
         state_->snap_arena.resize(pl);
+        state_->branch_state = tree_layers ? reinterpret_cast<float*>(state_->snap_arena.at(branches_off)) : nullptr;
         state_->gdn_conv_snap.resize(static_cast<std::size_t>(state_->num_gdn));
         state_->gdn_rec_snap.resize(static_cast<std::size_t>(state_->num_gdn));
         for (int g = 0; g < state_->num_gdn; ++g) {
@@ -457,6 +504,13 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         if (state_->has_ple && state_->ple_conv_snap != nullptr) {
             push_region(state_->ple_conv_snap, state_->ple_conv, ple_conv_state_elems(model_),
                         false);
+        }
+        for (int f = 0; f < tree_layers; ++f) {
+            const auto off = ts_off + static_cast<std::size_t>(f) * k_max_decode_m * tail_b;
+            state_->tree_pool[f] = reinterpret_cast<uint8_t*>(state_->snap_arena.at(
+                pool_off + static_cast<std::size_t>(f) * k_max_decode_m * idx_hd));
+            state_->qsa_tail_snap[f] = reinterpret_cast<float*>(state_->snap_arena.at(off));
+            push_region(state_->qsa_tail_snap[f], state_->qsa_k_tail[f], tail_b / sizeof(float), false);
         }
         state_->dev_rollback_regions =
             reinterpret_cast<kernels_q4::RollbackRegion*>(state_->snap_arena.at(rb_off));
@@ -528,8 +582,9 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             cfg_.facts, cfg_.profile.precision.paths, k_max_decode_m, mshape.experts);
 
         Bump b = Bump::measure();
-        const std::size_t o_tok = model::bump_offset(b, k_max_decode_m * sizeof(int32_t), k_align_bytes);
-        const std::size_t o_pos = model::bump_offset(b, 2 * sizeof(int64_t), k_align_bytes);
+        const std::size_t o_tok = model::bump_offset(b, 64 + 6 * sizeof(int64_t), k_align_bytes);
+        static_assert(k_max_decode_m * sizeof(int32_t) <= 64);
+        const std::size_t o_pos = o_tok + 64;
         const std::size_t o_emb =
             model::bump_offset(b, static_cast<std::size_t>(k_max_decode_m) * model_.hidden * 2, k_align_bytes);
         const std::size_t o_hc =
@@ -634,11 +689,12 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         }
         state_->io_pinned = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(io_bytes);
         std::byte* p = state_->io_pinned.data();
+        std::memset(p, 0, 64);
         state_->host_tokens_pinned = reinterpret_cast<int32_t*>(p);
         state_->host_pos_pinned = reinterpret_cast<int64_t*>(p + 64);
         state_->host_out_token_pinned = reinterpret_cast<int32_t*>(p + 128);
         state_->host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(p + 192);
-        state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
+        state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 316);
         constexpr std::size_t k_wide_slot_bytes =
             static_cast<std::size_t>(draft::k_suffix_wide_max_tokens + 1) * sizeof(int32_t);
         static_assert(512 + 2 * k_wide_slot_bytes <= 4096);
@@ -732,6 +788,48 @@ void Qwen4Runtime::allocate_scratch() {
         }
     }
     state_->prefill_scratch.resize(std::max(peak_prefill, std::size_t{4096}));
+    if (!cfg_.tree.enabled()) return;
+    if (cfg_.tree.pack_fp8) cache_fp8_rows();
+    if (cfg_.tree.pack_hc && state_->hc_tiles.empty()) {
+        constexpr std::size_t bytes = 17u * 32 * 4352;
+        constexpr std::size_t scratch = 81920;
+        std::vector<weights::Dense> selected;
+        for (const auto& layer : weights_->layers) {
+            for (const auto* hc : {&layer.hc_attn, &layer.hc_mlp}) {
+                const auto& w = hc->down_inject;
+                if (w.data && w.scales && w.cols == 8192 && w.rows == 260 &&
+                    w.format == weights::DenseFormat::q8_0 &&
+                    state_->hc_tiles.emplace(w.data, nullptr).second) selected.push_back(w);
+            }
+        }
+        SEPPIA_CHECK(selected.size() == 80, "Expected 80 merged HC Q8 projections");
+        state_->hc_storage.resize(scratch + bytes * selected.size());
+        CUDA_CHECK(cudaMemsetAsync(state_->hc_storage.at(0), 0, scratch, stream_.get()));
+        for (std::size_t i = 0; i < selected.size(); ++i) {
+            auto* dst = state_->hc_storage.at(scratch + i * bytes);
+            kernels_q4::init_panel(selected[i], dst, stream_.get());
+            state_->hc_tiles.at(selected[i].data) = dst;
+        }
+        std::fprintf(stderr, "[hc-packed] %zu %zu\n", selected.size(), scratch + bytes * selected.size());
+    }
+    if (cfg_.tree.pack_gdn && state_->gdn_tiles.empty()) {
+        constexpr std::size_t bytes = 12288u * 8 * 176;
+        std::vector<weights::Dense> selected;
+        for (const auto& layer : weights_->layers) {
+            const auto& w = layer.gdn.qkv_z;
+            if (w.data && w.cols == 2048 && w.rows == 12288 &&
+                w.format == weights::DenseFormat::q5_k &&
+                state_->gdn_tiles.emplace(w.data, nullptr).second) selected.push_back(w);
+        }
+        SEPPIA_CHECK(selected.size() == 30, "Expected 30 merged Q5_K GDN projections");
+        state_->gdn_storage.resize(bytes * selected.size());
+        for (std::size_t i = 0; i < selected.size(); ++i) {
+            auto* dst = state_->gdn_storage.at(i * bytes);
+            kernels_q4::pack_gdn(selected[i], dst, stream_.get());
+            state_->gdn_tiles.at(selected[i].data) = dst;
+        }
+        std::fprintf(stderr, "[gdn-packed] %zu %zu\n", selected.size(), bytes * selected.size());
+    }
 }
 
 void Qwen4Runtime::ensure_kv_capacity(int needed_tokens) {
@@ -780,7 +878,7 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
                 1, static_cast<int>(math::ceil_div(deficit, weights_->moe_cache_slot_bytes)));
             const int next_slots = std::max(weights_->moe_cache_floor_slots,
                                             weights_->moe_cache_live_slots - drop);
-            if (weights_->set_moe_cache_slots(next_slots, stream_.get())) graphs_.clear();
+            if (weights_->set_moe_cache_slots(next_slots, stream_.get())) clear_graphs();
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         }
     }
@@ -842,7 +940,7 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
     }
     if (next_slots > weights_->moe_cache_live_slots) {
         const int prev_slots = weights_->moe_cache_live_slots;
-        if (weights_->set_moe_cache_slots(next_slots, stream_.get())) graphs_.clear();
+        if (weights_->set_moe_cache_slots(next_slots, stream_.get())) clear_graphs();
         char msg[160];
         std::snprintf(msg, sizeof(msg),
                       "qwen4: kv-shrink %d -> %d tokens, moe-cache %d -> %d/%d slots",
@@ -853,7 +951,7 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
 }
 
 void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
-    graphs_.clear();
+    clear_graphs();
     allocate_state(fitted_ctx_tokens);
     allocate_scratch();
     resize_mtp_drafter_ctx(drafter_, fitted_ctx_tokens);
@@ -867,6 +965,8 @@ void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
 }
 
 void Qwen4Runtime::reset_state() {
+    state_->keep_half = false;
+    state_->saving_wide = nullptr;
     if (state_->gdn_arena) {
         CUDA_CHECK(cudaMemsetAsync(state_->gdn_arena.data(), 0,
                                    state_->gdn_arena.capacity_bytes(), stream_.get()));

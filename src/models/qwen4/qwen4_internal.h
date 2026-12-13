@@ -42,6 +42,7 @@
 #include <thread>
 #include <variant>
 #include <vector>
+#include <unordered_map>
 
 namespace seppia::models::qwen4 {
 
@@ -167,7 +168,15 @@ struct GraphKey {
     bool operator==(const GraphKey&) const noexcept = default;
 };
 
+struct GraphCounts {
+    int hits = 0;
+    int captures = 0;
+    int fallbacks = 0;
+    int invalidations = 0;
+};
+
 struct State {
+    GraphCounts counts[2][2][8]{};
     kv::Format kv_fmt = kv::Format::fp8;
     int max_ctx = 0;
     int mapped_ctx = 0;
@@ -193,6 +202,14 @@ struct State {
     cuda::Arena qsa_tail_arena;
     std::array<cuda::Heap, kv::k_max_full_visits> qsa_pool_heaps;
     float* qsa_k_tail[kv::k_max_full_visits]{};
+    float* qsa_tail_snap[kv::k_max_full_visits]{};
+    uint8_t* tree_pool[kv::k_max_full_visits]{};
+    float* branch_state = nullptr;
+    uint32_t host_paths[8]{};
+    bool keep_half = false;
+    const uint32_t* paths() const noexcept {
+        return branch_state ? reinterpret_cast<const uint32_t*>(dev_pos + 2) : nullptr;
+    }
     uint8_t* qsa_k_pool[kv::k_max_full_visits]{};
 
     cuda::Arena gdn_arena;
@@ -203,6 +220,7 @@ struct State {
     float* ple_conv = nullptr;
 
     cuda::Arena snap_arena;
+    kernels_q4::WideTape* saving_wide = nullptr;
     std::vector<float*> gdn_conv_snap;
     std::vector<__half*> gdn_rec_snap;
     float* ple_conv_snap = nullptr;
@@ -254,6 +272,17 @@ struct State {
 
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
+    struct PackedRows {
+        weights::Dense weight;
+        uint8_t* data = nullptr;
+        float* scales = nullptr;
+    };
+    cuda::Arena projection_storage;
+    cuda::Arena gdn_storage;
+    cuda::Arena hc_storage;
+    std::unordered_map<const void*, const void*> hc_tiles;
+    std::unordered_map<const void*, const void*> gdn_tiles;
+    std::unordered_map<const void*, PackedRows> projections;
 
     cuda::OwnedStream aux_stream;
     cuda::Event fork_event;
@@ -351,6 +380,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void reset_state() override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
+    void set_tree_inputs(std::span<const int32_t> tokens, int position, const int* parents);
     const float* run_step(int m) override;
     const float* run_step_eager(int m) override;
     void run_greedy_step1() override;
@@ -387,6 +417,14 @@ class Qwen4Runtime final : public ModelRuntime {
   private:
     friend class MtpDrafter;
 
+    SpecStats run_tree_decode(int32_t anchor, int start_pos, int max_new_tokens,
+                              std::span<const int32_t> stop_ids, draft::Drafter& drafter,
+                              const nn::Sampler& sampler, uint64_t draft_seed,
+                              const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                              CancelToken cancel);
+    void clear_graphs();
+    void report_graphs();
+    void cache_fp8_rows();
     nn::Linear make_linear(const weights::Dense& w) const noexcept;
     nn::LmHead make_lm_head() const noexcept;
     struct QuantAct {
@@ -427,8 +465,9 @@ class Qwen4Runtime final : public ModelRuntime {
     void set_kv_mapped_tokens(int target_tokens);
     void grow_kv_mapped(int target_tokens);
     void shrink_kv_mapped(int target_tokens);
-    void stage_ple_async(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens);
-    void stage_ple_from_history(std::span<const int32_t> tokens);
+    void stage_ple_async(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens,
+                         bool tree = false);
+    void stage_ple_from_history(std::span<const int32_t> tokens, bool tree = false);
     void pretouch_ple_async(std::span<const int32_t> tokens,
                             std::span<const int32_t> prev_tokens);
     void stage_embed_if_host(std::span<const int32_t> tokens);
@@ -448,7 +487,7 @@ class Qwen4Runtime final : public ModelRuntime {
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                                             int pos0, const int64_t* pos_dev,
                                             const int32_t* mrope_thw, bool is_prefill,
-                                            bool sparse_qsa) const;
+                                            bool sparse_qsa, bool record_snapshots) const;
     void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                              bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
                              const float* inject_w, const float* next_norm_w,
@@ -476,8 +515,13 @@ class Qwen4Runtime final : public ModelRuntime {
     const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
     std::size_t wide_ckpt_bytes() const noexcept;
     void copy_wide_checkpoint(bool save);
+    kernels_q4::WideTape* wide_tape() const;
+    void restore_wide_prefix(int pos, int keep);
     WidePassOut run_wide_layers(std::span<const int32_t> tokens, int pos0, int pinned_slot,
                                 bool record_taps, bool need_final_h);
+    WideVerifyOut verify_history(std::span<const int32_t> batch_tokens, int round_pos,
+                                 const nn::Sampler& sampler, const kernels::head::Workspace& hws,
+                                 draft::Drafter& drafter);
     WideVerifyOut verify_wide_round(std::span<const int32_t> batch_tokens, int round_pos,
                                     bool need_dflash_taps, const nn::Sampler& sampler,
                                     const kernels::head::Workspace& hws,

@@ -59,13 +59,13 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                        __nv_bfloat16* k_out, __nv_bfloat16* v_out, int tokens, int q_heads,
                        int kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool apply_rope,
-                       cudaStream_t stream);
+                       cudaStream_t stream, const uint32_t* paths = nullptr);
 
 void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const float* q_norm_w,
                        __nv_bfloat16* q_out, __nv_bfloat16* k_out, int tokens, int idx_q_heads,
                        int idx_kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool prepare_q, bool copy_k,
-                       cudaStream_t stream);
+                       cudaStream_t stream, const uint32_t* paths = nullptr);
 
 void gdn_compute_gates_strided(const __nv_bfloat16* ba, int ba_row_stride, const float* a_log,
                                const float* dt_bias, int tokens, int v_heads, float* g_out,
@@ -88,7 +88,7 @@ void ple_dilated_conv1d_silu_add(const __nv_bfloat16* x_norm, const __nv_bfloat1
                                  __nv_bfloat16* hc_state, int tokens, int channels, int conv_k,
                                  int dilation, cudaStream_t stream,
                                  float* state_snapshots = nullptr, int commit_tokens = -1,
-                                 int snap_tokens = -1);
+                                 int snap_tokens = -1, const uint32_t* paths = nullptr);
 
 void dequant_ple_scalar(const void* src, weights::Storage storage, float scale, int elems,
                         __nv_bfloat16* dst, cudaStream_t stream);
@@ -109,8 +109,49 @@ struct RollbackRegion {
 static_assert(std::is_trivially_copyable_v<RollbackRegion>);
 static_assert(!std::is_polymorphic_v<RollbackRegion>);
 
+struct alignas(16) WideDelta {
+    __nv_bfloat16 raw[64][8192];
+    __nv_bfloat16 conv[64][8192];
+    float gate[64][32];
+    float beta[64][32];
+};
+
+struct alignas(16) WideTape {
+    WideDelta delta[30];
+    __nv_bfloat16 ple[64][8192];
+    __nv_bfloat16 index[10][64][128];
+    __nv_bfloat16 out[64][4096];
+};
+
+struct WideHistory {
+    float* conv[30];
+    float* ple;
+    float* tail[10];
+    int pos;
+    int keep;
+};
+
+void save_delta(WideDelta* dst, const __nv_bfloat16* raw, int stride,
+                const __nv_bfloat16* conv, const float* gate, const float* beta,
+                int rows, cudaStream_t stream);
+void restore_history(const WideTape* tape, const WideHistory& dest, cudaStream_t stream);
+
+struct TreeCommit {
+    static constexpr int k_layers = 10;
+    void* k[k_layers]{};
+    void* v[k_layers]{};
+    uint8_t* pool[k_layers]{};
+    uint8_t* candidates[k_layers]{};
+    uint16_t* taps = nullptr;
+    int kv_bytes = 0;
+    int tap_bytes = 0;
+    int pos = 0;
+    uint32_t path = 0;
+};
+void commit_tree(const TreeCommit& args, cudaStream_t stream);
+
 void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regions, int total_ctas,
-                                int accepted_idx, cudaStream_t stream);
+                                int accepted_idx, cudaStream_t stream, uint32_t path = 0xffffffffu);
 
 void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
                             int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,
@@ -124,4 +165,9 @@ void mtp_add_broadcast_bf16(const __nv_bfloat16* h_proj, const __nv_bfloat16* e_
                             __nv_bfloat16* out, int tokens, int hidden, int hc_count,
                             cudaStream_t stream);
 
+void pack_gdn(const weights::Dense& w, void* dst, cudaStream_t stream);
+void project_gdn(const void* ptr, int rows, const int32_t* x, const float* ds,
+                 __nv_bfloat16* y, bool strided, cudaStream_t stream);
+void init_panel(const weights::Dense&, void*, cudaStream_t);
+void panel_down(const void*, void*, const int*, const float*, int*, float*, float*, bool, cudaStream_t);
 }  // namespace seppia::models::qwen4::kernels_q4

@@ -706,7 +706,7 @@ ple_dilated_conv_k4d3_kernel(const __nv_bfloat16* __restrict__ x_norm,
                              const float* __restrict__ conv_w, const float* state_in,
                              float* state_out, __nv_bfloat16* __restrict__ hc_state,
                              int tokens, int channels, float* __restrict__ state_snapshots,
-                             int commit_tokens, int eff_snap) {
+                             int commit_tokens, int eff_snap, const uint32_t* paths) {
     const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     if (c >= channels) return;
 
@@ -740,6 +740,21 @@ ple_dilated_conv_k4d3_kernel(const __nv_bfloat16* __restrict__ x_norm,
     }
 
     for (int t = 0; t < tokens; ++t) {
+        if (paths && t > 0) {
+            const int parent = (paths[t] >> 27) & 7;
+            if (parent != t - 1) {
+                const float* snap = state_snapshots + static_cast<std::size_t>(parent) * 9 * C;
+                s0 = snap[0 * C + c];
+                s1 = snap[1 * C + c];
+                s2 = snap[2 * C + c];
+                s3 = snap[3 * C + c];
+                s4 = snap[4 * C + c];
+                s5 = snap[5 * C + c];
+                s6 = snap[6 * C + c];
+                s7 = snap[7 * C + c];
+                s8 = snap[8 * C + c];
+            }
+        }
         const std::size_t off = static_cast<std::size_t>(t) * C + c;
         const float xt = __bfloat162float(x_norm[off]);
         const float acc = fmaf(w3, xt, fmaf(w2, s6, fmaf(w1, s3, w0 * s0)));
@@ -865,9 +880,78 @@ __device__ __forceinline__ void rollback_copy_tile(const void* snap_base, std::s
     }
 }
 
+// One rollback CTA owns 64 rows of a single 128 x 128 state head.
+template<bool Audit, bool KeepHalf>
+__device__ __forceinline__ void commit_updates(float* __restrict__ snapshots,
+                                              float* __restrict__ dst, int base,
+                                              int winner, uint32_t path, int tid) {
+    static_assert(k_rollback_cta_elems == 8192 && k_threads == 256);
+    constexpr int words = 32 * 128 * 128 / 2;
+    const float* tape = snapshots + (Audit ? 9 * words : 0);
+    auto* half_state = reinterpret_cast<__half*>(snapshots + (Audit ? 10 : 1) * words) + base;
+    const int head = base / (128 * 128);
+    const int row = (base / 128) % 128 + (tid >> 5);
+    const int col = (tid & 31) * 4;
+    auto* values = reinterpret_cast<float4*>(dst);
+    float4 s[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int index = i * 256 + tid;
+        if (KeepHalf && (path >> 31)) {
+            const auto* p = reinterpret_cast<const __half2*>(half_state) + index*2;
+            const float2 a = __half22float2(p[0]), b = __half22float2(p[1]);
+            s[i] = make_float4(a.x, a.y, b.x, b.y);
+        } else s[i] = values[index];
+    }
+    const int depth = (path >> 24) & 7;
+#pragma unroll 1
+    for (int step = 0; step <= depth; ++step) {
+        const int node = (path >> (3 * step)) & 7;
+        const float* update = tape + (node * 32 + head) * 260;
+        const float4 k = *reinterpret_cast<const float4*>(update + col);
+        const float decay = update[256];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float d = update[128 + row + i * 8];
+            s[i].x = fmaf(k.x, d, s[i].x * decay);
+            s[i].y = fmaf(k.y, d, s[i].y * decay);
+            s[i].z = fmaf(k.z, d, s[i].z * decay);
+            s[i].w = fmaf(k.w, d, s[i].w * decay);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float4 result = s[i];
+        if (winner != 7) {
+            if constexpr (KeepHalf) {
+                auto* p = reinterpret_cast<__half2*>(half_state) + (i*256 + tid)*2;
+                p[0] = __floats2half2_rn(result.x, result.y);
+                p[1] = __floats2half2_rn(result.z, result.w);
+                if constexpr (!Audit) continue;
+            }
+            // Old rollback rounds exactly once at the chosen row.
+            result.x = __half2float(__float2half_rn(result.x));
+            result.y = __half2float(__float2half_rn(result.y));
+            result.z = __half2float(__float2half_rn(result.z));
+            result.w = __half2float(__float2half_rn(result.w));
+        }
+        if constexpr (Audit) {
+            const int offset = base + (i * 256 + tid) * 4;
+            const float got[4] = {result.x, result.y, result.z, result.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float ref = winner == 7 ? snapshots[7 * words + offset + j] :
+                    __half2float(reinterpret_cast<const __half*>(snapshots + winner * words)[offset+j]);
+                if (__float_as_uint(got[j]) != __float_as_uint(ref)) asm volatile("trap;");
+            }
+        }
+        values[i * 256 + tid] = result;
+    }
+}
+
 __global__ void __launch_bounds__(k_threads)
 rollback_recurrent_batched_kernel(const RollbackRegion* __restrict__ regions, int num_regions,
-                                  int accepted_idx) {
+                                  int accepted_idx, uint32_t path) {
     __shared__ RollbackRegion sm_reg;
     const int tid = static_cast<int>(threadIdx.x);
     if (tid == 0) {
@@ -889,6 +973,19 @@ rollback_recurrent_batched_kernel(const RollbackRegion* __restrict__ regions, in
     const std::size_t rem = sm_reg.elems - base;
     const std::size_t snap_off = static_cast<std::size_t>(accepted_idx) * sm_reg.elems + base;
     float* const dst = sm_reg.dst + base;
+    if (path == 0xfffffffeu) {
+        if (sm_reg.is_f16) rollback_copy_tile<__half>(sm_reg.snap_base, snap_off, dst, rem, tid);
+        return;
+    }
+    if (path != 0xffffffffu) {
+        if (sm_reg.is_f16) {
+            commit_updates<false, true>(static_cast<float*>(const_cast<void*>(sm_reg.snap_base)), dst,
+                                  int(base), accepted_idx, path, tid);
+            return;
+        }
+        // The convolution and indexer already hold row 7 on full acceptance.
+        if (accepted_idx == 7) return;
+    }
     if (sm_reg.is_f16) rollback_copy_tile<__half>(sm_reg.snap_base, snap_off, dst, rem, tid);
     else rollback_copy_tile<float>(sm_reg.snap_base, snap_off, dst, rem, tid);
 }
@@ -967,7 +1064,7 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
                          __nv_bfloat16* __restrict__ v_out, int q_heads, int kv_heads,
                          int total_slots, int head_dim, int rotary_dim, float eps,
                          float neg_2_log_theta_over_d, int64_t pos0,
-                         const int64_t* __restrict__ pos_dev, bool apply_rope) {
+                         const int64_t* __restrict__ pos_dev, bool apply_rope, const uint32_t* paths) {
     __shared__ float smem[k_threads >> 5];
     __shared__ float s_rot[k_threads];
 
@@ -1004,7 +1101,8 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
         norm_w = k_norm_w;
     }
 
-    const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
+    const int depth = paths ? static_cast<int>((paths[token] >> 24) & 7) : token;
+    const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + depth) : (pos0 + token);
     rmsnorm_neox_rope_head<k_threads>(src, norm_w, dst, head_dim, rotary_dim, eps,
                                       neg_2_log_theta_over_d, pos, apply_rope, smem, s_rot);
 }
@@ -1017,7 +1115,7 @@ qsa_idx_prep_bf16_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                          __nv_bfloat16* __restrict__ k_out, int idx_q_heads, int idx_kv_heads,
                          int q_slots, int total_slots, int head_dim, int rotary_dim, float eps,
                          float neg_2_log_theta_over_d, int64_t pos0,
-                         const int64_t* __restrict__ pos_dev) {
+                         const int64_t* __restrict__ pos_dev, const uint32_t* paths) {
     __shared__ float smem[k_idx_threads >> 5];
     __shared__ float s_rot[k_idx_threads];
 
@@ -1042,7 +1140,8 @@ qsa_idx_prep_bf16_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                                static_cast<std::size_t>(slot) * head_dim;
     __nv_bfloat16* dst = q_out + (static_cast<std::size_t>(token) * idx_q_heads + slot) * head_dim;
 
-    const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
+    const int depth = paths ? static_cast<int>((paths[token] >> 24) & 7) : token;
+    const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + depth) : (pos0 + token);
     rmsnorm_neox_rope_head<k_idx_threads>(src, q_norm_w, dst, head_dim, rotary_dim, eps,
                                           neg_2_log_theta_over_d, pos, true, smem, s_rot);
 }
@@ -1376,7 +1475,7 @@ void ple_dilated_conv1d_silu_add(const __nv_bfloat16* x_norm, const __nv_bfloat1
                                  const float* conv_w, const float* state_in, float* state_out,
                                  __nv_bfloat16* hc_state, int tokens, int channels, int conv_k,
                                  int dilation, cudaStream_t stream, float* state_snapshots,
-                                 int commit_tokens, int snap_tokens) {
+                                 int commit_tokens, int snap_tokens, const uint32_t* paths) {
     if (tokens <= 0) return;
     SEPPIA_CHECK(conv_k == 4 && dilation == 3,
                  "qwen4: ple_dilated_conv1d_silu_add requires conv_k=4, dilation=3");
@@ -1385,7 +1484,7 @@ void ple_dilated_conv1d_silu_add(const __nv_bfloat16* x_norm, const __nv_bfloat1
     const unsigned grid = static_cast<unsigned>(math::ceil_div(channels, k_threads));
     ple_dilated_conv_k4d3_kernel<<<grid, k_threads, 0, stream>>>(
         x_norm, gated_val, conv_w, state_in, state_out, hc_state, tokens, channels, state_snapshots,
-        commit_tokens, eff_snap);
+        commit_tokens, eff_snap, paths);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1417,11 +1516,11 @@ void select_row_bf16(const __nv_bfloat16* src, int row_idx, int cols, __nv_bfloa
 }
 
 void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regions, int total_ctas,
-                                int accepted_idx, cudaStream_t stream) {
+                                int accepted_idx, cudaStream_t stream, uint32_t path) {
     if (num_regions <= 0 || total_ctas <= 0) return;
     SEPPIA_CHECK(dev_regions != nullptr, "qwen4::rollback_recurrent_batched: null dev_regions");
     rollback_recurrent_batched_kernel<<<static_cast<unsigned>(total_ctas), k_threads, 0, stream>>>(
-        dev_regions, num_regions, accepted_idx);
+        dev_regions, num_regions, accepted_idx, path);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1558,7 +1657,7 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                        __nv_bfloat16* k_out, __nv_bfloat16* v_out, int tokens, int q_heads,
                        int kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool apply_rope,
-                       cudaStream_t stream) {
+                       cudaStream_t stream, const uint32_t* paths) {
     if (tokens <= 0) return;
     SEPPIA_CHECK(qg != nullptr && k_src != nullptr && q_out != nullptr && k_out != nullptr,
                  "qwen4::qsa_qkv_prep_bf16: null pointer");
@@ -1578,7 +1677,7 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
     qsa_qkv_prep_bf16_kernel<<<grid, k_threads, 0, stream>>>(
         qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
         k_out, v_out, q_heads, kv_heads, total_slots, head_dim, rotary_dim, eps,
-        neg_2_log_theta_over_d, pos0, pos_dev, apply_rope);
+        neg_2_log_theta_over_d, pos0, pos_dev, apply_rope, paths);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1586,7 +1685,7 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
                        __nv_bfloat16* q_out, __nv_bfloat16* k_out, int tokens, int idx_q_heads,
                        int idx_kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool prepare_q, bool copy_k,
-                       cudaStream_t stream) {
+                       cudaStream_t stream, const uint32_t* paths) {
     if (tokens <= 0) return;
     const int q_slots = prepare_q ? idx_q_heads : 0;
     const int k_slots = copy_k ? idx_kv_heads : 0;
@@ -1608,7 +1707,7 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
     const unsigned grid = static_cast<unsigned>(tokens * total_slots);
     qsa_idx_prep_bf16_kernel<<<grid, k_idx_threads, 0, stream>>>(
         qk_src, src_row_stride, q_norm_w, q_out, k_out, idx_q_heads, idx_kv_heads, q_slots,
-        total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d, pos0, pos_dev);
+        total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d, pos0, pos_dev, paths);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1640,4 +1739,100 @@ void scale_i32_to_bf16_unpad(const int32_t* src, int src_ld, __nv_bfloat16* dst,
                        "qwen4::scale_i32_to_bf16_unpad: invalid arguments", stream);
 }
 
+// Every thread owns its vector columns across all rows. Children always
+// follow their parents, so ascending gathers cannot destroy a later source.
+__global__ void __launch_bounds__(256)
+commit_tree_kernel(const __grid_constant__ TreeCommit args) {
+    constexpr int layers = TreeCommit::k_layers;
+    const int block = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    const int depth = (args.path >> 24) & 7;
+    if (block < layers) {
+        if (lane < 8) {
+            auto* dst = reinterpret_cast<uint4*>(args.pool[block]);
+            const auto* src = reinterpret_cast<const uint4*>(args.candidates[block]);
+            for (int d = 0; d <= depth; ++d) {
+                if (((args.pos + d) & 3) != 3) continue;
+                const int row = (args.path >> (3 * d)) & 7;
+                dst[((args.pos + d) >> 2) * 8 + lane] = src[row * 8 + lane];
+            }
+        }
+        return;
+    }
+
+    const bool taps = block >= 3 * layers;
+    const int layer = (block - layers) / 2;
+    auto* rows = taps ? reinterpret_cast<uint4*>(args.taps) :
+        reinterpret_cast<uint4*>((block - layers) & 1 ? args.v[layer] : args.k[layer]);
+    const int stride = (taps ? args.tap_bytes : args.kv_bytes) / 16;
+    const int start = taps ? 0 : args.pos;
+    const int i0 = lane + (taps ? (block - 3 * layers) * 256 : 0);
+    for (int i = i0; i < stride; i += taps ? stride : 256) {
+        for (int d = 1; d <= depth; ++d) {
+            const int row = (args.path >> (3 * d)) & 7;
+            if (row != d) rows[(start + d) * stride + i] = rows[(start + row) * stride + i];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+save_delta_kernel(WideDelta* __restrict__ dst, const __nv_bfloat16* __restrict__ raw,
+                  int stride, const __nv_bfloat16* __restrict__ conv,
+                  const float* __restrict__ gate, const float* __restrict__ beta) {
+    const int t = static_cast<int>(blockIdx.y);
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const uint4 x = reinterpret_cast<const uint4*>(raw + t * stride)[i];
+    const uint4 y = reinterpret_cast<const uint4*>(conv + t * 8192)[i];
+    reinterpret_cast<uint4*>(dst->raw[t])[i] = x;
+    reinterpret_cast<uint4*>(dst->conv[t])[i] = y;
+    if (i < 32) {
+        dst->gate[t][i] = gate[t * 32 + i];
+        dst->beta[t][i] = beta[t * 32 + i];
+    }
+}
+
+void save_delta(WideDelta* dst, const __nv_bfloat16* raw, int stride,
+                const __nv_bfloat16* conv, const float* gate, const float* beta,
+                int rows, cudaStream_t stream) {
+    save_delta_kernel<<<dim3(4, rows), 256, 0, stream>>>(dst, raw, stride, conv, gate, beta);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void __launch_bounds__(256)
+restore_history_kernel(const WideTape* __restrict__ tape, const __grid_constant__ WideHistory args) {
+    const int layer = static_cast<int>(blockIdx.y);
+    const int c = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (layer < 31) {
+        const bool ple = layer == 30;
+        const int rows = ple ? 9 : 3;
+        float* dst = ple ? args.ple : args.conv[layer];
+        for (int j = 0; j < rows; ++j) {
+            const int t = args.keep + j - rows;
+            dst[j * 8192 + c] = t < 0 ? dst[(args.keep + j) * 8192 + c] :
+                __bfloat162float(ple ? tape->ple[t][c] : tape->delta[layer].raw[t][c]);
+        }
+    } else if (c < 10 * 128) {
+        const int f = c / 128;
+        const int d = c & 127;
+        const int n = (args.pos + args.keep) & 3;
+        for (int j = 0; j < n; ++j) {
+            const int t = args.keep - n + j;
+            if (t >= 0) args.tail[f][j * 128 + d] = __bfloat162float(tape->index[f][t][d]);
+        }
+    }
+}
+
+void restore_history(const WideTape* tape, const WideHistory& dest, cudaStream_t stream) {
+    restore_history_kernel<<<dim3(32, 32), 256, 0, stream>>>(tape, dest);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void commit_tree(const TreeCommit& args, cudaStream_t stream) {
+    const int blocks = 3 * TreeCommit::k_layers + (args.tap_bytes + 4095) / 4096;
+    commit_tree_kernel<<<blocks, 256, 0, stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace seppia::models::qwen4::kernels_q4
+
+#include "models/qwen4/kernels/hc_panel.cuh"
