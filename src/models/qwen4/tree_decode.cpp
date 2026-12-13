@@ -101,12 +101,11 @@ SpecStats Qwen4Runtime::run_tree_decode(
             1, stream_.get(), 0xfffffffeu);
         state_->keep_half = false;
     };
-    HistoryLookup history(start_pos + std::min(max_new_tokens, state_->max_ctx - start_pos));
-    const int lookup_cap = cfg_.tree.wide_history ? (can_wide_verify ? wide_chunk_cap : 0)
-                                                  : k_max_decode_m;
+    HistoryLookup history(start_pos + std::min(max_new_tokens, state_->max_ctx - start_pos),
+                          cfg_.tree.guard_history);
     const auto prepare_lookup = [&]() {
-        const int cap = std::min({lookup_cap, state_->max_ctx - pos,
-                                  max_new_tokens - stats.generated_tokens});
+        const int cap = can_wide_verify ? std::min({wide_chunk_cap, state_->max_ctx - pos,
+                                                     max_new_tokens - stats.generated_tokens}) : 0;
         if (history.prepare(state_->token_history, anchor, cap)) {
             drafter.set_suffix(history.hint.data(), stream_.get());
         }

@@ -109,11 +109,11 @@ void test_ctx_and_budget_parsers() {
 
 void test_env_parsing() {
     SEPPIA_TEST_CHECK(!Options{}.drafter.tree.enabled());
-    SEPPIA_TEST_CHECK(Options{}.drafter.tree.wide_history);
+    SEPPIA_TEST_CHECK(!Options{}.drafter.tree.guard_history);
     {
-        test::ScopedEnv wide("SEPPIA_TREE_WIDE", "0");
+        test::ScopedEnv guard("SEPPIA_TREE_GUARD_HISTORY", "1");
         test::ScopedEnv mode("SEPPIA_QWEN4_TREE", "off");
-        SEPPIA_TEST_CHECK(options_from_env().drafter.tree.wide_history);
+        SEPPIA_TEST_CHECK(!options_from_env().drafter.tree.guard_history);
     }
     {
         test::ScopedEnv mode("SEPPIA_QWEN4_TREE", "treeconv");
@@ -131,8 +131,8 @@ void test_env_parsing() {
         test::ScopedEnv mode("SEPPIA_QWEN4_TREE", "fulltree");
         SEPPIA_TEST_CHECK(options_from_env().drafter.tree.mode == draft::TreeMode::fulltree);
         test::ScopedEnv decision("SEPPIA_TREE_DECISION", "device");
-        test::ScopedEnv wide("SEPPIA_TREE_WIDE", "0");
-        SEPPIA_TEST_CHECK(!options_from_env().drafter.tree.wide_history);
+        test::ScopedEnv guard("SEPPIA_TREE_GUARD_HISTORY", "1");
+        SEPPIA_TEST_CHECK(options_from_env().drafter.tree.guard_history);
         test::ScopedEnv head("SEPPIA_TREE_HEAD_ARGMAX", "1");
         SEPPIA_TEST_CHECK(options_from_env().drafter.tree.head_argmax);
         test::ScopedEnv stage("SEPPIA_TREE_OVERLAP_STAGE", "1");

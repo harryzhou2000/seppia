@@ -59,7 +59,7 @@ struct TreeOptions {
     bool pack_fp8 = true;
     bool pack_gdn = true;
     bool pack_hc = true;
-    bool wide_history = true;
+    bool guard_history = false;
 
     bool enabled() const noexcept { return mode != TreeMode::off; }
 };

@@ -32,6 +32,13 @@ class HistoryLookup {
     };
     std::array<Runs, 3> runs_{{{47, 3}, {96, 4}, {147, 3}}};
     int group_ = -1;
+    bool guard_ = false;
+    int misses_ = 0;
+    int complete_copies_ = 0;
+    int deferred_ = 0;
+    int resumed_ = 0;
+    static constexpr int k_miss_limit = 2;
+    static constexpr int k_copy_goal = 4;
 
     int choose_width(int max_rows) {
         if (match < 12) return 0;
@@ -82,8 +89,8 @@ public:
     double repair_ms = 0;
     using Clock = std::chrono::steady_clock;
 
-    explicit HistoryLookup(int capacity) :
-        index_(capacity > 65536 ? 262144 : capacity > 8192 ? 65536 : 8192) {
+    explicit HistoryLookup(int capacity, bool guard = false) :
+        index_(capacity > 65536 ? 262144 : capacity > 8192 ? 65536 : 8192), guard_(guard) {
         ids_.reserve(static_cast<std::size_t>(capacity));
     }
 
@@ -118,6 +125,10 @@ public:
             }
         }
         width = choose_width(max_rows);
+        if (width && misses_ == k_miss_limit) {
+            width = 0;
+            ++deferred_;
+        }
         if (!width && match >= 12 && max_rows >= 8 && available >= 7) {
             width = 8;
             ++direct;
@@ -140,13 +151,22 @@ public:
     void observe(int count, int32_t first) {
         if (width == 8) {
             window_ = count == 7 ? 16 : 8;
+            if (misses_ == k_miss_limit) {
+                complete_copies_ = count == 7 ? complete_copies_ + 1 : 0;
+                if (complete_copies_ == k_copy_goal) {
+                    misses_ = complete_copies_ = 0;
+                    ++resumed_;
+                }
+            }
             return;
         }
         if (!width) {
+            complete_copies_ = 0;
             if (match && first == hint[1]) ++short_hits;
             window_ = 8;
             return;
         }
+        if (guard_) misses_ = (count + 1) * 2 < width ? misses_ + 1 : 0;
         ++wide;
         proposed += width - 1;
         accepted += count;
@@ -159,6 +179,8 @@ public:
     }
 
     void report(int tokens) const {
+        if (guard_)
+            std::fprintf(stderr, "[tree-history] deferred=%d resumed=%d\n", deferred_, resumed_);
         std::fprintf(stderr, "[direct] %d %d\n", tokens, direct);
         std::fprintf(stderr, "[hybrid] %d %d %d %d %d %d %d %d %.3f %.3f\n",
                      tokens, grafts, short_hits, wide, proposed, accepted, repairs, retained,

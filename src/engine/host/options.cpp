@@ -187,8 +187,8 @@ Options options_from_env(Options base) {
             tree.overlap_stage = parse_env_bool("SEPPIA_TREE_OVERLAP_STAGE");
         if (!env::str("SEPPIA_TREE_MEMORY_STATS").empty())
             tree.memory_stats = parse_env_bool("SEPPIA_TREE_MEMORY_STATS");
-        if (!env::str("SEPPIA_TREE_WIDE").empty())
-            tree.wide_history = parse_env_bool("SEPPIA_TREE_WIDE");
+        if (!env::str("SEPPIA_TREE_GUARD_HISTORY").empty())
+            tree.guard_history = parse_env_bool("SEPPIA_TREE_GUARD_HISTORY");
         if (!env::str("SEPPIA_TREE_PACK_PATHS").empty())
             tree.pack_paths = parse_env_bool("SEPPIA_TREE_PACK_PATHS");
         if (!env::str("SEPPIA_TREE_PACK_FP8").empty())

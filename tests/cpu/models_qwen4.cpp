@@ -42,6 +42,35 @@ void test_narrow_history() {
     }
 }
 
+void test_history_backoff() {
+    for (const bool guard : {false, true}) {
+        q4::HistoryLookup lookup(512, guard);
+        std::vector<int32_t> ids;
+        for (int i = 0; i < 256; ++i) ids.push_back(i);
+        for (int start : {0, 64}) {
+            for (int i = 0; i < 24; ++i) ids.push_back(start + i);
+            lookup.prepare(ids, start + 24, 64);
+            SEPPIA_TEST_EQ(lookup.width, 64);
+            lookup.observe(0, 400);
+            ids.push_back(start + 24);
+            ids.push_back(400);
+        }
+        for (int i = 128; i < 152; ++i) ids.push_back(i);
+        lookup.prepare(ids, 152, 64);
+        SEPPIA_TEST_EQ(lookup.width, guard ? 8 : 64);
+        if (!guard) continue;
+        for (int anchor = 152; anchor < 184; anchor += 8) {
+            SEPPIA_TEST_EQ(lookup.width, 8);
+            lookup.observe(7, anchor + 1);
+            for (int i = 0; i < 8; ++i) ids.push_back(anchor + i);
+            lookup.prepare(ids, anchor + 8, 64);
+        }
+        SEPPIA_TEST_EQ(lookup.width, 64);
+        SEPPIA_TEST_EQ(lookup.direct, 4);
+        SEPPIA_TEST_EQ(lookup.wide, 2);
+    }
+}
+
 void write_synthetic_qwen4_gguf(const std::filesystem::path& path) {
     test::GgufWriter w;
     w.header(0, 27);
@@ -311,6 +340,7 @@ void test_ple_host_table_gather_and_pretouch() {
 
 int main() {
     test_narrow_history();
+    test_history_backoff();
     test_classify_and_detect();
     test_layer_pattern();
     test_ple_hash_parity();
