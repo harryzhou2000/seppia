@@ -1,3 +1,5 @@
+**Experimental Qwen4 fork** based on [sfumato-ai/seppia v0.6.4](https://github.com/sfumato-ai/seppia/tree/a0e33c296326dffbea5f23d7e76ab29b635fe69f). The [Business Source License 1.1](LICENSE) and its production use conditions apply. See [GeForce experiments](docs/QWEN4_GEFORCE.md) for the opt-in paths, limitations and validation.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seppia-banner-dark.png">
