@@ -308,13 +308,62 @@ __device__ __forceinline__ void bf16_mma_q4k_subblock(
     acc[3] = fmaf(d1, sd[3], fmaf(-mn1, sx1, acc[3]));
 }
 
+// One warp plans the reduction for one output token. Each lane sees up to
+// two distinct experts. Reconstruct first appearances after hiding siblings.
+__device__ __forceinline__ uint64_t combine_bits(uint64_t v) {
+    const auto lo = __reduce_or_sync(0xffffffffu, static_cast<unsigned>(v));
+    const auto hi = __reduce_or_sync(0xffffffffu, static_cast<unsigned>(v >> 32));
+    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+}
+
+__device__ __forceinline__ void make_path_plan(
+    const uint64_t* masks, int count, uint32_t path, int token, int lane, uint8_t* plan) {
+    // Entries above depth are zero, so they only select the root again.
+    uint64_t visible = 0xffu;
+#pragma unroll
+    for (int d = 1; d < 8; ++d) {
+        visible |= 0xffull << (8 * ((path >> (3 * d)) & 7));
+    }
+
+    uint64_t first[2];
+    unsigned slot_mask[2];
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int u = lane + pass * 32;
+        const uint64_t mask = u < count ? masks[u] & visible : 0ull;
+        first[pass] = mask & (0ull - mask);
+        slot_mask[pass] = static_cast<unsigned>((mask >> (8 * token)) & 0xffu);
+    }
+    const uint64_t starts = combine_bits(first[0] | first[1]);
+    // Transpose expert index so keys are ordered by virtual warp, then by
+    // position within the warp. Only this token's eight terms go into keys.
+    uint64_t keys = 0;
+    int key[2];
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int rank = __popcll(starts & (first[pass] - 1));
+        key[pass] = (rank & 7) * 8 + (rank >> 3);
+        if (slot_mask[pass]) keys |= 1ull << key[pass];
+    }
+    keys = combine_bits(keys);
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        if (slot_mask[pass]) {
+            const int k = key[pass];
+            const int place = __popcll(keys & ((1ull << k) - 1));
+            const bool last = ((keys >> k) & ((0xffu >> (k & 7)) & ~1u)) == 0;
+            plan[place] = static_cast<uint8_t>((__ffs(slot_mask[pass]) - 1) | (last ? 8 : 0));
+        }
+    }
+}
+
 template <int kH, int kI, int kExperts, bool Tree, l2::Evict E>
 __global__ void __launch_bounds__(256, 1)
 moe_down_q4k_bf16_mma_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                              const float* __restrict__ wts, const uint8_t* __restrict__ w, int m,
                              const float* __restrict__ conv_w, float* __restrict__ conv_state,
                              float* __restrict__ out, float* __restrict__ conv_hist,
-                             const uint8_t* __restrict__ tree_mask = nullptr) {
+                             const uint8_t* __restrict__ tree_mask, const uint32_t* paths) {
     static_assert(kI == 512);
     constexpr int k_warps = 8;
     constexpr int k_rows = 16;
@@ -342,6 +391,10 @@ moe_down_q4k_bf16_mma_kernel(const uint16_t* __restrict__ act, const int32_t* __
     const int nslots = m * k_topk;
     const uint64_t pol = l2::policy<E>();
 
+    static_assert(k_max_slots == 64 && k_topk == k_warps);
+    __shared__ uint8_t plan[k_max_m][k_topk];
+    const bool branched = paths && static_cast<int>((paths[m - 1] >> 24) & 7) != m - 1;
+    if (branched && tid < k_max_slots) plan[tid >> 3][tid & 7] = 0xffu;
     if (warp == 0) {
         auto* first_lo_slot = reinterpret_cast<uint8_t*>(s_w[0]);
         auto* hi_for_lo = reinterpret_cast<uint32_t*>(s_w[0]) + (kExperts / 4);
@@ -411,22 +464,40 @@ moe_down_q4k_bf16_mma_kernel(const uint16_t* __restrict__ act, const int32_t* __
                                       w0_lo, w0_hi, w1_lo, w1_hi, acc);
             }
         }
-        if (sl_c0 >= 0) {
-            const float w0 = swts[sl_c0];
-            out_r0[0] = __fadd_rn(out_r0[0], __fmul_rn(w0, round_bf16(acc[0])));
-            out_r1[0] = __fadd_rn(out_r1[0], __fmul_rn(w0, round_bf16(acc[2])));
-        }
-        if (sl_c1 >= 0) {
-            const float w1 = swts[sl_c1];
-            out_r0[1] = __fadd_rn(out_r0[1], __fmul_rn(w1, round_bf16(acc[1])));
-            out_r1[1] = __fadd_rn(out_r1[1], __fmul_rn(w1, round_bf16(acc[3])));
+        if (branched) {
+            if (sl_c0 >= 0) {
+                const int rank = sl_c0 & 7;
+                const float w0 = swts[sl_c0];
+                wred[rank][col0][g] = __fmul_rn(w0, round_bf16(acc[0]));
+                wred[rank][col0][g + 8] = __fmul_rn(w0, round_bf16(acc[2]));
+            }
+            if (sl_c1 >= 0) {
+                const int rank = sl_c1 & 7;
+                const float w1 = swts[sl_c1];
+                wred[rank][col1][g] = __fmul_rn(w1, round_bf16(acc[1]));
+                wred[rank][col1][g + 8] = __fmul_rn(w1, round_bf16(acc[3]));
+            }
+        } else {
+            if (sl_c0 >= 0) {
+                const float w0 = swts[sl_c0];
+                out_r0[0] = __fadd_rn(out_r0[0], __fmul_rn(w0, round_bf16(acc[0])));
+                out_r1[0] = __fadd_rn(out_r1[0], __fmul_rn(w0, round_bf16(acc[2])));
+            }
+            if (sl_c1 >= 0) {
+                const float w1 = swts[sl_c1];
+                out_r0[1] = __fadd_rn(out_r0[1], __fmul_rn(w1, round_bf16(acc[1])));
+                out_r1[1] = __fadd_rn(out_r1[1], __fmul_rn(w1, round_bf16(acc[3])));
+            }
         }
     }
-
-    wred[warp][2 * t][g] = out_r0[0];
-    wred[warp][2 * t + 1][g] = out_r0[1];
-    wred[warp][2 * t][g + 8] = out_r1[0];
-    wred[warp][2 * t + 1][g + 8] = out_r1[1];
+    if (branched) {
+        if (warp < m) make_path_plan(umask, u_count, paths[warp], warp, lane, plan[warp]);
+    } else {
+        wred[warp][2 * t][g] = out_r0[0];
+        wred[warp][2 * t + 1][g] = out_r0[1];
+        wred[warp][2 * t][g + 8] = out_r1[0];
+        wred[warp][2 * t + 1][g + 8] = out_r1[1];
+    }
     __syncthreads();
     pdl_trigger();
 
@@ -434,8 +505,22 @@ moe_down_q4k_bf16_mma_kernel(const uint16_t* __restrict__ act, const int32_t* __
         const int r = tid & 15;
         const int mi = tid >> 4;
         float s = 0.0f;
+        if (branched) {
+            float partial = 0.0f;
 #pragma unroll
-        for (int wp = 0; wp < k_warps; ++wp) s = __fadd_rn(s, wred[wp][mi][r]);
+            for (int i = 0; i < k_topk; ++i) {
+                const unsigned code = plan[mi][i];
+                if (code == 0xffu) continue;
+                partial = __fadd_rn(partial, wred[code & 7][mi][r]);
+                if (code & 8) {
+                    s = __fadd_rn(s, partial);
+                    partial = 0.0f;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int wp = 0; wp < k_warps; ++wp) s = __fadd_rn(s, wred[wp][mi][r]);
+        }
         const float rounded = round_bf16(s);
         if (!Tree && conv_w == nullptr) {
             out[static_cast<std::size_t>(mi) * kH + tile_row + r] = rounded;
@@ -729,7 +814,7 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
                 set_smem_carveout_once(k_fn, 100);
                 CUDA_CHECK(pdl_launch(k_fn, dim3(kH / 16), dim3(256), 0, stream, enable_pdl,
                                       act_bf16, idx, wts, w, m, conv_w, conv_state, out_f32,
-                                      conv_hist_f32, active_tree_mask));
+                                      conv_hist_f32, active_tree_mask, ws.paths));
             });
         }
     } else if (kF == ExpertFormat::q4_k && policy.cc >= 89) {
