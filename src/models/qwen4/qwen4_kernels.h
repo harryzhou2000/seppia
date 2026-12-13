@@ -140,6 +140,7 @@ struct TreePleView {
     static constexpr int slots = 4096;
     static constexpr int words = 18;
     static constexpr int heads = 16;
+    int mapped_heads = 0;
     static constexpr std::size_t cache_bytes =
         sizeof(uint32_t) * heads * (1 + slots * (1 + words));
     const uint32_t* table = nullptr;

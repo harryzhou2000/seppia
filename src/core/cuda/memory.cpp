@@ -304,19 +304,8 @@ bool ReadOnlyRegistration::try_register(const void* data, std::size_t bytes,
         return false;
     }
     const auto budget = align_page_checked(bytes + offset);
-    const auto mem = os::host_mem_info();
-    const auto physical = mem.available_bytes - std::min(mem.available_bytes, mem.reclaimable_ws_bytes);
-    if (!mem.total_bytes || budget > physical || physical - budget < headroom) {
-        error = "insufficient physical memory for read-only registration";
+    if (!can_reserve_pin(budget, headroom, &error) || !reserve_pin_quota(budget, &error))
         return false;
-    }
-    // The immutable pages have file backing. Reserve commit for the driver and page tables.
-    const auto overhead = std::max(std::size_t{64} << 20, budget / 64);
-    if (overhead > mem.commit_available_bytes || mem.commit_available_bytes - overhead < headroom) {
-        error = "insufficient commit headroom for read-only registration";
-        return false;
-    }
-    if (!reserve_pin_quota(budget, &error)) return false;
     void* base = const_cast<void*>(data);
     void* mapped = nullptr;
     auto status = cudaHostRegister(base, bytes, cudaHostRegisterMapped | cudaHostRegisterReadOnly);

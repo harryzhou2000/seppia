@@ -1,5 +1,10 @@
 #include "l0_common.h"
 #include "models/qwen4/qwen4_kernels.h"
+#include "models/qwen4/ple.h"
+
+#include <chrono>
+#include <fstream>
+#include <numeric>
 
 #include <array>
 #include <vector>
@@ -72,10 +77,122 @@ void test_decisions(GpuContext& ctx) {
     }
 }
 
+void test_ple(GpuContext& ctx, const char* model, const char* tape) {
+    namespace q4 = seppia::models::qwen4;
+    auto params = q4::PleParams::from_config(ModelConfig::qwen4_35b_a3b());
+    q4::PleHostTable table;
+    cuda::ReadOnlyRegistration registration;
+    TreePleView view{};
+    std::vector<uint32_t> fake;
+    DeviceArray<uint32_t> synthetic;
+    if (model) {
+        const checkpoint::Bundle bundle(model);
+        params = q4::PleParams::from_bundle(ModelConfig::qwen4_35b_a3b(), bundle);
+        SEPPIA_TEST_CHECK(table.load_from_bundle(params, bundle));
+        table.wait_prefault();
+        SEPPIA_TEST_CHECK(table.contiguous_data() && table.row_bytes() == 72);
+        std::string error;
+        if (!registration.try_register(table.contiguous_data(), table.total_rows() * 72,
+                                       std::size_t{4} << 30, error)) throw std::runtime_error(error);
+        view.table = static_cast<const uint32_t*>(registration.device_ptr());
+    } else {
+        fake.resize(16 * 8192 * 18);
+        std::iota(fake.begin(), fake.end(), 1u);
+        synthetic = DeviceArray<uint32_t>(fake);
+        view.table = synthetic.get();
+        for (int h = 0; h < 16; ++h) {
+            params.head_offsets[h] = 8192 * h;
+            params.head_vocab_sizes[h] = 8192;
+        }
+    }
+    view.mapped_heads = 16;
+    view.eos = params.eos_token_id;
+    std::copy_n(params.multipliers.begin(), 3, view.multipliers);
+    std::copy_n(params.head_offsets.begin(), 16, view.offsets);
+    std::copy_n(params.head_vocab_sizes.begin(), 16, view.sizes);
+    for (int h = 0; h < 16; ++h) {
+        SEPPIA_TEST_CHECK(view.sizes[h] > 0);
+        if (model) SEPPIA_TEST_CHECK(static_cast<uint64_t>(view.offsets[h]) + view.sizes[h]
+                                      <= table.total_rows());
+    }
+
+    const int batches = tape ? 512 : 64;
+    std::vector<int32_t> ids(8 * batches);
+    std::vector<uint32_t> paths(ids.size());
+    std::ifstream input;
+    if (tape) input.open(tape);
+    std::vector<int32_t> row_ids(ids.size() * 16);
+    std::vector<uint32_t> reference(row_ids.size() * 18);
+    std::array<int32_t, 10> ancestors{};
+    for (int b = 0; b < batches; ++b) {
+        const int base = 8 * b;
+        int shape = (b * 137) % 5040;
+        ancestors[0] = b ? ids[base - 2] : -1;
+        ancestors[1] = b ? ids[base - 1] : view.eos;
+        for (int i = 0; i < 8; ++i) {
+            if (tape) {
+                input >> ids[base + i];
+                SEPPIA_TEST_CHECK(input && ids[base+i] >= 0 && ids[base+i] < 248320);
+            } else {
+                ids[base + i] = i == 2 ? view.eos : (b * 311 + i * 4096) % 248000;
+            }
+            const int parent = i ? shape % i : 0;
+            if (i) shape /= i;
+            const int depth = i ? ((paths[base + parent] >> 24) & 7) + 1 : 0;
+            const uint32_t path = (paths[base + parent] & 0xffffffu) |
+                (static_cast<unsigned>(i) << (3 * depth)) | (depth << 24) | (parent << 27);
+            paths[base + i] = path;
+            for (int d = 0; d < depth; ++d) ancestors[2 + d] = ids[base + ((path >> (3*d)) & 7)];
+            q4::hash_tokens(params, {ids.data() + base + i, 1},
+                {ancestors.data(), static_cast<std::size_t>(2 + depth)},
+                {row_ids.data() + (base + i) * 16, 16});
+        }
+    }
+    DeviceArray<int32_t> tokens(ids);
+    DeviceArray<uint32_t> packed(paths), out(reference.size());
+    DeviceArray<uint32_t> cache(TreePleView::cache_bytes / 4);
+    const auto gather = [&](int b) {
+        const int base = 8 * b;
+        view.prior[0] = b ? ids[base - 1] : view.eos;
+        view.prior[1] = b ? ids[base - 2] : -1;
+        gather_tree_ple(view, tokens.get() + base, packed.get() + base, 8,
+                        out.get() + base * 16 * 18, ctx.stream.get());
+    };
+    if (model) {
+        table.gather_rows_raw(row_ids, reinterpret_cast<std::byte*>(reference.data()));
+    } else {
+        for (std::size_t i = 0; i < row_ids.size(); ++i)
+            std::copy_n(fake.data() + row_ids[i] * 18, 18, reference.data() + i * 18);
+    }
+    for (int mode = 0; mode < 2; ++mode) {
+        view.cache = mode ? cache.get() : nullptr;
+        for (int b = 0; b < batches; ++b) gather(b);
+        ctx.sync();
+        SEPPIA_TEST_CHECK(out.download() == reference);
+        if (!model) continue;
+        if (mode) CUDA_CHECK(cudaMemsetAsync(cache.get(), 0, 16 * 4, ctx.stream.get()));
+        constexpr int reps = 16;
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < reps; ++i)
+            for (int b = 0; b < batches; ++b) gather(b);
+        ctx.sync();
+        const double us = std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - start).count() / (batches * reps);
+        SEPPIA_TEST_CHECK(out.download() == reference);
+        const auto data = cache.download();
+        const auto hits = std::accumulate(data.begin(), data.begin() + 16, 0u);
+        std::printf("PLE cache=%d groups=%d rows=%d hits=%u us/group=%.3f\n",
+                    mode, batches * reps, batches * reps * 128, hits, us);
+    }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (skip_without_gpu()) return 77;
     GpuContext ctx;
-    return seppia::test::run("qwen4_tree", [&] { test_decisions(ctx); });
+    return seppia::test::run("qwen4_tree", [&] {
+        test_decisions(ctx);
+        test_ple(ctx, argc > 1 ? argv[1] : nullptr, argc > 2 ? argv[2] : nullptr);
+    });
 }

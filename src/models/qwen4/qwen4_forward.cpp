@@ -526,8 +526,8 @@ void Qwen4Runtime::stage_ple_async(std::span<const int32_t> tokens,
         kernels_q4::gather_tree_ple(view, state_->dev_tokens, state_->paths(), n_tokens,
                                     state_->ple_dev_raw.data(), stream_.get());
         state_->ple_dev_in_use = false;
-        state_->ple_lookups += n_rows;
-        if (cfg_.tree.ple != draft::TreePle::shadow) return;
+        state_->ple_lookups += tokens.size() * view.mapped_heads;
+        if (view.mapped_heads == pp.n_heads && cfg_.tree.ple != draft::TreePle::shadow) return;
     }
     state_->ple_row_ids.resize(n_rows);
     if (tree) {
@@ -555,16 +555,37 @@ void Qwen4Runtime::stage_ple_async(std::span<const int32_t> tokens,
         state_->ple_host_in_flight[slot] = false;
     }
     std::byte* host_dst = state_->ple_host_ring[slot].data();
-    weights_->ple_table.gather_rows_raw(state_->ple_row_ids, host_dst);
-
-    if (mapped) {
+    const auto device_heads = mapped ? static_cast<std::size_t>(state_->ple_view.mapped_heads) : 0;
+    const auto heads = static_cast<std::size_t>(pp.n_heads);
+    const bool check = mapped && cfg_.tree.ple == draft::TreePle::shadow;
+    if (mapped && !check) {
+        const std::span<const int32_t> rows = state_->ple_row_ids;
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            const auto start = i * heads + device_heads;
+            weights_->ple_table.gather_rows_raw(rows.subspan(start, heads - device_heads),
+                                               host_dst + start * state_->ple_row_bytes);
+        }
+    } else {
+        weights_->ple_table.gather_rows_raw(state_->ple_row_ids, host_dst);
+    }
+    if (mapped && device_heads < heads) {
+        const auto pitch = state_->ple_row_bytes * heads;
+        const auto start = state_->ple_row_bytes * device_heads;
+        auto* dst = static_cast<std::byte*>(state_->ple_dev_raw.data());
+        CUDA_CHECK(cudaMemcpy2DAsync(dst + start, pitch, host_dst + start, pitch, pitch - start,
+                                     tokens.size(), cudaMemcpyHostToDevice, stream_.get()));
+        state_->ple_host_done[slot].record(stream_.get());
+        state_->ple_host_in_flight[slot] = true;
+        if (!check) return;
+    }
+    if (check) {
         std::array<std::byte, 8 * 16 * 72> actual{};
         const auto bytes = n_rows * state_->ple_row_bytes;
         CUDA_CHECK(cudaMemcpyAsync(actual.data(), state_->ple_dev_raw.data(), bytes,
                                    cudaMemcpyDeviceToHost, stream_.get()));
         cuda::sync_download(stream_.get());
         SEPPIA_CHECK(std::memcmp(actual.data(), host_dst, bytes) == 0, "PLE gather mismatch");
-        state_->ple_validated += n_rows;
+        state_->ple_validated += tokens.size() * device_heads;
         return;
     }
     if (tree) {

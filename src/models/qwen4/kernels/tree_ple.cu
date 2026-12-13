@@ -57,7 +57,7 @@ __global__ void gather_tree_ple_kernel(const __grid_constant__ TreePleView view,
 
 void gather_tree_ple(const TreePleView& view, const int32_t* tokens, const uint32_t* paths,
                      int count, void* output, cudaStream_t stream) {
-    const dim3 grid(TreePleView::heads);
+    const dim3 grid(view.mapped_heads);
     auto* dst = static_cast<uint32_t*>(output);
     if (view.cache)
         gather_tree_ple_kernel<true><<<grid, 32 * count, 0, stream>>>(view, tokens, paths, dst);

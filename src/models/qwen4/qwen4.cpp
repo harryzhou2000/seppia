@@ -193,7 +193,6 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                      state_->num_gdn == 30 && state_->num_full == 10 && state_->has_ple,
                      "Qwen4 trees require 35B-A3B with host PLE, speculation and FP8 KV");
         weights_->ple_table.wait_prefault();
-        if (cfg_.tree.ple != draft::TreePle::host) prepare_tree_ple();
         log::info(cfg_.tree.mode == draft::TreeMode::treeconv ?
                   "qwen4 tree=treeconv" : "qwen4 tree=fulltree");
     }
@@ -246,12 +245,29 @@ void Qwen4Runtime::prepare_tree_ple() {
     std::copy_n(pp.multipliers.begin(), 3, view.multipliers);
     view.eos = pp.eos_token_id;
     std::string error;
-    constexpr std::size_t headroom = std::size_t{4} << 30;
+    const auto kv_size = [&](int ctx) {
+        const auto b = kv_layout_bytes(state_->kv_fmt, ctx, model_);
+        return state_->num_full * (b.k + b.v + b.aux + b.pool);
+    };
+    const std::size_t headroom = (std::size_t{2} << 30) +
+        kv_size(state_->max_ctx) - kv_size(state_->mapped_ctx);
     const auto begin = std::chrono::steady_clock::now();
-    if (!state_->ple_mapping.try_register(data, bytes, headroom, error)) {
+    for (int heads : {16, 2, 1}) {
+        std::size_t end = 0;
+        for (int i = 0; i < heads; ++i)
+            end = std::max(end, static_cast<std::size_t>(view.offsets[i]) + view.sizes[i]);
+        const auto span = heads == 16 ? bytes : end * table.row_bytes();
+        if (state_->ple_mapping.try_register(data, span, headroom, error)) {
+            view.mapped_heads = heads;
+            break;
+        }
+    }
+    if (!view.mapped_heads) {
         perf::state().note("tree_ple_host", error.c_str());
         return;
     }
+    if (view.mapped_heads < 16)
+        perf::state().note("tree_ple_partial", "remaining heads use the host gather");
     view.table = static_cast<const uint32_t*>(state_->ple_mapping.device_ptr());
     if (cfg_.tree.ple == draft::TreePle::cached || cfg_.tree.ple == draft::TreePle::shadow) {
         state_->ple_cache = cuda::DeviceBuffer(kernels_q4::TreePleView::cache_bytes);
@@ -260,8 +276,8 @@ void Qwen4Runtime::prepare_tree_ple() {
     }
     const auto ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - begin).count();
-    std::fprintf(stderr, "[tree-ple] registered=%zu cache=%zu setup_ms=%.3f\n",
-                 state_->ple_mapping.bytes(), state_->ple_cache.bytes(), ms);
+    std::fprintf(stderr, "[tree-ple] registered=%zu cache=%zu heads=%d setup_ms=%.3f\n",
+                 state_->ple_mapping.bytes(), state_->ple_cache.bytes(), view.mapped_heads, ms);
 }
 
 void Qwen4Runtime::clear_graphs() {
@@ -1022,6 +1038,8 @@ void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     clear_graphs();
     allocate_state(fitted_ctx_tokens);
     allocate_scratch();
+    if (cfg_.tree.enabled() && cfg_.tree.ple != draft::TreePle::host &&
+        !state_->ple_mapping.device_ptr()) prepare_tree_ple();
     resize_mtp_drafter_ctx(drafter_, fitted_ctx_tokens);
     kernels::dense::q8_1_prewarm_scratch(stream_.get());
     cuda::sync_setup(stream_.get());
