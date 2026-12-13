@@ -1,12 +1,15 @@
 #include "l0_common.h"
+
+#include "kernels/common/quant_blocks.cuh"
+#include "kernels/dense/dense.h"
+#include "kernels/dense/hybrid_head.h"
 #include "models/qwen4/qwen4_kernels.h"
 #include "models/qwen4/ple.h"
 
+#include <array>
 #include <chrono>
 #include <fstream>
 #include <numeric>
-
-#include <array>
 #include <vector>
 
 namespace {
@@ -75,6 +78,51 @@ void test_decisions(GpuContext& ctx) {
             SEPPIA_TEST_CHECK(result.length == (d == 7) && result.ctx_limit == (d == 7));
         }
     }
+}
+
+void test_head(GpuContext& ctx) {
+    constexpr int rows = 248320;
+    constexpr int cols = 2048;
+    constexpr int period = 257;
+    constexpr int chunks = cols / 256;
+    LockGen gen(173);
+    std::vector<kernels::BlockQ6_K> pattern(period * chunks);
+    for (auto& block : pattern) {
+        block.d = f32_to_f16(0.002f + 0.001f * gen.unit());
+        for (auto& v : block.ql) v = static_cast<uint8_t>(gen.next());
+        for (auto& v : block.qh) v = static_cast<uint8_t>(gen.next());
+        for (auto& v : block.scales) v = static_cast<int8_t>(static_cast<int>(gen.next() % 127) - 63);
+    }
+    auto input = gen.vec(8 * cols, 0.5f);
+    std::fill_n(input.begin() + 7 * cols, cols, 0.0f);
+    DeviceArray<uint16_t> x(to_bf16(input));
+    DeviceArray<kernels::BlockQ6_K> blocks(rows * chunks);
+    DeviceArray<float> logits(8 * rows), workspace(2 * rows);
+    DeviceArray<int32_t> ids(8);
+    const auto stream = ctx.stream.get();
+    CUDA_CHECK(cudaMemcpyAsync(blocks.get(), pattern.data(), pattern.size() * sizeof(pattern[0]),
+                               cudaMemcpyHostToDevice, stream));
+    for (std::size_t n = pattern.size(); n < blocks.count(); n *= 2) {
+        const auto bytes = std::min(n, blocks.count() - n) * sizeof(pattern[0]);
+        CUDA_CHECK(cudaMemcpyAsync(blocks.get() + n, blocks.get(), bytes, cudaMemcpyDeviceToDevice,
+                                   stream));
+    }
+    const weights::Dense head{blocks.get(), nullptr, nullptr, nullptr, rows, cols, 0,
+                              weights::DenseFormat::q6_k};
+    kernels::dense::gemv(x.get(), 8, cols, head, logits.get(), ctx.facts, ctx.paths, stream);
+    kernels::dense::tree_head_argmax(x.get(), head, workspace.get(), ids.get(), stream);
+    ctx.sync();
+    const auto ref = logits.download();
+    const auto fused = workspace.download();
+    const auto got = ids.download();
+    SEPPIA_TEST_CHECK(std::equal(ref.begin(), ref.begin() + rows, fused.begin()));
+    for (int i = 0; i < 8; ++i) {
+        const auto begin = ref.begin() + i * rows;
+        const auto best = std::max_element(begin, begin + rows);
+        SEPPIA_TEST_CHECK(best - begin < period && *best == best[period]);
+        SEPPIA_TEST_CHECK(got[i] == best - begin);
+    }
+    SEPPIA_TEST_CHECK(got[7] == 0);
 }
 
 void test_ple(GpuContext& ctx, const char* model, const char* tape) {
@@ -193,6 +241,7 @@ int main(int argc, char** argv) {
     GpuContext ctx;
     return seppia::test::run("qwen4_tree", [&] {
         test_decisions(ctx);
+        test_head(ctx);
         test_ple(ctx, argc > 1 ? argv[1] : nullptr, argc > 2 ? argv[2] : nullptr);
     });
 }
