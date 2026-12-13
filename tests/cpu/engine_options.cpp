@@ -125,6 +125,8 @@ void test_env_parsing() {
         test::ScopedEnv mode("SEPPIA_QWEN4_TREE", "fulltree");
         SEPPIA_TEST_CHECK(options_from_env().drafter.tree.mode == draft::TreeMode::fulltree);
         test::ScopedEnv decision("SEPPIA_TREE_DECISION", "device");
+        test::ScopedEnv head("SEPPIA_TREE_HEAD_ARGMAX", "1");
+        SEPPIA_TEST_CHECK(options_from_env().drafter.tree.head_argmax);
         test::ScopedEnv stats("SEPPIA_TREE_MEMORY_STATS", "1");
         SEPPIA_TEST_CHECK(options_from_env().drafter.tree.memory_stats);
         test::ScopedEnv commit("SEPPIA_TREE_COMMIT", "switch");

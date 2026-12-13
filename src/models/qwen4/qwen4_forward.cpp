@@ -8,6 +8,7 @@
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
+#include "kernels/dense/hybrid_head.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/moe/moe.h"
 #include "kernels/norm/norm.h"
@@ -1715,7 +1716,14 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
                                             : nn::Tensor<const __nv_bfloat16>{},
                               nullptr, hc_q8_valid, false, head_taps, num_taps_, last_slot,
                               dummy_q8);
-    make_lm_head().forward(c, final_h, {state_->dev_logits, m, model_.vocab_size});
+    if (cfg_.tree.head_argmax && record_snapshots && m == 8) {
+        if (!c.is_measuring()) {
+            kernels::dense::tree_head_argmax(final_h.data, make_lm_head().w, state_->dev_logits,
+                                             state_->dev_argmax, c.stream);
+        }
+    } else {
+        make_lm_head().forward(c, final_h, {state_->dev_logits, m, model_.vocab_size});
+    }
 }
 
 const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_snapshots) {

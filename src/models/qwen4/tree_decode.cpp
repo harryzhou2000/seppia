@@ -80,6 +80,7 @@ SpecStats Qwen4Runtime::run_tree_decode(
     int device_rounds = 0;
     int packed_rounds = 0;
     int early_commits = 0;
+    int fused_heads = 0;
     kernels_q4::TreeCommit commit{};
     SEPPIA_CHECK(state_->num_full == kernels_q4::TreeCommit::k_layers &&
                  state_->kv_fmt == kv::Format::fp8, "Tree build requires Qwen4 FP8 KV");
@@ -265,8 +266,12 @@ SpecStats Qwen4Runtime::run_tree_decode(
             const float* logits = run_decode_impl(m, true, true);
             nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                       state_->decode_scratch.capacity_bytes(), stream_.get());
-            sampler.argmax(c, {logits, m, model_.vocab_size}, state_->dev_argmax,
-                           model_.vocab_size, hws);
+            if (cfg_.tree.head_argmax && m == 8) {
+                ++fused_heads;
+            } else {
+                sampler.argmax(c, {logits, m, model_.vocab_size}, state_->dev_argmax,
+                               model_.vocab_size, hws);
+            }
             if (m == 8 && decision != draft::TreeDecision::host) {
                 ++device_rounds;
                 limits.position = round_pos;
@@ -443,6 +448,7 @@ SpecStats Qwen4Runtime::run_tree_decode(
                      device_rounds, stats.rounds);
     }
     if (packed_rounds) std::fprintf(stderr, "[tree-packet] rounds=%d\n", packed_rounds);
+    if (fused_heads) std::fprintf(stderr, "[tree-head] rounds=%d\n", fused_heads);
     if (early_commits) std::fprintf(stderr, "[tree-commit] rounds=%d\n", early_commits);
     history.report(stats.generated_tokens);
     if (cfg_.tree.memory_stats) report_placement("decode");

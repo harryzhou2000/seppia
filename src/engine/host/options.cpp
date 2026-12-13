@@ -179,6 +179,10 @@ Options options_from_env(Options base) {
         if (tree.commit != draft::TreeCommit::host &&
             (tree.mode != draft::TreeMode::fulltree || tree.decision != draft::TreeDecision::device))
             throw std::invalid_argument("early commit requires FullTree and device decisions");
+        if (!env::str("SEPPIA_TREE_HEAD_ARGMAX").empty())
+            tree.head_argmax = parse_env_bool("SEPPIA_TREE_HEAD_ARGMAX");
+        if (tree.head_argmax && tree.mode != draft::TreeMode::fulltree)
+            throw std::invalid_argument("fused head requires FullTree");
         if (!env::str("SEPPIA_TREE_MEMORY_STATS").empty())
             tree.memory_stats = parse_env_bool("SEPPIA_TREE_MEMORY_STATS");
         if (!env::str("SEPPIA_TREE_PACK_PATHS").empty())

@@ -1,4 +1,5 @@
 #include "kernels/dense/hybrid_head.h"
+#include "kernels/head/head_device.cuh"
 #include "kernels/common/topk.cuh"
 #include "kernels/dense/reduce.cuh"
 #include "core/cuda/memory.h"
@@ -143,6 +144,48 @@ struct GemvEpi {
         else out_f32[off] = round_bf16(v);
     }
 };
+
+struct TreeMaxEpi {
+    static constexpr int k_inputs = 1;
+    static constexpr bool k_scatter = true;
+    int rows;
+    float* logits;
+
+    __device__ __forceinline__ void store1(int row, int m, float v) const {
+        float best = round_bf16(v);
+        if (m == 0) logits[row] = best;
+        int id = row;
+        if (isnan(best)) {
+            best = -CUDART_INF_F;
+            id = INT_MAX;
+        }
+#pragma unroll
+        for (int d = 8; d; d >>= 1) {
+            const float other = __shfl_down_sync(0xffffffffu, best, d, 16);
+            const int index = __shfl_down_sync(0xffffffffu, id, d, 16);
+            head::detail::update_best(other, index, best, id);
+        }
+        if ((row & 15) == 0) {
+            const int off = rows + (m * rows + row) / 16;
+            logits[off] = best;
+            logits[off + rows / 2] = id == INT_MAX ? -1.0f : static_cast<float>(id);
+        }
+    }
+};
+
+__global__ void tree_max_final_kernel(const float* values, int tiles, int32_t* ids) {
+    __shared__ head::detail::Reduce red;
+    const int m = static_cast<int>(blockIdx.x);
+    float best = -CUDART_INF_F;
+    int id = INT_MAX;
+    for (int j = static_cast<int>(threadIdx.x); j < tiles; j += head::detail::k_block) {
+        const int i = m * tiles + j;
+        const int candidate = static_cast<int>(values[i + 8 * tiles]);
+        if (candidate >= 0) head::detail::update_best(values[i], candidate, best, id);
+    }
+    const int winner = head::detail::block_argmax(best, id, red);
+    if (threadIdx.x == 0) ids[m] = winner == INT_MAX ? 0 : winner;
+}
 
 template <int M, bool Tree>
 struct ConvEpiBase {
@@ -4031,6 +4074,22 @@ void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int va
 
 
 namespace seppia::kernels::dense {
+void tree_head_argmax(const void* x, const weights::Dense& w, float* logits_workspace,
+                      int32_t* ids, cudaStream_t stream) {
+    SEPPIA_CHECK(w.format == weights::DenseFormat::q6_k && w.cols == 2048 &&
+                 w.rows == 248320 && !w.row_map && w.data && x && logits_workspace && ids &&
+                 (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u, "Unsupported tree head");
+    const auto q8 = q8_scratch_for_current_device();
+    quantize_x_q8_1_flat_kernel<8, false><<<128, 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x), 2048, 64, q8.qs, q8.ds);
+    CUDA_CHECK(cudaGetLastError());
+    launch_mma_cpasync<weights::DenseFormat::q6_k, 8, 2, TreeMaxEpi, false, l2::Evict::none>(
+        dim3(w.rows / 16), false, stream, w, q8, TreeMaxEpi{w.rows, logits_workspace});
+    tree_max_final_kernel<<<8, head::detail::k_block, 0, stream>>>(
+        logits_workspace + w.rows, w.rows / 16, ids);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void hybrid_head(const void* x, int m, const weights::Dense& w, float* out, cudaStream_t stream) {
     SEPPIA_CHECK(w.format == weights::DenseFormat::q6_k && w.cols == 2048 &&
                  w.rows == 248320 && !w.row_map &&
