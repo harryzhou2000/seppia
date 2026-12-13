@@ -79,6 +79,7 @@ SpecStats Qwen4Runtime::run_tree_decode(
     }
     int device_rounds = 0;
     int packed_rounds = 0;
+    int early_commits = 0;
     kernels_q4::TreeCommit commit{};
     SEPPIA_CHECK(state_->num_full == kernels_q4::TreeCommit::k_layers &&
                  state_->kv_fmt == kv::Format::fp8, "Tree build requires Qwen4 FP8 KV");
@@ -297,6 +298,11 @@ SpecStats Qwen4Runtime::run_tree_decode(
                     commit.decision = state_->dev_decision;
                     kernels_q4::commit_tree(commit, stream_.get());
                     commit.decision = nullptr;
+                    if (cfg_.tree.commit != draft::TreeCommit::host) {
+                        if (drafter.queue_commit(taps_dev, &state_->dev_decision->emitted,
+                                                 round_pos, stream_.get())) ++early_commits;
+                        else perf::state().note("tree_commit_host", "draft commit graph unavailable");
+                    }
                     state_->decision_copied.sync();
                     const auto& result = *state_->host_decision;
                     SEPPIA_CHECK(result.accepted >= 0 && result.accepted < 8 &&
@@ -437,6 +443,7 @@ SpecStats Qwen4Runtime::run_tree_decode(
                      device_rounds, stats.rounds);
     }
     if (packed_rounds) std::fprintf(stderr, "[tree-packet] rounds=%d\n", packed_rounds);
+    if (early_commits) std::fprintf(stderr, "[tree-commit] rounds=%d\n", early_commits);
     history.report(stats.generated_tokens);
     report_graphs();
     return stats;

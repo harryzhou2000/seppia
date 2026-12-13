@@ -74,6 +74,7 @@ struct CommitView {
     nn::Linear fc{};
     nn::RmsNorm<__nv_bfloat16> hidden_norm{};
     std::span<const LayerWeights> layers;
+    const int32_t* valid_rows = nullptr;
 };
 
 nn::Linear make_linear_desc(int rows, int cols, weights::DenseFormat fmt, const gpu::Facts* facts,
@@ -494,7 +495,7 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
             kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, ly.k_ring, ly.v_ring,
                                               rows, cfg.num_kv_heads, cfg.head_dim,
                                               cfg.rms_norm_eps, cfg.rope_theta, start_pos_dev,
-                                              start_pos, v.ring_slots, c.stream);
+                                              start_pos, v.ring_slots, c.stream, v.valid_rows);
         }
     }
 }
@@ -1398,9 +1399,11 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx) const {
 }
 
 void DFlash2::run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
-                               const int64_t* start_pos_dev, int64_t start_pos) const {
+                               const int64_t* start_pos_dev, int64_t start_pos,
+                               const int32_t* valid_rows) const {
     CommitView cv{};
     cv.cfg = &cfg_;
+    cv.valid_rows = valid_rows;
     cv.ring_slots = ring_slots_;
     cv.fc = fc_;
     cv.hidden_norm = hidden_norm_;
@@ -1434,6 +1437,30 @@ void DFlash2::ensure_graph(Stream stream) {
         });
         commit_graphs_[static_cast<std::size_t>(r - 1)].instantiate(stream);
     }
+    if (shared_.tree_commit != draft::TreeCommit::host) {
+        SEPPIA_CHECK(cfg_.block_size == 8 && ring_slots_ >= 8, "early commit requires eight rows");
+        const auto emit = [this](Stream s, int rows, const int32_t* limit) {
+            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, s);
+            run_commit_chunk(c, commit_taps_stage_dev_, rows, &params_dev_->commit_start_pos, 0, limit);
+        };
+        if (shared_.tree_commit == draft::TreeCommit::masked) {
+            early_commit_.capture(stream, [&] { emit(stream, 8, &params_dev_->draft_count); });
+            early_commit_.instantiate(stream);
+        } else {
+#if CUDART_VERSION >= 12080
+            if (facts_.has_graph_conditionals) {
+                auto capture = cuda::OwnedStream::create();
+                early_commit_ = cuda::Graph::capture_switch(capture.get(), stream, 8,
+                    [&](Stream s, cuda::Graph::ConditionalHandle h) {
+                        kernels::select_width(&params_dev_->draft_count, h, s);
+                    },
+                    [&](Stream s, int branch) { emit(s, branch + 1, nullptr); });
+            }
+#endif
+            if (!early_commit_.is_ready())
+                perf::state().note("tree_commit_host", "conditional graphs unavailable");
+        }
+    }
     for (int t = 0; t < num_tiers_; ++t) {
         draft_graphs_[static_cast<std::size_t>(t)].capture(stream, [this, stream, t]() {
             nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
@@ -1445,6 +1472,22 @@ void DFlash2::ensure_graph(Stream stream) {
     CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
     cuda::sync_setup(stream);
     graph_ready_ = true;
+}
+
+bool DFlash2::queue_commit(const uint16_t* taps, const int* rows, int start, Stream stream) {
+    if (!graph_ready_ || !early_commit_.is_ready()) return false;
+    SEPPIA_CHECK(queued_position_ < 0 && taps && rows && start >= 0,
+                 "invalid DFlash2 early commit");
+    const auto bytes = 8 * static_cast<std::size_t>(cfg_.num_taps()) *
+        static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
+    CUDA_CHECK(cudaMemcpyAsync(commit_taps_stage_dev_, taps, bytes, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(&params_dev_->draft_count, rows, sizeof(int32_t),
+                               cudaMemcpyDeviceToDevice, stream));
+    kernels::set_commit_pos(params_dev_, start, stream);
+    early_commit_.launch(stream);
+    queued_position_ = start;
+    last_stream_ = stream;
+    return true;
 }
 
 void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos,
@@ -1525,6 +1568,7 @@ void DFlash2::rebuild_hot_mask() noexcept {
 }
 
 void DFlash2::reset(Stream stream) {
+    queued_position_ = -1;
     last_stream_ = stream;
     length_ = 0;
     has_checkpoint_ = false;
@@ -1583,6 +1627,15 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
     const int commit_rows = static_cast<int>(verified_tokens.size());
     const int commit_start = first_verified_pos - 1;
     const int next_pos = commit_start + commit_rows;
+    if (queued_position_ >= 0) {
+        SEPPIA_CHECK(queued_position_ == commit_start && commit_rows <= 8,
+                     "DFlash2 early commit position mismatch");
+        queued_position_ = -1;
+        length_ = next_pos;
+        if (skip_tree_) return {};
+        launch_draft(verified_tokens.back(), nullptr, next_pos, temperature, seed, stream);
+        return make_proposal(false);
+    }
     if (skip_tree_) {
         commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
         return {};
@@ -1651,6 +1704,13 @@ void DFlash2::finish_round(std::span<const int32_t> accepted_tokens,
     if (!accepted_tokens.empty()) observe_tokens(accepted_tokens);
     const int commit_rows = static_cast<int>(accepted_tokens.size()) + 1;
     const int commit_start = first_accepted_pos - 1;
+    if (queued_position_ >= 0) {
+        SEPPIA_CHECK(queued_position_ == commit_start && commit_rows <= 8,
+                     "DFlash2 early finish position mismatch");
+        queued_position_ = -1;
+        length_ = commit_start + commit_rows;
+        return;
+    }
     commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
 }
 

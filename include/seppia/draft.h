@@ -43,9 +43,12 @@ enum class TreeMode : uint8_t { off, treeconv, fulltree };
 
 enum class TreeDecision : uint8_t { host, shadow, device };
 
+enum class TreeCommit : uint8_t { host, masked, conditional };
+
 enum class TreePle : uint8_t { host, shadow, mapped, cached };
 
 struct TreeOptions {
+    TreeCommit commit = TreeCommit::host;
     TreePle ple = TreePle::host;
     TreeDecision decision = TreeDecision::host;
     TreeMode mode = TreeMode::off;
@@ -98,6 +101,7 @@ struct SharedWeights {
     int valid_vocab_size = 0;
     bool embed_on_host = false;
     TreeMode tree_mode = TreeMode::off;
+    TreeCommit tree_commit = TreeCommit::host;
     bool pack_paths = false;
 };
 
@@ -113,6 +117,7 @@ class Drafter {
     virtual uint64_t fingerprint_hash() const noexcept = 0;
     virtual Proposal proposal_buffers() const noexcept = 0;
 
+    virtual bool queue_commit(const uint16_t*, const int*, int, Stream) { return false; }
     virtual void set_suffix(const int32_t*, Stream) {}
     virtual void set_sampling(int32_t /*top_k*/, float /*top_p*/) noexcept {}
     virtual void reset(Stream stream) = 0;

@@ -336,6 +336,7 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
 draft::SharedWeights Qwen4Runtime::shared_drafter_weights() const noexcept {
     draft::SharedWeights sw{};
     sw.tree_mode = cfg_.tree.mode;
+    sw.tree_commit = cfg_.tree.commit;
     sw.pack_paths = cfg_.tree.pack_paths && cfg_.tree.mode == draft::TreeMode::fulltree;
     if (weights_ != nullptr) {
         sw.embed = weights_->embed;

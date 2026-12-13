@@ -968,8 +968,10 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
                                 __nv_bfloat16* __restrict__ v_ring, int kv_heads,
                                 float rms_norm_eps, float neg_2_log_theta_over_d,
                                 const int64_t* __restrict__ start_pos_dev,
-                                int64_t start_pos_scalar, int ring_slots) {
+                                int64_t start_pos_scalar, int ring_slots,
+                                const int32_t* valid_rows) {
     const int token = static_cast<int>(blockIdx.x);
+    if (valid_rows && token >= *valid_rows) return;
     const int h_idx = static_cast<int>(blockIdx.y);
     const int lane = static_cast<int>(threadIdx.x);
     const int kv_dim = kv_heads * HeadDim;
@@ -2196,6 +2198,17 @@ void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* a
     CUDA_CHECK(cudaGetLastError());
 }
 
+#if CUDART_VERSION >= 12080
+__global__ void select_width_kernel(const int32_t* rows, cudaGraphConditionalHandle handle) {
+    cudaGraphSetConditional(handle, static_cast<unsigned>(*rows - 1));
+}
+
+void select_width(const int32_t* rows, cudaGraphConditionalHandle handle, Stream stream) {
+    select_width_kernel<<<1, 1, 0, stream>>>(rows, handle);
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
 void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream) {
     SEPPIA_CHECK(params_dev != nullptr && commit_start_pos >= 0,
                  "dflash2::set_commit_pos: invalid arguments");
@@ -2406,7 +2419,7 @@ void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_no
                               __nv_bfloat16* k_ring, __nv_bfloat16* v_ring, int tokens,
                               int kv_heads, int head_dim, float rms_norm_eps, float rope_theta,
                               const int64_t* start_pos_dev, int64_t start_pos, int ring_slots,
-                              Stream stream) {
+                              Stream stream, const int32_t* valid_rows) {
     if (tokens <= 0) return;
     SEPPIA_CHECK(kv != nullptr && k_norm_w != nullptr && k_ring != nullptr && v_ring != nullptr,
                  "dflash2::fused_kv_norm_rope_store: null pointer");
@@ -2419,11 +2432,11 @@ void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_no
     if (head_dim == 128) {
         fused_kv_norm_rope_store_kernel<128><<<grid, 32, 0, stream>>>(
             kv, k_norm_w, k_ring, v_ring, kv_heads, rms_norm_eps, neg_2_log_theta_over_d,
-            start_pos_dev, start_pos, ring_slots);
+            start_pos_dev, start_pos, ring_slots, valid_rows);
     } else if (head_dim == 64) {
         fused_kv_norm_rope_store_kernel<64><<<grid, 32, 0, stream>>>(
             kv, k_norm_w, k_ring, v_ring, kv_heads, rms_norm_eps, neg_2_log_theta_over_d,
-            start_pos_dev, start_pos, ring_slots);
+            start_pos_dev, start_pos, ring_slots, valid_rows);
     } else {
         throw std::invalid_argument("dflash2::fused_kv_norm_rope_store: unsupported head_dim");
     }

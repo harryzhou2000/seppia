@@ -155,6 +155,9 @@ void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* a
                 Stream stream, int32_t top_k = 0, float top_p = 1.0f, uint64_t seed = 0ULL);
 
 void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
+#if CUDART_VERSION >= 12080
+void select_width(const int32_t* rows, cudaGraphConditionalHandle handle, Stream stream);
+#endif
 
 void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
@@ -192,7 +195,7 @@ void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_no
                               __nv_bfloat16* k_ring, __nv_bfloat16* v_ring, int tokens,
                               int kv_heads, int head_dim, float rms_norm_eps, float rope_theta,
                               const int64_t* start_pos_dev, int64_t start_pos, int ring_slots,
-                              Stream stream);
+                              Stream stream, const int32_t* valid_rows = nullptr);
 
 void override_draft_tokens(DeviceParams* params_dev, const int32_t* host_tokens, int count,
                            Stream stream);
@@ -261,6 +264,7 @@ class DFlash2 final : public draft::Drafter {
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override;
 
+    bool queue_commit(const uint16_t* taps, const int* rows, int start, Stream stream) override;
     void reset(Stream stream) override;
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                      int start_token_pos, Stream stream) override;
@@ -308,7 +312,8 @@ class DFlash2 final : public draft::Drafter {
     void sync_active_shortlist(Stream stream);
     void run_draft_pass(nn::Ctx& c, int tier_idx) const;
     void run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
-                          const int64_t* start_pos_dev, int64_t start_pos) const;
+                          const int64_t* start_pos_dev, int64_t start_pos,
+                          const int32_t* valid_rows = nullptr) const;
     bool skip_tree_ = false;
     draft::Proposal make_proposal(bool stochastic) const noexcept;
     void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
@@ -391,6 +396,8 @@ class DFlash2 final : public draft::Drafter {
 
     std::array<cuda::Graph, k_max_shortlist_tiers> draft_graphs_{};
     std::array<cuda::Graph, k_max_block_size> commit_graphs_{};
+    cuda::Graph early_commit_;
+    int queued_position_ = -1;
     bool graph_ready_ = false;
 };
 

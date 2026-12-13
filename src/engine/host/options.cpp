@@ -170,6 +170,15 @@ Options options_from_env(Options base) {
         else if (choice == "device") tree.decision = draft::TreeDecision::device;
         else if (!choice.empty())
             throw std::invalid_argument("SEPPIA_TREE_DECISION must be host, shadow or device");
+        const auto commit = env::str("SEPPIA_TREE_COMMIT");
+        if (commit == "host") tree.commit = draft::TreeCommit::host;
+        else if (commit == "masked") tree.commit = draft::TreeCommit::masked;
+        else if (commit == "switch") tree.commit = draft::TreeCommit::conditional;
+        else if (!commit.empty())
+            throw std::invalid_argument("SEPPIA_TREE_COMMIT must be host, masked or switch");
+        if (tree.commit != draft::TreeCommit::host &&
+            (tree.mode != draft::TreeMode::fulltree || tree.decision != draft::TreeDecision::device))
+            throw std::invalid_argument("early commit requires FullTree and device decisions");
         if (!env::str("SEPPIA_TREE_PACK_PATHS").empty())
             tree.pack_paths = parse_env_bool("SEPPIA_TREE_PACK_PATHS");
         if (!env::str("SEPPIA_TREE_PACK_FP8").empty())

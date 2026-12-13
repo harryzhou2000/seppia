@@ -124,6 +124,9 @@ void test_env_parsing() {
     {
         test::ScopedEnv mode("SEPPIA_QWEN4_TREE", "fulltree");
         SEPPIA_TEST_CHECK(options_from_env().drafter.tree.mode == draft::TreeMode::fulltree);
+        test::ScopedEnv decision("SEPPIA_TREE_DECISION", "device");
+        test::ScopedEnv commit("SEPPIA_TREE_COMMIT", "switch");
+        SEPPIA_TEST_CHECK(options_from_env().drafter.tree.commit == draft::TreeCommit::conditional);
     }
     {
         test::ScopedEnv mode("SEPPIA_QWEN4_TREE", "invalid");
