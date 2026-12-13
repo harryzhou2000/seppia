@@ -285,6 +285,12 @@ SpecStats Qwen4Runtime::run_tree_decode(
                         const auto depth = (state_->host_paths[i] >> 24) & 7;
                         overrides[i] = replay.ids.at(replay.produced.size() + depth);
                     }
+#ifdef SEPPIA_TREE_RECORD_INPUTS
+                    if (!history.width) {
+                        replay.record_tree(round_pos, batch_tokens.data(), state_->host_paths,
+                                           overrides, state_->keep_half);
+                    }
+#endif
                     CUDA_CHECK(cudaMemcpyAsync(state_->dev_argmax, overrides, 8 * sizeof(int32_t),
                                                cudaMemcpyHostToDevice, stream_.get()));
                 }
