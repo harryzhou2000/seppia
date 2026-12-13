@@ -53,6 +53,7 @@ struct TreeOptions {
     TreeDecision decision = TreeDecision::host;
     TreeMode mode = TreeMode::off;
     bool memory_stats = false;
+    bool overlap_stage = false;
     bool head_argmax = false;
     bool pack_paths = false;
     bool pack_fp8 = true;

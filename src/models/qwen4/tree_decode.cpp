@@ -457,6 +457,11 @@ SpecStats Qwen4Runtime::run_tree_decode(
     if (fused_heads) std::fprintf(stderr, "[tree-head] rounds=%d\n", fused_heads);
     if (early_commits) std::fprintf(stderr, "[tree-commit] rounds=%d\n", early_commits);
     history.report(stats.generated_tokens);
+    if (cfg_.tree.overlap_stage) {
+        std::fprintf(stderr, "[tree-stage] submissions=%llu\n",
+                     static_cast<unsigned long long>(state_->stage_submissions));
+        state_->stage_submissions = 0;
+    }
     if (cfg_.tree.memory_stats) report_placement("decode");
     report_graphs();
     return stats;

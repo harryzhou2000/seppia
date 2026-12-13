@@ -55,6 +55,7 @@ StageBinding bind_stage(Ctx& c, const weights::Expert& cached, const kernels::mo
 }
 
 struct MissContext {
+    const StageOverlap* overlap = nullptr;
     const kernels::moe::cache::Table* cache = nullptr;
     const kernels::moe::RouteWork* miss_work = nullptr;
     const std::int32_t* miss_experts = nullptr;
@@ -102,14 +103,25 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
     }
 
     auto dispatch = [&](auto&& launch_fn) {
+        const bool active = miss && miss->active && miss->max_misses > 0;
+        const auto* overlap = active ? miss->overlap : nullptr;
+        if (overlap) overlap->ready.record(c.stream);
         launch_fn(experts, work);
-        if (miss == nullptr || !miss->active || miss->max_misses <= 0) return;
+        if (!active) return;
         const int batches = math::ceil_div(miss->max_misses, stage_slots);
         for (int b = 0; b < batches; ++b) {
+            const bool fork = overlap && b == 0;
+            const auto stream = fork ? overlap->stream : c.stream;
+            if (fork) overlap->ready.wait(stream);
             kernels::moe::cache::stage_batch(
                 shape.experts, miss->miss_work->tiles, miss->miss_work->tiles_n, miss->miss_experts,
                 miss->miss_exp_n, b * stage_slots, stage_slots, batch_work.tiles,
-                batch_work.tiles_n, batch_count, stage.planes, policy.sms, c.stream);
+                batch_work.tiles_n, batch_count, stage.planes, policy.sms, stream);
+            if (fork) {
+                overlap->done.record(stream);
+                overlap->done.wait(c.stream);
+                ++overlap->submissions;
+            }
             launch_fn(stage.experts, batch_work);
         }
     };
@@ -186,7 +198,8 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
 
 void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                   Tensor<__nv_bfloat16> out, const kernels::moe::Workspace& ws,
-                  const kernels::moe::cache::Table* cache, bool softmax_topk) const {
+                  const kernels::moe::cache::Table* cache, bool softmax_topk,
+                  const StageOverlap* overlap) const {
     if (x.cols != shape.hidden || out.rows != x.rows || out.cols != shape.hidden) {
         throw std::invalid_argument("MoE::prefill: shape mismatch");
     }
@@ -265,6 +278,7 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
             auto hit_ws = c.alloc_ws(one_bytes);
             auto miss_ws = c.alloc_ws(one_bytes);
             auto exp_ws = c.alloc_ws(static_cast<std::size_t>(shape.experts + 1) * sizeof(std::int32_t));
+            miss_ctx.overlap = overlap;
             miss_ctx.cache = cache;
             miss_ctx.miss_work = &miss_work;
             miss_ctx.max_tiles = max_tiles;

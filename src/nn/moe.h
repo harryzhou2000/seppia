@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/cuda/stream.h"
 #include "kernels/blas/blas.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
@@ -46,6 +47,13 @@ constexpr kernels::moe::Shape moe_shape(const ModelConfig& cfg,
     };
 }
 
+struct StageOverlap {
+    Stream stream;
+    cuda::Event& ready;
+    cuda::Event& done;
+    std::uint64_t& submissions;
+};
+
 struct MoE {
     weights::Expert experts{};
     const __nv_bfloat16* router_w = nullptr;
@@ -65,7 +73,7 @@ struct MoE {
     void prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                  Tensor<__nv_bfloat16> out, const kernels::moe::Workspace& ws = {},
                  const kernels::moe::cache::Table* cache = nullptr,
-                 bool softmax_topk = false) const;
+                 bool softmax_topk = false, const StageOverlap* overlap = nullptr) const;
 
     Tensor<__nv_bfloat16> prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                                   const kernels::moe::Workspace& ws = {},

@@ -179,6 +179,7 @@ struct State {
     GraphCounts counts[2][2][8]{};
     double map_ms = 0.0;
     int map_calls = 0;
+    std::uint64_t stage_submissions = 0;
     kv::Format kv_fmt = kv::Format::fp8;
     int max_ctx = 0;
     int mapped_ctx = 0;

@@ -192,6 +192,9 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                      model_.hidden == 2048 && model_.vocab_size == 248320 &&
                      state_->num_gdn == 30 && state_->num_full == 10 && state_->has_ple,
                      "Qwen4 trees require 35B-A3B with host PLE, speculation and FP8 KV");
+        if (cfg_.tree.overlap_stage && !weights_->moe_cache_max_slots) {
+            perf::state().note("tree_stage_idle", "no host-backed expert cache");
+        }
         weights_->ple_table.wait_prefault();
         log::info(cfg_.tree.mode == draft::TreeMode::treeconv ?
                   "qwen4 tree=treeconv" : "qwen4 tree=fulltree");
