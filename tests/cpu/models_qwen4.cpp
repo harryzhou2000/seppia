@@ -1,6 +1,7 @@
 #include "core/host/os.h"
 #include "models/common/registry.h"
 #include "models/qwen4/arch.h"
+#include "models/qwen4/history_lookup.h"
 #include "models/qwen4/ple.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
@@ -21,6 +22,25 @@ namespace {
 
 using namespace seppia;
 namespace q4 = seppia::models::qwen4;
+
+void test_narrow_history() {
+    std::vector<int32_t> ids;
+    for (int i = 0; i < 96; ++i) ids.push_back(i);
+    for (int i = 0; i < 24; ++i) ids.push_back(i);
+    for (const int cap : {7, 8, 64}) {
+        q4::HistoryLookup lookup(256);
+        SEPPIA_TEST_CHECK(lookup.prepare(ids, 24, cap));
+        SEPPIA_TEST_EQ(lookup.width, cap < 8 ? 0 : cap);
+        if (cap == 8) {
+            std::array<int32_t, 7> draft{};
+            lookup.fill(draft.data());
+            for (int i = 0; i < 7; ++i) SEPPIA_TEST_EQ(draft[i], 25 + i);
+            lookup.observe(7, draft.front());
+            SEPPIA_TEST_EQ(lookup.direct, 1);
+            SEPPIA_TEST_EQ(lookup.wide, 0);
+        }
+    }
+}
 
 void write_synthetic_qwen4_gguf(const std::filesystem::path& path) {
     test::GgufWriter w;
@@ -290,6 +310,7 @@ void test_ple_host_table_gather_and_pretouch() {
 }  // namespace
 
 int main() {
+    test_narrow_history();
     test_classify_and_detect();
     test_layer_pattern();
     test_ple_hash_parity();
