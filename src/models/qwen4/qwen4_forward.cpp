@@ -865,6 +865,13 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
     int qkv_stride = qkv_dim;
     int z_stride = val_dim;
     const bool merged_qkvz = (lw.gdn.qkv_z.data != nullptr);
+    const bool parallel_ba =
+        !is_prefill && record_snapshots && !c.is_measuring() && state_->aux_stream &&
+        cfg_.tree.mode == draft::TreeMode::fulltree && tokens == 8 && q8_x && merged_qkvz &&
+        lw.gdn.qkv_z.format == weights::DenseFormat::q5_k && lw.gdn.ba.data &&
+        lw.gdn.ba.format == weights::DenseFormat::q8_0 && lw.gdn.ba.rows == 64;
+    const auto main_stream = c.stream;
+    if (parallel_ba) state_->fork_event.record(main_stream);
     if (merged_qkvz) {
         auto qkvz = run_linear_bf16_prepared(c, lw.gdn.qkv_z, x, q8_x, &qx_gdn);
         qkv_in = qkvz.data;
@@ -883,7 +890,15 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
     nn::Tensor<__nv_bfloat16> b{};
     nn::Tensor<__nv_bfloat16> a{};
     if (merged_ba) {
+        if (parallel_ba) {
+            state_->fork_event.wait(state_->aux_stream.get());
+            c.stream = state_->aux_stream.get();
+        }
         ba = run_linear_bf16_prepared(c, lw.gdn.ba, x, q8_x, &qx_gdn);
+        if (parallel_ba) {
+            state_->join_event.record(c.stream);
+            c.stream = main_stream;
+        }
         if (tokens == 1) {
             b = {ba.data, 1, shape.v_heads};
             a = {ba.data ? ba.data + shape.v_heads : nullptr, 1, shape.v_heads};
@@ -909,6 +924,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
         kernels::gdn::conv1d_silu_strided(qkv_in, qkv_stride, lw.gdn.conv_w, conv_s, conv_s,
                                           qkv_conv.data, tokens, qkv_dim, shape.conv_k, c.stream,
                                           conv_snap, -1, snap_tok, paths);
+        if (parallel_ba) state_->join_event.wait(main_stream);
     }
 
     const __nv_bfloat16* const q_ptr = qkv_conv.data;
@@ -1052,6 +1068,15 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
     const int qg_dim = q_heads * head_dim * 2;
     const int kv_dim = kv_heads * head_dim;
     const bool merged_qkv = (lw.qsa.qkv.data != nullptr);
+    const bool parallel_idx =
+        !is_prefill && record_snapshots && !c.is_measuring() && state_->aux_stream &&
+        cfg_.tree.mode == draft::TreeMode::fulltree && tokens == 8 && merged_qkv &&
+        !lw.qsa.idx_qk.data && lw.qsa.idx_q.format == weights::DenseFormat::bf16 &&
+        lw.qsa.idx_k.format == weights::DenseFormat::bf16 &&
+        kernels::dense::supports_gemv(lw.qsa.idx_q, tokens) &&
+        kernels::dense::supports_gemv(lw.qsa.idx_k, tokens);
+    const auto main_stream = c.stream;
+    if (parallel_idx) state_->fork_event.record(main_stream);
     const __nv_bfloat16* qg_ptr = nullptr;
     const __nv_bfloat16* k_src_ptr = nullptr;
     const __nv_bfloat16* v_src_ptr = nullptr;
@@ -1104,11 +1129,19 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             k_idx = c.alloc<__nv_bfloat16>(tokens, idx_k_dim);
         }
     } else {
+        if (parallel_idx) {
+            state_->fork_event.wait(state_->aux_stream.get());
+            c.stream = state_->aux_stream.get();
+        }
         if (need_idx_q) {
             q_idx = run_linear_bf16_prepared(c, lw.qsa.idx_q, x, q8_x, &qx_qsa);
             idx_src_ptr = q_idx.data;
         }
         k_idx = run_linear_bf16_prepared(c, lw.qsa.idx_k, x, q8_x, &qx_qsa);
+        if (parallel_idx) {
+            state_->join_event.record(c.stream);
+            c.stream = main_stream;
+        }
     }
 
     auto q = c.alloc<__nv_bfloat16>(tokens, q_heads * head_dim);
@@ -1163,6 +1196,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             }
         }
 
+        if (parallel_idx) state_->join_event.wait(main_stream);
         const bool copy_k_idx = merged_idx_qk && (k_idx.data != idx_src_ptr + idx_q_dim);
         if (idx_hd <= 128) {
             if (use_sparse || copy_k_idx) {
