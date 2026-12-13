@@ -54,7 +54,7 @@ __device__ __forceinline__ void qsa_append_one_block(
     const uint16_t* __restrict__ k_raw, const float* __restrict__ k_norm_weight, float norm_eps,
     int rotary_dim, float neg_2_log_theta_over_d, int compress_ratio, int64_t p0, int64_t b,
     const float* __restrict__ k_raw_tail, uint8_t* __restrict__ k_pool_fp8, float* s_vec_w,
-    int lane) {
+    int lane, int tree_row = -1, uint32_t path = 0) {
     float mu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int i = 0; i < compress_ratio; ++i) {
         const int64_t t = b * compress_ratio + i;
@@ -68,7 +68,8 @@ __device__ __forceinline__ void qsa_append_one_block(
             mu[3] += v.w;
         } else {
             float v[4];
-            load_bf16x4(k_raw + static_cast<std::size_t>(t - p0) * k_qsa_head_dim + 4 * lane, v);
+            const int64_t row = tree_row < 0 ? t - p0 : (path >> (3 * (t - p0))) & 7u;
+            load_bf16x4(k_raw + static_cast<std::size_t>(row) * k_qsa_head_dim + 4 * lane, v);
 #pragma unroll
             for (int e = 0; e < 4; ++e) mu[e] += v[e];
         }
@@ -115,7 +116,7 @@ __device__ __forceinline__ void qsa_append_one_block(
     }
 
     *reinterpret_cast<uint32_t*>(
-        k_pool_fp8 + static_cast<std::size_t>(b) * k_qsa_head_dim + 4 * lane) =
+        k_pool_fp8 + static_cast<std::size_t>(tree_row < 0 ? b : tree_row) * k_qsa_head_dim + 4 * lane) =
         fp8x::f32x4_to_e4m3x4(mu[0], mu[1], mu[2], mu[3]);
 }
 
@@ -179,7 +180,9 @@ gqa_pack_and_index_append_kernel(const uint16_t* __restrict__ k_src,
                                  int rotary_dim, float neg_2_log_theta_over_d, int compress_ratio,
                                  int tokens, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
                                  float* __restrict__ k_raw_tail,
-                                 uint8_t* __restrict__ k_pool_fp8) {
+                                 uint8_t* __restrict__ k_pool_fp8,
+                                 float* __restrict__ prefix_tails, const uint32_t* paths,
+                                 uint8_t* tree_pool) {
     __shared__ float s_vec[k_append_nw][k_qsa_head_dim];
 
     const int warp = static_cast<int>(threadIdx.x >> 5);
@@ -219,6 +222,43 @@ gqa_pack_and_index_append_kernel(const uint16_t* __restrict__ k_src,
         }
     }
 
+    if (paths) {
+        constexpr int r = k_qsa_compress_ratio;
+        for (int j = warp; j < tokens; j += k_append_nw) {
+            const unsigned path = paths[j];
+            const int depth = (path >> 24) & 7;
+            const int used = static_cast<int>((p0 + depth + 1) % r);
+            if (!used) {
+                qsa_append_one_block(k_idx_raw, k_norm_weight, norm_eps, rotary_dim,
+                    neg_2_log_theta_over_d, r, p0, (p0 + depth) / r, k_raw_tail, tree_pool,
+                    s_vec[warp], lane, j, path);
+                __syncwarp();
+            }
+#pragma unroll
+            for (int slot = 0; slot < r; ++slot) {
+                float4 val = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (slot < used) {
+                    const int d = depth + 1 - used + slot;
+                    if (d < 0) {
+                        val = *reinterpret_cast<const float4*>(
+                            k_raw_tail + slot * k_qsa_head_dim + 4 * lane);
+                    } else {
+                        float x[4];
+                        const int row = (path >> (3 * d)) & 7;
+                        load_bf16x4(k_idx_raw + row * k_qsa_head_dim + 4 * lane, x);
+                        val = make_float4(x[0], x[1], x[2], x[3]);
+                    }
+                }
+                *reinterpret_cast<float4*>(prefix_tails +
+                    (j * r + slot) * k_qsa_head_dim + 4 * lane) = val;
+            }
+        }
+        __syncthreads();
+        const int i = 4 * static_cast<int>(threadIdx.x);
+        *reinterpret_cast<float4*>(k_raw_tail + i) = *reinterpret_cast<const float4*>(
+            prefix_tails + (tokens - 1) * r * k_qsa_head_dim + i);
+        return;
+    }
     const int64_t b_start = p0 / compress_ratio;
     const int64_t b_end = (p0 + tokens) / compress_ratio;
     const int64_t b = b_start + warp;
@@ -227,15 +267,122 @@ gqa_pack_and_index_append_kernel(const uint16_t* __restrict__ k_src,
                              neg_2_log_theta_over_d, compress_ratio, p0, b, k_raw_tail, k_pool_fp8,
                              s_vec[warp], lane);
     }
+    if (prefix_tails != nullptr) {
+        constexpr int r = k_qsa_compress_ratio;
+        for (int j = warp; j < tokens - 1; j += k_append_nw) {
+            const int used = static_cast<int>((p0 + j + 1) % r);
+#pragma unroll
+            for (int slot = 0; slot < r; ++slot) {
+                float4 val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (slot < used) {
+                    const int row = j + 1 - used + slot;
+                    if (row < 0) {
+                        val = *reinterpret_cast<const float4*>(
+                            k_raw_tail + slot * k_qsa_head_dim + 4 * lane);
+                    } else {
+                        float x[4];
+                        load_bf16x4(k_idx_raw + row * k_qsa_head_dim + 4 * lane, x);
+                        val = make_float4(x[0], x[1], x[2], x[3]);
+                    }
+                }
+                *reinterpret_cast<float4*>(prefix_tails +
+                    (j * r + slot) * k_qsa_head_dim + 4 * lane) = val;
+            }
+        }
+    }
     __syncthreads();
     if (warp == 0) qsa_save_tail_warp(k_idx_raw, compress_ratio, tokens, p0, k_raw_tail, lane);
+}
+
+// SM89 decode specialization: eight queries, four heads, 128 features.
+// Each warp owns sixteen committed groups and reuses their FP8 loads across
+// all queries. One additional CTA scores groups that depend on the tree.
+__global__ void __launch_bounds__(128, 3)
+branch_index_kernel(const uint16_t* __restrict__ query, const uint8_t* __restrict__ pool,
+                    int64_t pos, const int64_t* __restrict__ pos_dev, int stride,
+                    float* __restrict__ scores, uint32_t* __restrict__ done,
+                    const uint32_t* __restrict__ paths, const uint8_t* __restrict__ tail) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row = lane >> 2;
+    const int col = lane & 3;
+    const int p = static_cast<int>(pos_dev ? *pos_dev : pos);
+    const int committed = min(p / 4, stride);
+    if (blockIdx.x == 0) {
+        if (done && tid < k_topk_multi_max_m) done[tid] = 0;
+        // Keep the scalar tree kernel's accumulation order here. A just-
+        // completed key belongs to the ancestor at the end of its group.
+#pragma unroll
+        for (int mi = warp; mi < 8; mi += 4) {
+            const unsigned path = paths[mi];
+            const int visible = min((p + int((path >> 24) & 7u) + 1) / 4, stride);
+            for (int b = committed; b < visible; ++b) {
+                const int depth = 4 * b + 3 - p;
+                const int ancestor = (path >> (3 * depth)) & 7u;
+                const uint32_t raw = __ldg(reinterpret_cast<const uint32_t*>(
+                    tail + ancestor * 128 + lane * 4));
+                float k[4];
+                fp8x::unpack_e4m3x4(raw, k);
+                float total = 0.f;
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    float q[4];
+                    load_bf16x4(query + (mi * 4 + h) * 128 + 4 * lane, q);
+                    const float v = warp_reduce_sum(fmaf(q[0], k[0], fmaf(q[1], k[1],
+                        fmaf(q[2], k[2], q[3] * k[3]))));
+                    total += fmaxf(v, 0.f);
+                }
+                if (!lane) scores[mi * stride + b] = fmaxf(total * k_rsqrt_d, 0.f) + 0.f;
+            }
+        }
+        return;
+    }
+    const int first = ((int(blockIdx.x) - 1) * 4 + warp) * 16;
+    const int step = (int(gridDim.x) - 1) * 64;
+    for (int base = first; base < committed; base += step) {
+        float dots[4][4] = {};
+        const int a = min(base + row, committed - 1);
+        const int b = min(base + row + 8, committed - 1);
+        const auto* keys = reinterpret_cast<const uint16_t*>(pool);
+        const auto* qs = reinterpret_cast<const uint32_t*>(query);
+#pragma unroll
+        for (int kk = 0; kk < 64; kk += 8) {
+            const int k = kk + col;
+            const uint32_t key[4] = {
+                fp8x::e4m3x2_to_bf16x2(__ldg(keys + a * 64 + k)),
+                fp8x::e4m3x2_to_bf16x2(__ldg(keys + b * 64 + k)),
+                fp8x::e4m3x2_to_bf16x2(__ldg(keys + a * 64 + k + 4)),
+                fp8x::e4m3x2_to_bf16x2(__ldg(keys + b * 64 + k + 4))};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int q = (8 * i + row) * 64 + k;
+                mma_m16n8k16_bf16(dots[i], key, __ldg(qs + q), __ldg(qs + q + 4));
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int mi = 2 * i + (col >> 1);
+                const int group = base + row + 8 * half;
+                const float x = fmaxf(dots[i][2 * half], 0.f);
+                const float y = fmaxf(dots[i][2 * half + 1], 0.f);
+                const float u = __shfl_xor_sync(0xffffffffu, x, 1);
+                const float v = __shfl_xor_sync(0xffffffffu, y, 1);
+                if (!(col & 1) && group < committed)
+                    scores[mi * stride + group] = fmaxf(((x + y) + u + v) * k_rsqrt_d, 0.f) + 0.f;
+            }
+        }
+    }
 }
 
 __global__ void __launch_bounds__(k_score_nt)
 qsa_score_blocks_kernel(const uint16_t* __restrict__ q_idx, const uint8_t* __restrict__ k_pool_fp8,
                         int q_heads, int compress_ratio, int64_t pos0_val,
                         const int64_t* __restrict__ pos_dev, int max_blocks,
-                        float* __restrict__ scores, uint32_t* __restrict__ done_ctas) {
+                        float* __restrict__ scores, uint32_t* __restrict__ done_ctas,
+                        const uint32_t* paths, const uint8_t* tree_pool) {
     __shared__ float s_q[k_max_qsa_heads][k_qsa_head_dim];
 
     const int mi = static_cast<int>(blockIdx.y);
@@ -247,7 +394,16 @@ qsa_score_blocks_kernel(const uint16_t* __restrict__ q_idx, const uint8_t* __res
     const int lane = tid & 31;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis = (p0 + mi + 1) / compress_ratio;
+    const int depth = paths ? static_cast<int>((paths[mi] >> 24) & 7) : mi;
+    const int64_t n_vis = (p0 + depth + 1) / compress_ratio;
+    auto pool_row = [&](int b) {
+        const int end = (b + 1) * compress_ratio - 1;
+        if (paths && end >= p0) {
+            const int row = (paths[mi] >> (3 * (end - p0))) & 7;
+            return tree_pool + row * k_qsa_head_dim;
+        }
+        return k_pool_fp8 + static_cast<std::size_t>(b) * k_qsa_head_dim;
+    };
     const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
     const int b_first = static_cast<int>(blockIdx.x) * k_score_blocks_per_cta;
     if (b_first >= n_blocks) return;
@@ -276,7 +432,7 @@ qsa_score_blocks_kernel(const uint16_t* __restrict__ q_idx, const uint8_t* __res
                 const int b = b_base + step * k_score_nw + warp;
                 if (b >= n_blocks) break;
                 const uint32_t pk = __ldg(reinterpret_cast<const uint32_t*>(
-                    k_pool_fp8 + static_cast<std::size_t>(b) * k_qsa_head_dim + 4 * lane));
+                    pool_row(b) + 4 * lane));
                 float k4[4];
                 fp8x::unpack_e4m3x4(pk, k4);
                 const float d0 = warp_reduce_sum(
@@ -301,7 +457,7 @@ qsa_score_blocks_kernel(const uint16_t* __restrict__ q_idx, const uint8_t* __res
             const int b = b_base + step * k_score_nw + warp;
             if (b >= n_blocks) break;
             const uint32_t pk = __ldg(reinterpret_cast<const uint32_t*>(
-                k_pool_fp8 + static_cast<std::size_t>(b) * k_qsa_head_dim + 4 * lane));
+                pool_row(b) + 4 * lane));
             float k4[4];
             fp8x::unpack_e4m3x4(pk, k4);
             float total = 0.0f;
@@ -1084,7 +1240,7 @@ qsa_select_topk_fused_kernel(const float* __restrict__ scores, int compress_rati
                              int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
                              char* __restrict__ aux_base, uint32_t* __restrict__ done_ctas,
                              int32_t* __restrict__ selected_blocks,
-                             int32_t* __restrict__ selected_counts) {
+                             int32_t* __restrict__ selected_counts, const uint32_t* paths) {
     __shared__ uint32_t hist[k_topk_hist_bins];
     __shared__ uint64_t top_items[k_qsa_max_top_blocks];
     __shared__ uint64_t cand_eq[k_topk_smem_eq_cap];
@@ -1099,7 +1255,8 @@ qsa_select_topk_fused_kernel(const float* __restrict__ scores, int compress_rati
     const int lane = tid & 31;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis = (p0 + mi + 1) / compress_ratio;
+    const int depth = paths ? static_cast<int>((paths[mi] >> 24) & 7) : mi;
+    const int64_t n_vis = (p0 + depth + 1) / compress_ratio;
     const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
     const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
 
@@ -1284,6 +1441,11 @@ void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& appe
         pack.v != nullptr && pack.k_cache != nullptr && pack.v_cache != nullptr &&
         append.k_raw != nullptr && append.k_raw_tail != nullptr && append.k_pool_fp8 != nullptr &&
         max_new_blocks <= k_append_nw && pack.tokens <= 16;
+    SEPPIA_CHECK(!append.paths || (append.tree_pool && append.prefix_tails),
+                 "Tree QSA requires candidate and tail buffers");
+    SEPPIA_CHECK(!append.prefix_tails ||
+                 (can_fuse && append.compress_ratio == k_qsa_compress_ratio && append.tokens <= 8),
+                 "QSA prefix snapshots require fused width <= 8 and ratio 4");
     if (!can_fuse) {
         gqa_pack_kv(pack, stream);
         qsa_index_append(append, stream);
@@ -1301,14 +1463,16 @@ void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& appe
             pack.shape.kv_heads, pack.k_cache, pack.v_cache,
             static_cast<const uint16_t*>(append.k_raw), append.k_norm_weight, append.norm_eps,
             append.rotary_dim, neg_2_log_theta_over_d, append.compress_ratio, append.tokens,
-            append.pos0, append.pos_dev, append.k_raw_tail, append.k_pool_fp8);
+            append.pos0, append.pos_dev, append.k_raw_tail, append.k_pool_fp8, append.prefix_tails,
+            append.paths, append.tree_pool);
     } else {
         gqa_pack_and_index_append_kernel<false><<<1u, k_append_nt, 0, s>>>(
             static_cast<const uint16_t*>(pack.k), static_cast<const uint16_t*>(pack.v),
             pack.shape.kv_heads, pack.k_cache, pack.v_cache,
             static_cast<const uint16_t*>(append.k_raw), append.k_norm_weight, append.norm_eps,
             append.rotary_dim, neg_2_log_theta_over_d, append.compress_ratio, append.tokens,
-            append.pos0, append.pos_dev, append.k_raw_tail, append.k_pool_fp8);
+            append.pos0, append.pos_dev, append.k_raw_tail, append.k_pool_fp8, append.prefix_tails,
+            append.paths, append.tree_pool);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1376,7 +1540,13 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
             qsa_score_blocks_tc_prefill_kernel<<<grid, k_score_pf_nt, 0, s>>>(
                 static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.m, args.q_heads,
                 args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores);
-        } else if (args.m >= k_score_tc_min_m) {
+        } else if (args.paths && args.tree_pool && args.m == 8 && args.q_heads == 4 &&
+                   args.head_dim == 128 && args.compress_ratio == 4) {
+            const int ctas = std::min(256, (grid_blocks + 63) / 64);
+            branch_index_kernel<<<1 + ctas, 128, 0, s>>>(
+                static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.pos0,
+                args.pos_dev, max_blocks, scores, fused_done_ctas, args.paths, args.tree_pool);
+        } else if (!args.paths && args.m >= k_score_tc_min_m) {
             const int grid_y = (args.m + k_score_tc_bm - 1) / k_score_tc_bm;
             const int raw_x = (grid_blocks + k_score_tc_bn - 1) / k_score_tc_bn;
             const int x_blocks =
@@ -1391,7 +1561,8 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
                             static_cast<unsigned>(args.m));
             qsa_score_blocks_kernel<<<grid, k_score_nt, 0, s>>>(
                 static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.q_heads,
-                args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores, fused_done_ctas);
+                args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores, fused_done_ctas,
+                args.paths, args.tree_pool);
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -1405,7 +1576,7 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
     const dim3 fgrid(static_cast<unsigned>(parts), static_cast<unsigned>(args.m));
     qsa_select_topk_fused_kernel<<<fgrid, k_fused_topk_nt, 0, s>>>(
         scores, args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks,
-        fused_aux_base, fused_done_ctas, args.selected_blocks, args.selected_counts);
+        fused_aux_base, fused_done_ctas, args.selected_blocks, args.selected_counts, args.paths);
     CUDA_CHECK(cudaGetLastError());
 }
 

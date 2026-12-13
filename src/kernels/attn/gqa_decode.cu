@@ -765,7 +765,8 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
                            int splits, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
                            const int32_t* __restrict__ selected_blocks, int top_blocks,
                            int compress_ratio, int budget_tokens, float scale_log2e,
-                           float* __restrict__ partials, uint16_t* __restrict__ out) {
+                           float* __restrict__ partials, uint16_t* __restrict__ out,
+                           const uint32_t* paths) {
     using S = GqaTcSplitSmem<Tag::k_is_seal>;
     extern __shared__ __align__(128) char smc[];
 
@@ -783,7 +784,13 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
     const int q_group = static_cast<int>(blockIdx.z) % q_groups;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int ctx_len = static_cast<int>(p0 + mi + 1);
+    const uint32_t path = paths ? paths[mi] : 0;
+    const int depth = paths ? static_cast<int>((path >> 24) & 7) : mi;
+    const int ctx_len = static_cast<int>(p0 + depth + 1);
+    auto physical = [&](int tok) -> int {
+        if (!paths || tok < p0) return tok;
+        return static_cast<int>(p0) + static_cast<int>((path >> (3 * (tok - p0))) & 7);
+    };
     const int cache_len = static_cast<int>(p0 + m);
     if (splits >= 8 && cache_len <= k_direct_short_cutoff &&
         (selected_blocks == nullptr || top_blocks <= 0 || cache_len <= budget_tokens)) {
@@ -805,7 +812,7 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
         for (int tok = warp; tok < ctx_len; tok += k_tc_nw) {
             float k0[4], k1[4], v0[4], v1[4];
             load_gqa_kv_reg_short<Tag>(k_cache, v_cache, k_sink, v_sink, k_win, v_win, kv_heads, g,
-                                       tok, lane, k0, k1, v0, v1);
+                                       physical(tok), lane, k0, k1, v0, v1);
             online_softmax_step(q0, q1, k0, k1, v0, v1, scale_log2e, mw, lw, a0, a1);
         }
         auto* const s_o = reinterpret_cast<float*>(smc);
@@ -938,7 +945,7 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
                         } else {
                             tok = tail_start + (u - sel_tokens);
                         }
-                        if (tok >= 0 && tok < ctx_len) s_tk[cnt++] = tok;
+                        if (tok >= 0 && tok < ctx_len) s_tk[cnt++] = physical(tok);
                     }
                     while (cnt < k_tc_nw) s_tk[cnt++] = -1;
                 }
@@ -946,7 +953,7 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
                 n_tile = 0;
                 while (n_tile < n_raw && s_tk[n_tile] >= 0) ++n_tile;
             } else {
-                if (tid < n_raw) s_tk[tid] = base + tid;
+                if (tid < n_raw) s_tk[tid] = physical(base + tid);
                 __syncthreads();
             }
 
@@ -1032,7 +1039,7 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
                     tok = u;
                 }
             }
-            s_tok_w[lane] = tok;
+            s_tok_w[lane] = physical(tok);
         }
         __syncwarp();
 
@@ -1750,7 +1757,7 @@ void run_gqa_decode(const GqaDecode& args, int splits, bool use_tc_dense_m, bool
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
             args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks, args.compress_ratio,
             args.budget_tokens, scale_log2e, static_cast<float*>(args.scratch),
-            static_cast<uint16_t*>(args.out));
+            static_cast<uint16_t*>(args.out), args.paths);
         CUDA_CHECK(cudaGetLastError());
     } else {
         constexpr std::size_t k_smem = static_cast<std::size_t>(GqaSmem<Tag::k_is_seal>::k_bytes);
@@ -1893,7 +1900,7 @@ void gqa_decode(const GqaDecode& args, Stream stream) {
 
     const int scalar_cutoff = kv::is_sealed(args.format) ? 256 : 128;
     const bool use_tc_dense_m =
-        (guaranteed_dense && args.m >= 2 && (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
+        (!args.paths && guaranteed_dense && args.m >= 2 && (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
     const bool use_tc_split =
         (!use_tc_dense_m && (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
 

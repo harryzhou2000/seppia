@@ -124,7 +124,10 @@ struct QsaIndexAppend {
     int64_t pos0 = 0;
     const int64_t* pos_dev = nullptr;
     float* k_raw_tail = nullptr;
+    float* prefix_tails = nullptr;
     uint8_t* k_pool_fp8 = nullptr;
+    const uint32_t* paths = nullptr;
+    uint8_t* tree_pool = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppend>);
 static_assert(!std::is_polymorphic_v<QsaIndexAppend>);
@@ -147,6 +150,8 @@ struct QsaIndexSelect {
     std::size_t scratch_bytes = 0;
     int32_t* selected_blocks = nullptr;
     int32_t* selected_counts = nullptr;
+    const uint32_t* paths = nullptr;
+    const uint8_t* tree_pool = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexSelect>);
 static_assert(!std::is_polymorphic_v<QsaIndexSelect>);
@@ -171,6 +176,7 @@ struct GqaDecode {
     int64_t pos0 = 0;
     const int64_t* pos_dev = nullptr;
     int max_ctx_tokens = 0;
+    const uint32_t* paths = nullptr;
     const int32_t* selected_blocks = nullptr;
     int top_blocks = 0;
     int compress_ratio = k_qsa_compress_ratio;
