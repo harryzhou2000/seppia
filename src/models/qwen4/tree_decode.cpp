@@ -15,19 +15,16 @@
 
 namespace seppia::models::qwen4 {
 
-Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_history(
+const uint16_t* Qwen4Runtime::verify_history(
     std::span<const int32_t> batch_tokens, int round_pos,
-    const nn::Sampler& sampler, const kernels::head::Workspace& hws,
-    draft::Drafter& drafter) {
+    const nn::Sampler& sampler, const kernels::head::Workspace& hws) {
     const int m = static_cast<int>(batch_tokens.size());
-    const int k_draft = m - 1;
     copy_wide_checkpoint(true);
     SEPPIA_CHECK(m <= 64, "wide tape limited to 64 rows");
     state_->saving_wide = wide_tape();
     const WidePassOut wp = run_wide_layers(batch_tokens, round_pos, 0, true, true);
     state_->saving_wide = nullptr;
 
-    WideVerifyOut out{0, 0, wp.taps_ptr};
     const nn::LmHead lm_head = make_lm_head();
     const auto offset = wide_ckpt_bytes() + sizeof(kernels_q4::WideTape);
     const auto bytes = static_cast<std::size_t>(m) * model_.vocab_size * sizeof(float);
@@ -46,17 +43,7 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_history(
     CUDA_CHECK(cudaMemcpyAsync(answers, ids, m * sizeof(int32_t), cudaMemcpyDeviceToHost,
                                stream_.get()));
     cuda::sync_download(stream_.get());
-    for (int r = 0; r < m; ++r) {
-        const int32_t target = answers[r];
-        if (r == k_draft || target != batch_tokens[r + 1]) {
-            out.accepted = r;
-            out.next_tok = target;
-            break;
-        }
-    }
-
-    drafter.on_wide_round(k_draft, out.accepted);
-    return out;
+    return wp.taps_ptr;
 }
 
 SpecStats Qwen4Runtime::run_tree_decode(
@@ -76,7 +63,7 @@ SpecStats Qwen4Runtime::run_tree_decode(
     auto next_draft_seed = [&]() noexcept { return draft_seed++; };
 #ifdef SEPPIA_TREE_REPLAY_HEADER
     ReplayIds replay(max_new_tokens, model_.vocab_size);
-    anchor = replay.choose(0, anchor);
+    SEPPIA_CHECK(anchor == replay.choose(0, anchor), "Replay first token differs from served anchor");
     replay.produced.push_back(anchor);
 #endif
     kernels_q4::TreeCommit commit{};
@@ -142,12 +129,17 @@ SpecStats Qwen4Runtime::run_tree_decode(
             const auto begin_wide = HistoryLookup::Clock::now();
             k_draft = wide_k;
             batch_tokens[0] = anchor;
-            const WideVerifyOut wv = verify_history(
+            round_taps_ptr = verify_history(
                 std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(k_draft + 1)),
-                round_pos, sampler, hws, drafter);
-            accepted = wv.accepted;
-            next_tok = wv.next_tok;
-            round_taps_ptr = wv.taps_ptr;
+                round_pos, sampler, hws);
+            for (; accepted <= k_draft; ++accepted) {
+                next_tok = state_->host_wide_tokens_pinned[1][accepted];
+#ifdef SEPPIA_TREE_REPLAY_HEADER
+                next_tok = replay.choose(replay.produced.size() + accepted, next_tok);
+#endif
+                if (accepted == k_draft || batch_tokens[accepted + 1] != next_tok) break;
+            }
+            drafter.on_wide_round(k_draft, accepted);
 #ifdef SEPPIA_TREE_REPLAY_HEADER
             replay.count(k_draft + 1, true);
 #endif

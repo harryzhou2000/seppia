@@ -519,9 +519,8 @@ class Qwen4Runtime final : public ModelRuntime {
     void restore_wide_prefix(int pos, int keep);
     WidePassOut run_wide_layers(std::span<const int32_t> tokens, int pos0, int pinned_slot,
                                 bool record_taps, bool need_final_h);
-    WideVerifyOut verify_history(std::span<const int32_t> batch_tokens, int round_pos,
-                                 const nn::Sampler& sampler, const kernels::head::Workspace& hws,
-                                 draft::Drafter& drafter);
+    const uint16_t* verify_history(std::span<const int32_t> batch_tokens, int round_pos,
+                                   const nn::Sampler& sampler, const kernels::head::Workspace& hws);
     WideVerifyOut verify_wide_round(std::span<const int32_t> batch_tokens, int round_pos,
                                     bool need_dflash_taps, const nn::Sampler& sampler,
                                     const kernels::head::Workspace& hws,
