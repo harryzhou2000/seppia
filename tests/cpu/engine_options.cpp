@@ -112,6 +112,8 @@ void test_env_parsing() {
     {
         test::ScopedEnv mode("SEPPIA_QWEN4_TREE", "treeconv");
         test::ScopedEnv pack("SEPPIA_TREE_PACK_GDN", "0");
+        test::ScopedEnv decision("SEPPIA_TREE_DECISION", "shadow");
+        SEPPIA_TEST_CHECK(options_from_env().drafter.tree.decision == draft::TreeDecision::shadow);
         const auto tree = options_from_env().drafter.tree;
         SEPPIA_TEST_CHECK(tree.mode == draft::TreeMode::treeconv && !tree.pack_gdn);
     }

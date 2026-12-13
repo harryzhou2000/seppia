@@ -951,7 +951,11 @@ __device__ __forceinline__ void commit_updates(float* __restrict__ snapshots,
 
 __global__ void __launch_bounds__(k_threads)
 rollback_recurrent_batched_kernel(const RollbackRegion* __restrict__ regions, int num_regions,
-                                  int accepted_idx, uint32_t path) {
+                                  int accepted_idx, uint32_t path, const TreeResult* decision) {
+    if (decision) {
+        accepted_idx = decision->winner;
+        path = decision->path;
+    }
     __shared__ RollbackRegion sm_reg;
     const int tid = static_cast<int>(threadIdx.x);
     if (tid == 0) {
@@ -1516,11 +1520,12 @@ void select_row_bf16(const __nv_bfloat16* src, int row_idx, int cols, __nv_bfloa
 }
 
 void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regions, int total_ctas,
-                                int accepted_idx, cudaStream_t stream, uint32_t path) {
+                                int accepted_idx, cudaStream_t stream, uint32_t path,
+                                const TreeResult* decision) {
     if (num_regions <= 0 || total_ctas <= 0) return;
     SEPPIA_CHECK(dev_regions != nullptr, "qwen4::rollback_recurrent_batched: null dev_regions");
     rollback_recurrent_batched_kernel<<<static_cast<unsigned>(total_ctas), k_threads, 0, stream>>>(
-        dev_regions, num_regions, accepted_idx, path);
+        dev_regions, num_regions, accepted_idx, path, decision);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1746,14 +1751,15 @@ commit_tree_kernel(const __grid_constant__ TreeCommit args) {
     constexpr int layers = TreeCommit::k_layers;
     const int block = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
-    const int depth = (args.path >> 24) & 7;
+    const auto path = args.decision ? args.decision->path : args.path;
+    const int depth = (path >> 24) & 7;
     if (block < layers) {
         if (lane < 8) {
             auto* dst = reinterpret_cast<uint4*>(args.pool[block]);
             const auto* src = reinterpret_cast<const uint4*>(args.candidates[block]);
             for (int d = 0; d <= depth; ++d) {
                 if (((args.pos + d) & 3) != 3) continue;
-                const int row = (args.path >> (3 * d)) & 7;
+                const int row = (path >> (3 * d)) & 7;
                 dst[((args.pos + d) >> 2) * 8 + lane] = src[row * 8 + lane];
             }
         }
@@ -1769,7 +1775,7 @@ commit_tree_kernel(const __grid_constant__ TreeCommit args) {
     const int i0 = lane + (taps ? (block - 3 * layers) * 256 : 0);
     for (int i = i0; i < stride; i += taps ? stride : 256) {
         for (int d = 1; d <= depth; ++d) {
-            const int row = (args.path >> (3 * d)) & 7;
+            const int row = (path >> (3 * d)) & 7;
             if (row != d) rows[(start + d) * stride + i] = rows[(start + row) * stride + i];
         }
     }

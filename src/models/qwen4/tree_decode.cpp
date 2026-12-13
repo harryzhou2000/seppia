@@ -3,6 +3,7 @@
 
 #include "core/cuda/check.h"
 #include "core/host/check.h"
+#include "core/host/perf.h"
 #include "models/qwen4/history_lookup.h"
 
 #include <algorithm>
@@ -66,6 +67,17 @@ SpecStats Qwen4Runtime::run_tree_decode(
     SEPPIA_CHECK(anchor == replay.choose(0, anchor), "Replay first token differs from served anchor");
     replay.produced.push_back(anchor);
 #endif
+    kernels_q4::TreeLimits limits{};
+    auto decision = cfg_.tree.decision;
+    if (decision != draft::TreeDecision::host && stop_ids.size() > std::size(limits.stops)) {
+        perf::state().note("tree_decision_host", "more than eight stop tokens");
+        decision = draft::TreeDecision::host;
+    }
+    if (decision != draft::TreeDecision::host) {
+        limits.stop_count = static_cast<int>(stop_ids.size());
+        std::copy(stop_ids.begin(), stop_ids.end(), limits.stops);
+    }
+    int device_rounds = 0;
     kernels_q4::TreeCommit commit{};
     SEPPIA_CHECK(state_->num_full == kernels_q4::TreeCommit::k_layers &&
                  state_->kv_fmt == kv::Format::fp8, "Tree build requires Qwen4 FP8 KV");
@@ -121,6 +133,8 @@ SpecStats Qwen4Runtime::run_tree_decode(
         int k_draft = 0;
         int accepted = 0;
         int chosen[8]{};
+        bool repaired = false;
+        bool shadow = false;
         int32_t next_tok = 0;
         const uint16_t* round_taps_ptr = taps_dev;
 
@@ -234,28 +248,73 @@ SpecStats Qwen4Runtime::run_tree_decode(
                                       state_->decode_scratch.capacity_bytes(), stream_.get());
             sampler.argmax(c, {logits, m, model_.vocab_size}, state_->dev_argmax,
                            model_.vocab_size, hws);
-            CUDA_CHECK(cudaMemcpyAsync(state_->host_draft_tokens_pinned, state_->dev_argmax,
-                                       static_cast<std::size_t>(m) * sizeof(int32_t),
-                                       cudaMemcpyDeviceToHost, stream_.get()));
-            cuda::sync_download(stream_.get());
-
-            int row = 0;
-            while (true) {
-                next_tok = state_->host_draft_tokens_pinned[row];
+            if (m == 8 && decision != draft::TreeDecision::host) {
+                ++device_rounds;
+                limits.position = round_pos;
+                limits.remaining = rem_gen;
+                limits.context = rem_ctx;
+                shadow = decision == draft::TreeDecision::shadow;
 #ifdef SEPPIA_TREE_REPLAY_HEADER
-                next_tok = replay.choose(replay.produced.size() + accepted, next_tok);
-#endif
-                int child = 0;
-                for (int i = row + 1; i < m; ++i) {
-                    if (parent[i] == row && batch_tokens[static_cast<std::size_t>(i)] == next_tok) {
-                        child = i;
-                        break;
+                if (!replay.ids.empty()) {
+                    auto* overrides = state_->host_wide_tokens_pinned[0];
+                    for (int i = 0; i < 8; ++i) {
+                        const auto depth = (state_->host_paths[i] >> 24) & 7;
+                        overrides[i] = replay.ids.at(replay.produced.size() + depth);
                     }
+                    CUDA_CHECK(cudaMemcpyAsync(state_->dev_argmax, overrides, 8 * sizeof(int32_t),
+                                               cudaMemcpyHostToDevice, stream_.get()));
                 }
-                if (!child) break;
-                chosen[++accepted] = child;
-                batch_tokens[static_cast<std::size_t>(accepted)] = next_tok;
-                row = child;
+#endif
+                kernels_q4::decide_tree(state_->dev_tokens, state_->paths(), state_->dev_argmax,
+                                        limits, state_->dev_decision, stream_.get());
+                CUDA_CHECK(cudaMemcpyAsync(state_->host_decision, state_->dev_decision,
+                                           sizeof(kernels_q4::TreeResult),
+                                           cudaMemcpyDeviceToHost, stream_.get()));
+                if (!shadow) {
+                    state_->decision_copied.record(stream_.get());
+                    kernels_q4::rollback_recurrent_batched(state_->dev_rollback_regions,
+                        state_->rollback_regions_count, state_->rollback_total_ctas,
+                        0, stream_.get(), 0, state_->dev_decision);
+                    commit.pos = round_pos;
+                    commit.decision = state_->dev_decision;
+                    kernels_q4::commit_tree(commit, stream_.get());
+                    commit.decision = nullptr;
+                    state_->decision_copied.sync();
+                    const auto& result = *state_->host_decision;
+                    SEPPIA_CHECK(result.accepted >= 0 && result.accepted < 8 &&
+                                 result.emitted >= 1 && result.emitted <= result.accepted + 1,
+                                 "Invalid device decision");
+                    accepted = result.accepted;
+                    std::copy_n(result.tokens, accepted, batch_tokens.data() + 1);
+                    next_tok = result.tokens[accepted];
+                    state_->keep_half = result.carry;
+                    repaired = true;
+                }
+            }
+            if (!repaired) {
+                CUDA_CHECK(cudaMemcpyAsync(state_->host_draft_tokens_pinned, state_->dev_argmax,
+                                           static_cast<std::size_t>(m) * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, stream_.get()));
+                cuda::sync_download(stream_.get());
+
+                int row = 0;
+                while (true) {
+                    next_tok = state_->host_draft_tokens_pinned[row];
+#ifdef SEPPIA_TREE_REPLAY_HEADER
+                    next_tok = replay.choose(replay.produced.size() + accepted, next_tok);
+#endif
+                    int child = 0;
+                    for (int i = row + 1; i < m; ++i) {
+                        if (parent[i] == row && batch_tokens[static_cast<std::size_t>(i)] == next_tok) {
+                            child = i;
+                            break;
+                        }
+                    }
+                    if (!child) break;
+                    chosen[++accepted] = child;
+                    batch_tokens[static_cast<std::size_t>(accepted)] = next_tok;
+                    row = child;
+                }
             }
 #ifdef SEPPIA_TREE_REPLAY_HEADER
             replay.count(m, false, branched);
@@ -296,7 +355,19 @@ SpecStats Qwen4Runtime::run_tree_decode(
         const bool terminal = hit_cancel || hit_stop || hit_len || hit_ctx;
         const int keep_acc = terminal ? std::max(0, emit_n - 1) : accepted;
 
-        if (!is_wide) {
+        if (shadow) {
+            const auto& result = *state_->host_decision;
+            const int winner = chosen[keep_acc];
+            SEPPIA_CHECK(result.accepted == accepted && result.emitted == emit_n &&
+                         std::equal(emit_span.begin(), emit_span.end(), result.tokens) &&
+                         result.winner == winner && result.carry == (winner != 7) &&
+                         result.path == (state_->host_paths[winner] |
+                             (state_->keep_half ? 0x80000000u : 0u)) &&
+                         result.anchor == emit_span.back() && result.next_pos == round_pos + emit_n &&
+                         result.stop == hit_stop && result.length == hit_len &&
+                         result.ctx_limit == hit_ctx, "Divergent device tree decision");
+        }
+        if (!is_wide && !repaired) {
             const int winner = chosen[keep_acc];
             if (k_draft == 7) {
                 kernels_q4::rollback_recurrent_batched(state_->dev_rollback_regions,
@@ -308,7 +379,7 @@ SpecStats Qwen4Runtime::run_tree_decode(
             commit.pos = round_pos;
             commit.path = state_->host_paths[winner];
             kernels_q4::commit_tree(commit, stream_.get());
-        } else if (keep_acc < k_draft) {
+        } else if (is_wide && keep_acc < k_draft) {
             const auto begin_repair = HistoryLookup::Clock::now();
             ++history.repairs;
             history.retained += keep_acc + 1;
@@ -342,6 +413,11 @@ SpecStats Qwen4Runtime::run_tree_decode(
 #ifdef SEPPIA_TREE_REPLAY_HEADER
     replay.save();
 #endif
+    if (decision != draft::TreeDecision::host) {
+        std::fprintf(stderr, "[tree-decision] mode=%s device=%d total=%d\n",
+                     decision == draft::TreeDecision::shadow ? "shadow" : "device",
+                     device_rounds, stats.rounds);
+    }
     history.report(stats.generated_tokens);
     report_graphs();
     return stats;

@@ -136,7 +136,33 @@ void save_delta(WideDelta* dst, const __nv_bfloat16* raw, int stride,
                 int rows, cudaStream_t stream);
 void restore_history(const WideTape* tape, const WideHistory& dest, cudaStream_t stream);
 
+struct TreeLimits {
+    int32_t stops[8]{};
+    int stop_count = 0;
+    int position = 0;
+    int remaining = 0;
+    int context = 0;
+};
+
+struct TreeResult {
+    int32_t tokens[8];
+    int accepted;
+    int emitted;
+    int winner;
+    uint32_t path;
+    int32_t anchor;
+    int next_pos;
+    bool stop;
+    bool length;
+    bool ctx_limit;
+    bool carry;
+};
+
+void decide_tree(const int32_t* tokens, const uint32_t* paths, const int32_t* targets,
+                 TreeLimits limits, TreeResult* result, cudaStream_t stream, int batches = 1);
+
 struct TreeCommit {
+    const TreeResult* decision = nullptr;
     static constexpr int k_layers = 10;
     void* k[k_layers]{};
     void* v[k_layers]{};
@@ -151,7 +177,8 @@ struct TreeCommit {
 void commit_tree(const TreeCommit& args, cudaStream_t stream);
 
 void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regions, int total_ctas,
-                                int accepted_idx, cudaStream_t stream, uint32_t path = 0xffffffffu);
+                                int accepted_idx, cudaStream_t stream, uint32_t path = 0xffffffffu,
+                                const TreeResult* decision = nullptr);
 
 void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
                             int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,

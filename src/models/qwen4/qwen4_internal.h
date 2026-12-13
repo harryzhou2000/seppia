@@ -207,6 +207,9 @@ struct State {
     float* branch_state = nullptr;
     uint32_t host_paths[8]{};
     bool keep_half = false;
+    kernels_q4::TreeResult* dev_decision = nullptr;
+    kernels_q4::TreeResult* host_decision = nullptr;
+    cuda::Event decision_copied;
     const uint32_t* paths() const noexcept {
         return branch_state ? reinterpret_cast<const uint32_t*>(dev_pos + 2) : nullptr;
     }

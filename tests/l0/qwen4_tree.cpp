@@ -1,0 +1,81 @@
+#include "l0_common.h"
+#include "models/qwen4/qwen4_kernels.h"
+
+#include <array>
+#include <vector>
+
+namespace {
+
+using namespace seppia;
+using namespace seppia::test::l0;
+using namespace seppia::models::qwen4::kernels_q4;
+
+void test_decisions(GpuContext& ctx) {
+    constexpr int trees = 5040;
+    constexpr int batches = trees * 8;
+    std::vector<int32_t> tokens(8 * batches), targets(8 * batches);
+    std::vector<uint32_t> paths(8 * batches);
+    for (int i = 0; i < batches; ++i) {
+        const int base = 8 * i;
+        int shape = i / 8;
+        tokens[base] = 100;
+        for (int j = 1; j < 8; ++j) {
+            const int parent = shape % j;
+            shape /= j;
+            const auto depth = ((paths[base + parent] >> 24) & 7) + 1;
+            paths[base + j] = (paths[base + parent] & 0xffffffu) |
+                (static_cast<unsigned>(j) << (3 * depth)) | (depth << 24) |
+                (static_cast<unsigned>(parent) << 27);
+            if (parent != j - 1) paths[base + parent] |= 1u << 30;
+            tokens[base + j] = 100 + j;
+        }
+        if (i & 1) paths[base] |= 1u << 31;
+        for (int child = i % 8; child != 0;) {
+            const int parent = (paths[base + child] >> 27) & 7;
+            targets[base + parent] = tokens[base + child];
+            child = parent;
+        }
+    }
+    DeviceArray<int32_t> ids(tokens), argmax(targets);
+    DeviceArray<uint32_t> packed(paths);
+    DeviceArray<TreeResult> results(batches);
+    for (int stop = 0; stop <= 8; ++stop) {
+        TreeLimits limits{};
+        limits.stop_count = stop ? 1 : 0;
+        limits.stops[0] = stop == 8 ? 0 : 100 + stop;
+        limits.position = 105;
+        limits.remaining = 8;
+        limits.context = 8;
+        decide_tree(ids.get(), packed.get(), argmax.get(), limits, results.get(),
+                    ctx.stream.get(), batches);
+        ctx.sync();
+        const auto host = results.download();
+        for (int i = 0; i < batches; ++i) {
+            const auto& result = host[i];
+            const auto path = paths[8 * i + i % 8];
+            const int depth = (path >> 24) & 7;
+            int d = 0;
+            for (; d < depth; ++d) {
+                const int expected = 100 + ((path >> (3 * (d + 1))) & 7);
+                SEPPIA_TEST_CHECK(result.tokens[d] == expected);
+                if (stop && expected == limits.stops[0]) break;
+            }
+            const int winner = (path >> (3 * d)) & 7;
+            SEPPIA_TEST_CHECK(result.accepted == depth && result.emitted == d + 1);
+            SEPPIA_TEST_CHECK(result.winner == winner && result.carry == (winner != 7));
+            SEPPIA_TEST_CHECK(result.path == (paths[8 * i + winner] | ((static_cast<unsigned>(i) & 1u) << 31u)));
+            SEPPIA_TEST_CHECK(result.anchor == targets[8 * i + winner]);
+            SEPPIA_TEST_CHECK(result.next_pos == 106 + d);
+            SEPPIA_TEST_CHECK(result.stop == (d < depth || stop == 8));
+            SEPPIA_TEST_CHECK(result.length == (d == 7) && result.ctx_limit == (d == 7));
+        }
+    }
+}
+
+}  // namespace
+
+int main() {
+    if (skip_without_gpu()) return 77;
+    GpuContext ctx;
+    return seppia::test::run("qwen4_tree", [&] { test_decisions(ctx); });
+}

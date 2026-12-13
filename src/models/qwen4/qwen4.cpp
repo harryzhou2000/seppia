@@ -593,6 +593,9 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             model::bump_offset(b, static_cast<std::size_t>(k_max_decode_m) * model_.vocab_size * 4,
                   k_align_bytes);
         const std::size_t o_arg = model::bump_offset(b, k_max_decode_m * sizeof(int32_t), k_align_bytes);
+        const bool decision = cfg_.tree.enabled() && cfg_.tree.decision != draft::TreeDecision::host;
+        const std::size_t o_result = decision ?
+            model::bump_offset(b, sizeof(kernels_q4::TreeResult), k_align_bytes) : 0;
         const std::size_t o_acc = model::bump_offset(b, sizeof(kernels::head::AcceptResult), k_align_bytes);
         const std::size_t o_hws = model::bump_offset(b, hwb.scratch_bytes, k_align_bytes);
         const std::size_t o_hct = model::bump_offset(b, hwb.counter_bytes, k_align_bytes);
@@ -642,6 +645,11 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->dev_hc_mid = reinterpret_cast<__nv_bfloat16*>(state_->fixed_io_arena.at(o_hc));
         state_->dev_logits = reinterpret_cast<float*>(state_->fixed_io_arena.at(o_log));
         state_->dev_argmax = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_arg));
+        if (decision) {
+            state_->dev_decision = reinterpret_cast<kernels_q4::TreeResult*>(
+                state_->fixed_io_arena.at(o_result));
+            state_->decision_copied = cuda::Event::create();
+        }
         state_->dev_accept =
             reinterpret_cast<kernels::head::AcceptResult*>(state_->fixed_io_arena.at(o_acc));
         state_->head_scratch = state_->fixed_io_arena.at(o_hws);
@@ -695,6 +703,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->host_out_token_pinned = reinterpret_cast<int32_t*>(p + 128);
         state_->host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(p + 192);
         state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 316);
+        static_assert(sizeof(kernels_q4::TreeResult) <= 128);
+        state_->host_decision = reinterpret_cast<kernels_q4::TreeResult*>(p + 384);
         constexpr std::size_t k_wide_slot_bytes =
             static_cast<std::size_t>(draft::k_suffix_wide_max_tokens + 1) * sizeof(int32_t);
         static_assert(512 + 2 * k_wide_slot_bytes <= 4096);
