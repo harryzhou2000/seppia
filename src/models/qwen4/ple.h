@@ -40,6 +40,7 @@ std::size_t storage_row_bytes(weights::Storage storage, int cols);
 
 class PleHostTable {
   public:
+    void wait_prefault();
     PleHostTable() noexcept = default;
     ~PleHostTable() noexcept;
     PleHostTable(const PleHostTable&) = delete;

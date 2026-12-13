@@ -14,6 +14,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <chrono>
+#include <cstdio>
 #include <unordered_map>
 
 namespace seppia::models::qwen4 {
@@ -316,6 +318,15 @@ void PleHostTable::start_prefault() {
         return;
     }
     prefaulter_.start(std::move(ranges));
+}
+
+void PleHostTable::wait_prefault() {
+    const auto begin = std::chrono::steady_clock::now();
+    while (prefaulter_.active()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto ms = std::chrono::duration<double,std::milli>(
+        std::chrono::steady_clock::now() - begin).count();
+    std::fprintf(stderr,"[ple-ready] %zu %zu %.3f\n",
+                 prefaulter_.prefaulted_bytes(), total_rows_ * row_bytes_, ms);
 }
 
 bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle) {
