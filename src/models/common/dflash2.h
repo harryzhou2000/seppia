@@ -141,6 +141,7 @@ struct DeviceParams {
     int32_t sparse_ids[k_max_block_size * k_max_top_k];
     float sparse_probs[k_max_block_size * k_max_top_k];
     int32_t suffix[8];
+    draft::TreePacket packet;
 };
 
 static_assert(std::is_trivially_copyable_v<DeviceParams>);
@@ -229,7 +230,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    const int32_t* top_k_dev = nullptr, const float* top_p_dev = nullptr,
                    const uint64_t* seed_dev = nullptr, int32_t* sparse_ids_out = nullptr,
                    float* sparse_probs_out = nullptr, float step_cost_ratio = 0.0f,
-                   float c0_ratio = 0.0f, int tree_policy = 0, const int32_t* suffix = nullptr);
+                   float c0_ratio = 0.0f, int tree_policy = 0, const int32_t* suffix = nullptr,
+                   draft::TreePacket* packet = nullptr);
 
 }
 

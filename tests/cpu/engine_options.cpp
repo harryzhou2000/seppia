@@ -114,6 +114,8 @@ void test_env_parsing() {
         test::ScopedEnv pack("SEPPIA_TREE_PACK_GDN", "0");
         test::ScopedEnv decision("SEPPIA_TREE_DECISION", "shadow");
         test::ScopedEnv ple("SEPPIA_TREE_PLE", "mapped");
+        test::ScopedEnv paths("SEPPIA_TREE_PACK_PATHS", "1");
+        SEPPIA_TEST_CHECK(options_from_env().drafter.tree.pack_paths);
         SEPPIA_TEST_CHECK(options_from_env().drafter.tree.ple == draft::TreePle::mapped);
         SEPPIA_TEST_CHECK(options_from_env().drafter.tree.decision == draft::TreeDecision::shadow);
         const auto tree = options_from_env().drafter.tree;

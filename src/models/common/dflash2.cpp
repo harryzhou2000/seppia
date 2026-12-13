@@ -56,6 +56,7 @@ struct DraftView {
     float step_cost_ratio = 0.0f;
     float c0_ratio = 0.0f;
     int tree_policy = 0;
+    bool pack_paths = false;
     nn::Embedding embed{};
     nn::LmHead lm_head{};
     nn::RmsNorm<__nv_bfloat16> final_norm{};
@@ -462,7 +463,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                &v.params->draft_count, v.params->draft_confidences,
                                v.min_confidence, c.stream, &v.params->top_k, &v.params->top_p,
                                &v.params->seed, v.params->sparse_ids, v.params->sparse_probs,
-                               v.step_cost_ratio, v.c0_ratio, v.tree_policy, v.params->suffix);
+                               v.step_cost_ratio, v.c0_ratio, v.tree_policy, v.params->suffix,
+                               v.pack_paths ? &v.params->packet : nullptr);
     }
 }
 
@@ -1086,6 +1088,7 @@ draft::Proposal DFlash2::make_proposal(bool stochastic) const noexcept {
     draft::Proposal p{};
     p.mode = draft::Mode::greedy_only;
     p.tokens_dev = params_dev_->draft_tokens;
+    if (shared_.pack_paths && !stochastic && max_tokens_ == 7) p.tree_dev = &params_dev_->packet;
     p.confidences_dev = (min_confidence_ > 0.0f) ? params_dev_->draft_confidences : nullptr;
     p.count_dev = &params_dev_->draft_count;
     p.max_tokens = max_tokens_;
@@ -1375,6 +1378,7 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx) const {
     dv.step_cost_ratio = step_cost_ratio_;
     dv.c0_ratio = c0_ratio_;
     dv.tree_policy = shared_.tree_mode == draft::TreeMode::off ? 0 : 3;
+    dv.pack_paths = shared_.pack_paths;
     if (dv.tree_policy && step_cost_ratio_ > 0.0f)
         dv.step_cost_ratio = shared_.tree_mode == draft::TreeMode::treeconv ? 0.501f : 0.001f;
     dv.embed = {shared_.embed, shared_.embed_norm_dev, &paths_, cfg_.rms_norm_eps};

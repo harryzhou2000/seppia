@@ -209,6 +209,7 @@ struct State {
     bool keep_half = false;
     kernels_q4::TreeResult* dev_decision = nullptr;
     kernels_q4::TreeResult* host_decision = nullptr;
+    draft::TreePacket* host_packet = nullptr;
     cuda::Event decision_copied;
     const uint32_t* paths() const noexcept {
         return branch_state ? reinterpret_cast<const uint32_t*>(dev_pos + 2) : nullptr;
@@ -389,7 +390,8 @@ class Qwen4Runtime final : public ModelRuntime {
     void reset_state() override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
-    void set_tree_inputs(std::span<const int32_t> tokens, int position, const int* parents);
+    void set_tree_inputs(std::span<const int32_t> tokens, int position, const int* parents,
+                         const uint32_t* packed_paths = nullptr);
     const float* run_step(int m) override;
     const float* run_step_eager(int m) override;
     void run_greedy_step1() override;

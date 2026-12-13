@@ -336,6 +336,7 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
 draft::SharedWeights Qwen4Runtime::shared_drafter_weights() const noexcept {
     draft::SharedWeights sw{};
     sw.tree_mode = cfg_.tree.mode;
+    sw.pack_paths = cfg_.tree.pack_paths && cfg_.tree.mode == draft::TreeMode::fulltree;
     if (weights_ != nullptr) {
         sw.embed = weights_->embed;
         sw.embed_norm_dev = nullptr;
@@ -779,9 +780,11 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 316);
         static_assert(sizeof(kernels_q4::TreeResult) <= 128);
         state_->host_decision = reinterpret_cast<kernels_q4::TreeResult*>(p + 384);
+        static_assert(sizeof(draft::TreePacket) <= 4096 - 3968);
+        state_->host_packet = reinterpret_cast<draft::TreePacket*>(p + 3968);
         constexpr std::size_t k_wide_slot_bytes =
             static_cast<std::size_t>(draft::k_suffix_wide_max_tokens + 1) * sizeof(int32_t);
-        static_assert(512 + 2 * k_wide_slot_bytes <= 4096);
+        static_assert(512 + 2 * k_wide_slot_bytes <= 3968);
         state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
         state_->host_wide_tokens_pinned[0] = reinterpret_cast<int32_t*>(p + 512);
         state_->host_wide_tokens_pinned[1] = reinterpret_cast<int32_t*>(p + 512 + k_wide_slot_bytes);

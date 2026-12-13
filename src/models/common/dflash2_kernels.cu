@@ -1753,7 +1753,8 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                      const int32_t* __restrict__ top_k_dev, const float* __restrict__ top_p_dev,
                      const uint64_t* __restrict__ seed_dev,
                      int32_t* __restrict__ sparse_ids_out,
-                     float* __restrict__ sparse_probs_out, float step_cost_ratio, float c0_ratio, int tree_policy, const int32_t* suffix) {
+                     float* __restrict__ sparse_probs_out, float step_cost_ratio, float c0_ratio, int tree_policy, const int32_t* suffix,
+                     draft::TreePacket* packet) {
     constexpr int k_warps = 16;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1782,6 +1783,10 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
         sm_mass[0] = 1.0f;
         sm_suffix[0] = suffix && suffix[0] >= 6 ? 1 : 0;
         sm_pred_tok = anchor_dev != nullptr ? *anchor_dev : anchor_scalar;
+        if (tree_mode && packet) {
+            packet->tokens[0] = sm_pred_tok;
+            packet->paths[0] = 0;
+        }
         sm_stop = 0;
     }
 
@@ -2039,6 +2044,14 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                     sm_suffix[it + 1] = follows ? 1 : 0;
                     sm_pred_tok = follows ? suffix[depth + 1] : cand_ids[depth * top_k + rank_id];
                     draft_tokens_out[it] = (0x10 + parent) * (1 << 24) + sm_pred_tok;
+                    if (packet) {
+                        const auto row = static_cast<unsigned>(it + 1);
+                        const auto d = static_cast<unsigned>(depth + 1);
+                        packet->tokens[row] = sm_pred_tok;
+                        packet->paths[row] = (packet->paths[parent] & 0xffffffu) |
+                            (row << (3 * d)) | (d << 24) | (static_cast<unsigned>(parent) << 27);
+                        if (parent != it) packet->paths[parent] |= 1u << 30;
+                    }
                     if (draft_confidences_out) draft_confidences_out[it] = value;
                     if (adaptive && tree_policy == 3) {
                         // Select among prefixes of the same best-first tree. Every
@@ -2167,6 +2180,7 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     }
 
     if (tid == 0 && draft_count_out != nullptr) *draft_count_out = adaptive ? best_k : slots;
+    if (tid == 0 && packet) packet->count = tree_mode ? (adaptive ? best_k : slots) : 0;
 }
 
 }
@@ -2549,7 +2563,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    float* draft_confidences_out, float conf_threshold, Stream stream,
                    const int32_t* top_k_dev, const float* top_p_dev, const uint64_t* seed_dev,
                    int32_t* sparse_ids_out, float* sparse_probs_out, float step_cost_ratio,
-                   float c0_ratio, int tree_policy, const int32_t* suffix) {
+                   float c0_ratio, int tree_policy, const int32_t* suffix,
+                     draft::TreePacket* packet) {
     SEPPIA_CHECK(cand_ids != nullptr && unary_logits != nullptr && h_sel != nullptr &&
                      pred_codebook.data != nullptr && succ_codebook.data != nullptr &&
                      draft_tokens_out != nullptr,
@@ -2567,7 +2582,7 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
             cand_ids, unary_logits, h_sel, pred_codebook.data, ps, succ_codebook.data, ss,
             anchor_dev, anchor_token, temperature_dev, temperature, slots, top_k, rank, post_softcap,
             draft_tokens_out, draft_count_out, draft_confidences_out, conf_threshold, top_k_dev,
-            top_p_dev, seed_dev, sparse_ids_out, sparse_probs_out, step_cost_ratio, c0_ratio, tree_policy, suffix);
+            top_p_dev, seed_dev, sparse_ids_out, sparse_probs_out, step_cost_ratio, c0_ratio, tree_policy, suffix, packet);
     };
     if (pred_codebook.format == weights::DenseFormat::int4) {
         SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr &&

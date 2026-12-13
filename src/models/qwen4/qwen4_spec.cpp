@@ -47,7 +47,7 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
 }
 
 void Qwen4Runtime::set_tree_inputs(std::span<const int32_t> tokens, int position,
-                                   const int* parents) {
+                                   const int* parents, const uint32_t* packed_paths) {
     const int m = static_cast<int>(tokens.size());
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen4::set_inputs: invalid width");
     SEPPIA_CHECK(position >= 0 && position + m <= state_->max_ctx,
@@ -62,13 +62,19 @@ void Qwen4Runtime::set_tree_inputs(std::span<const int32_t> tokens, int position
     // Bits 0..23 map depth to row, 24..26 are depth, 27..29 parent.
     // Bit 30 requests an exact FP32 stash for a nonadjacent child.
     auto& paths = state_->host_paths;
-    paths[0] = 0;
-    for (int i = 1; i < m; ++i) {
-        const int p = parents ? parents[i] : i - 1;
-        const auto depth = ((paths[p] >> 24) & 7) + 1u;
-        paths[i] = (paths[p] & 0xffffffu) | (static_cast<unsigned>(i) << (3 * depth)) |
-                   (depth << 24) | (static_cast<unsigned>(p) << 27);
-        if (p != i - 1) paths[p] |= 1u << 30;
+    if (packed_paths && cfg_.tree.decision != draft::TreeDecision::shadow) {
+        std::copy_n(packed_paths, m, paths);
+    } else {
+        paths[0] = 0;
+        for (int i = 1; i < m; ++i) {
+            const int p = parents ? parents[i] : i - 1;
+            const auto depth = ((paths[p] >> 24) & 7) + 1u;
+            paths[i] = (paths[p] & 0xffffffu) | (static_cast<unsigned>(i) << (3 * depth)) |
+                       (depth << 24) | (static_cast<unsigned>(p) << 27);
+            if (p != i - 1) paths[p] |= 1u << 30;
+        }
+        SEPPIA_CHECK(!packed_paths || std::equal(paths, paths + m, packed_paths),
+                     "DFlash2 packed path mismatch");
     }
     std::memcpy(state_->host_pos_pinned + 2, paths, sizeof(paths));
     if (state_->keep_half) {

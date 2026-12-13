@@ -78,6 +78,7 @@ SpecStats Qwen4Runtime::run_tree_decode(
         std::copy(stop_ids.begin(), stop_ids.end(), limits.stops);
     }
     int device_rounds = 0;
+    int packed_rounds = 0;
     kernels_q4::TreeCommit commit{};
     SEPPIA_CHECK(state_->num_full == kernels_q4::TreeCommit::k_layers &&
                  state_->kv_fmt == kv::Format::fp8, "Tree build requires Qwen4 FP8 KV");
@@ -162,11 +163,22 @@ SpecStats Qwen4Runtime::run_tree_decode(
         } else {
             const int max_k =
                 std::min({prop.max_tokens, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
+            const draft::TreePacket* packet = nullptr;
             if (history.width == 8) {
                 SEPPIA_CHECK(max_k == 0 && rem_gen >= 8 && rem_ctx >= 8, "invalid direct copy");
                 k_draft = 7;
                 for (int i = 0; i < 7; ++i)
                     state_->host_draft_tokens_pinned[i] = ((16 + i) << 24) | batch_tokens[i + 1];
+            } else if (max_k == 7 && prop.tree_dev) {
+                CUDA_CHECK(cudaMemcpyAsync(state_->host_packet, prop.tree_dev,
+                                           sizeof(draft::TreePacket), cudaMemcpyDeviceToHost,
+                                           stream_.get()));
+                cuda::sync_download(stream_.get());
+                packet = state_->host_packet;
+                SEPPIA_CHECK(packet->count == 7 && packet->tokens[0] == anchor,
+                             "DFlash2 full-width packet mismatch");
+                k_draft = 7;
+                ++packed_rounds;
             } else {
                 if (max_k > 0 && prop.count_dev && prop.tokens_dev && prop.host_count < 0 &&
                     reinterpret_cast<std::uintptr_t>(prop.tokens_dev) ==
@@ -186,10 +198,15 @@ SpecStats Qwen4Runtime::run_tree_decode(
             [[maybe_unused]] bool branched = false;
             for (int i = 1; i <= k_draft; ++i) {
                 auto& token = state_->host_draft_tokens_pinned[i - 1];
-                parent[i] = (token >> 24) - 16;
-                token &= 0xffffff;
+                if (packet) {
+                    parent[i] = (packet->paths[i] >> 27) & 7;
+                    token = packet->tokens[i];
+                } else {
+                    parent[i] = (token >> 24) - 16;
+                    token &= 0xffffff;
+                }
                 branched |= parent[i] != i - 1;
-                SEPPIA_CHECK(parent[i] >= 0 && parent[i] < i && token < model_.vocab_size,
+                SEPPIA_CHECK(parent[i] >= 0 && parent[i] < i && token >= 0 && token < model_.vocab_size,
                              "Invalid DFlash2 tree proposal");
             }
             if (k_draft != 7) materialize();
@@ -242,7 +259,8 @@ SpecStats Qwen4Runtime::run_tree_decode(
                     state_->host_draft_tokens_pinned[i];
             }
 
-            set_tree_inputs({batch_tokens.data(), static_cast<std::size_t>(m)}, round_pos, parent);
+            set_tree_inputs({batch_tokens.data(), static_cast<std::size_t>(m)}, round_pos,
+                            parent, packet ? packet->paths : nullptr);
             const float* logits = run_decode_impl(m, true, true);
             nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                       state_->decode_scratch.capacity_bytes(), stream_.get());
@@ -418,6 +436,7 @@ SpecStats Qwen4Runtime::run_tree_decode(
                      decision == draft::TreeDecision::shadow ? "shadow" : "device",
                      device_rounds, stats.rounds);
     }
+    if (packed_rounds) std::fprintf(stderr, "[tree-packet] rounds=%d\n", packed_rounds);
     history.report(stats.generated_tokens);
     report_graphs();
     return stats;

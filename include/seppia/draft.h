@@ -49,6 +49,7 @@ struct TreeOptions {
     TreePle ple = TreePle::host;
     TreeDecision decision = TreeDecision::host;
     TreeMode mode = TreeMode::off;
+    bool pack_paths = false;
     bool pack_fp8 = true;
     bool pack_gdn = true;
     bool pack_hc = true;
@@ -68,6 +69,12 @@ struct Settings {
     weights::DenseFormat weight_format = weights::DenseFormat::bf16;
 };
 
+struct TreePacket {
+    int32_t count;
+    int32_t tokens[8];
+    uint32_t paths[8];
+};
+
 struct Proposal {
     Mode mode = Mode::greedy_only;
     const int32_t* tokens_dev = nullptr;
@@ -81,6 +88,7 @@ struct Proposal {
     const float* sparse_probs_dev = nullptr;
     int sparse_stride_elems = 0;
     int sparse_k_elems = 0;
+    const TreePacket* tree_dev = nullptr;
 };
 
 struct SharedWeights {
@@ -90,6 +98,7 @@ struct SharedWeights {
     int valid_vocab_size = 0;
     bool embed_on_host = false;
     TreeMode tree_mode = TreeMode::off;
+    bool pack_paths = false;
 };
 
 class Drafter {

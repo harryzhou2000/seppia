@@ -170,6 +170,8 @@ Options options_from_env(Options base) {
         else if (choice == "device") tree.decision = draft::TreeDecision::device;
         else if (!choice.empty())
             throw std::invalid_argument("SEPPIA_TREE_DECISION must be host, shadow or device");
+        if (!env::str("SEPPIA_TREE_PACK_PATHS").empty())
+            tree.pack_paths = parse_env_bool("SEPPIA_TREE_PACK_PATHS");
         if (!env::str("SEPPIA_TREE_PACK_FP8").empty())
             tree.pack_fp8 = parse_env_bool("SEPPIA_TREE_PACK_FP8");
         if (!env::str("SEPPIA_TREE_PACK_GDN").empty())

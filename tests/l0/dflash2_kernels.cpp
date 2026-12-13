@@ -589,6 +589,7 @@ void test_selector_walk(GpuContext& ctx) {
 
     std::vector<uint16_t> zero_h(static_cast<std::size_t>(slots) * rank, 0u);
     DeviceArray<uint16_t> zero_h_dev(zero_h);
+    DeviceArray<draft::TreePacket> packed_tree(1);
     auto run_adaptive = [&](const std::vector<float>& u_logits, float step_cost, float c0,
                             float temp, int policy = 0, const int32_t* suffix = nullptr) {
         DeviceArray<float> u_dev(u_logits);
@@ -601,7 +602,7 @@ void test_selector_walk(GpuContext& ctx) {
             pred_bf16, succ_bf16, nullptr, anchor, t_dev.get(), temp, slots, top_k, rank, 0.0f,
             out_toks.get(), out_cnt.get(), out_conf.get(), 0.0f, ctx.stream.get(),
             tk_dev.get(), tp_dev.get(), sd_dev.get(), sparse_ids_dev.get(), sparse_probs_dev.get(),
-            step_cost, c0, policy, suffix);
+            step_cost, c0, policy, suffix, packed_tree.get());
         ctx.sync();
         return out_cnt.download()[0];
     };
@@ -651,6 +652,20 @@ void test_selector_walk(GpuContext& ctx) {
     SEPPIA_TEST_EQ(run_adaptive(sharp_u, 0.501f, 0.80f, 0.0f, 3), 7);
     SEPPIA_TEST_EQ(run_adaptive(flat_u, 0.001f, 0.80f, 0.0f, 3), 7);
     auto bounded = out_toks.download();
+    const auto packet = packed_tree.download().front();
+    SEPPIA_TEST_EQ(packet.count, slots);
+    SEPPIA_TEST_EQ(packet.tokens[0], anchor);
+    uint32_t paths[8]{};
+    for (int i = 0; i < slots; ++i) {
+        const unsigned parent = static_cast<unsigned>(bounded[i] >> 24) - 16;
+        SEPPIA_TEST_CHECK(parent <= static_cast<unsigned>(i));
+        SEPPIA_TEST_EQ(packet.tokens[i + 1], bounded[i] & 0xffffff);
+        const unsigned depth = 1 + ((paths[parent] >> 24) & 7);
+        paths[i + 1] = (paths[parent] & 0xffffffu) | ((i + 1) << (3 * depth)) |
+                       (depth << 24) | (parent << 27);
+        if (parent != static_cast<unsigned>(i)) paths[parent] |= 1u << 30;
+    }
+    SEPPIA_TEST_CHECK(std::equal(std::begin(paths), std::end(paths), packet.paths));
     int children[8]{};
     for (int i = 0; i < slots; ++i) {
         const int parent = (bounded[i] >> 24) - 16;
