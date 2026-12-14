@@ -197,6 +197,7 @@ struct State {
     kv::Format kv_fmt = kv::Format::fp8;
     bool branch_order = false;
     TreeRank greedy_tree{};
+    bool fixed_eight = false;
     int max_ctx = 0;
     int mapped_ctx = 0;
     int init_mapped_ctx = 0;

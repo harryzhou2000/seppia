@@ -454,7 +454,8 @@ void Qwen4Runtime::run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
     if (q8_ready && kernels::dense::can_prepare_q8_1(w, x.rows)) {
         if (c.is_measuring()) return;
         kernels::dense::gemv_bf16_prepared(x.data, x.rows, w.cols, w, out.data, cfg_.facts,
-                                           cfg_.profile.precision.paths, c.stream, q8_slot);
+                                           cfg_.profile.precision.paths, c.stream, q8_slot,
+                                           state_->fixed_eight);
         return;
     }
     run_linear_bf16(c, w, x, out, prefill_act);

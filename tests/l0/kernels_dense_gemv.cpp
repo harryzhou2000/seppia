@@ -1943,6 +1943,32 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
         return w;
     };
 
+    Rng eight_rng(20261214);
+    for (int cols : {512, 2048, 4096}) {
+        for (auto fmt : {weights::DenseFormat::q8_0, weights::DenseFormat::q5_k}) {
+            if (fmt == weights::DenseFormat::q5_k && cols != 2048) continue;
+            constexpr int k_rows = 2048;
+            const DenseMat raw = make_dense(eight_rng, k_rows, cols, fmt, 0.04);
+            DeviceArray<uint8_t> tiles;
+            const weights::Dense w = repack(raw, tiles);
+            DeviceArray<uint16_t> dx(to_bf16(randn_bf16(eight_rng, 8u * cols, 0.5)));
+            DeviceArray<uint16_t> base(8 * k_rows);
+            DeviceArray<uint16_t> fixed(8 * k_rows);
+            for (int m : {7, 8}) {
+                dense::prepare_q8_1(dx.get(), m, cols, dense::q8_1_needs_sum(fmt),
+                                    ctx.stream.get(), 0);
+                dense::gemv_bf16_prepared(dx.get(), m, cols, w, base.get(), ctx.facts,
+                                          ctx.paths, ctx.stream.get(), 0);
+                dense::gemv_bf16_prepared(dx.get(), m, cols, w, fixed.get(), ctx.facts,
+                                          ctx.paths, ctx.stream.get(), 0, true);
+                ctx.sync();
+                const auto ref = base.download();
+                const auto trial = fixed.download();
+                SEPPIA_TEST_CHECK(std::equal(ref.begin(), ref.begin() + m * k_rows, trial.begin()));
+            }
+        }
+    }
+
     for (auto fmt : {weights::DenseFormat::q4_0, weights::DenseFormat::q5_0,
                      weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
                      weights::DenseFormat::q5_k, weights::DenseFormat::q6_k,

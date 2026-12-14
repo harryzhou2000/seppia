@@ -100,7 +100,7 @@ void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream st
 
 void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
                         void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
-                        Stream stream, int q8_slot = 0);
+                        Stream stream, int q8_slot = 0, bool fixed_eight = false);
 
 bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows) noexcept;
 

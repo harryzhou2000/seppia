@@ -3792,7 +3792,7 @@ void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream st
 
 void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
                         void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
-                        Stream stream, int q8_slot) {
+                        Stream stream, int q8_slot, bool fixed_eight) {
     if (!can_prepare_q8_1(w, m) || w.cols != cols) {
         gemv_bf16(x_bf16, m, cols, w, out_bf16, facts, paths, stream);
         return;
@@ -3804,7 +3804,7 @@ void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dens
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
         detail::s8tc_gemv_q8(w, m, q8.qs, q8.ds, out_bf16, nullptr, facts.sms, use_pdl, use_l2,
-                             stream, q8.split_partial, q8.split_done);
+                             stream, q8.split_partial, q8.split_done, fixed_eight);
         return;
     }
     dispatch_m(m, "dense::gemv_bf16_prepared: m must be in 1..8", [&](auto mc) {

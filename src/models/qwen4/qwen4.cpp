@@ -203,6 +203,11 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 
     const auto rank = env::str("SEPPIA_QWEN4_TREE_RANK");
     state_->greedy_tree = TreeRank::greedy(rank);
+    state_->fixed_eight = env::flag("SEPPIA_QWEN4_FIXED_EIGHT").value_or(false);
+    if (state_->fixed_eight) {
+        SEPPIA_CHECK(cfg_.facts.cc() == 89, "fixed eight-row S8TC requires SM89");
+        log::info("qwen4: fixed eight-row S8TC enabled");
+    }
     weights_ = load_weights(cfg_, model_, stream_.get());
     if (!rank.empty()) {
         weights_->hash = math::hash_combine(weights_->hash, math::fnv1a64("qwen4.tree_rank.v1"));
