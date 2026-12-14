@@ -666,6 +666,29 @@ void test_copy_window() {
     fit.observe(63, 0);
     fit.observe(63, 0);
     SEPPIA_TEST_EQ(fit.select(match, 127), 63);
+
+    draft::CopyWindow probe{Mode::probe};
+    draft::CopyWindow narrow{Mode::narrow};
+    match = {.count = 127, .match_len = 10, .support = 1, .total_ties = 3};
+    SEPPIA_TEST_EQ(probe.select(match, 127), 0);
+    match.support = 2;
+    SEPPIA_TEST_EQ(probe.select(match, 127), 7);
+    probe.observe(7, 7);
+    narrow.observe(7, 7);
+    SEPPIA_TEST_EQ(probe.select(match, 127), 7);
+    match.match_len = 18;
+    SEPPIA_TEST_EQ(probe.select(match, 30), 7);
+    SEPPIA_TEST_EQ(probe.select(match, 31), 31);
+    SEPPIA_TEST_EQ(narrow.select(match, 127), 7);
+    probe.observe(31, 31);
+    SEPPIA_TEST_EQ(probe.select(match, 127), 31);
+    probe.observe(31, 30);
+    SEPPIA_TEST_EQ(probe.select(match, 127), 7);
+    probe.observe(7, 7);
+    probe.observe(0, 0);
+    SEPPIA_TEST_EQ(probe.select(match, 127), 7);
+    match.count = 6;
+    SEPPIA_TEST_EQ(probe.select(match, 127), 0);
 }
 
 void test_suffix_aimd() {

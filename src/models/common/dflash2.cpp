@@ -849,7 +849,10 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         if (mode == "fit") copy_.mode = draft::CopyWindow::Mode::fit;
         else if (mode == "guard") copy_.mode = draft::CopyWindow::Mode::guard;
         else if (mode == "backoff") copy_.mode = draft::CopyWindow::Mode::backoff;
-        else throw std::invalid_argument("SEPPIA_DFLASH2_COPY expects fit, guard or backoff");
+        else if (mode == "narrow") copy_.mode = draft::CopyWindow::Mode::narrow;
+        else if (mode == "probe") copy_.mode = draft::CopyWindow::Mode::probe;
+        else throw std::invalid_argument(
+            "SEPPIA_DFLASH2_COPY expects fit, guard, backoff, narrow or probe");
         fingerprint_hash_ = math::hash_combine(fingerprint_hash_, math::fnv1a64(mode));
         log::info("dflash2: copy=" + mode);
     }
