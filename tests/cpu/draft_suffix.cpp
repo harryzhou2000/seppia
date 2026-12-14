@@ -654,6 +654,15 @@ void test_copy_window() {
     SEPPIA_TEST_EQ(guard.select(match, 127), 7);
     guard.observe(7, 7);
     SEPPIA_TEST_EQ(guard.select(match, 127), 63);
+    draft::CopyWindow backoff{Mode::backoff};
+    SEPPIA_TEST_CHECK(!backoff.use_fitted_width());
+    backoff.observe(127, 62);
+    SEPPIA_TEST_CHECK(!backoff.use_fitted_width());
+    backoff.observe(63, 30);
+    SEPPIA_TEST_CHECK(backoff.use_fitted_width());
+    SEPPIA_TEST_EQ(backoff.select(match, 127), 7);
+    for (int i = 0; i < 4; ++i) backoff.observe(7, 7);
+    SEPPIA_TEST_CHECK(!backoff.use_fitted_width());
     fit.observe(63, 0);
     fit.observe(63, 0);
     SEPPIA_TEST_EQ(fit.select(match, 127), 63);

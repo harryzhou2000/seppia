@@ -848,7 +848,8 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         if (mode.empty()) return;
         if (mode == "fit") copy_.mode = draft::CopyWindow::Mode::fit;
         else if (mode == "guard") copy_.mode = draft::CopyWindow::Mode::guard;
-        else throw std::invalid_argument("SEPPIA_DFLASH2_COPY expects fit or guard");
+        else if (mode == "backoff") copy_.mode = draft::CopyWindow::Mode::backoff;
+        else throw std::invalid_argument("SEPPIA_DFLASH2_COPY expects fit, guard or backoff");
         fingerprint_hash_ = math::hash_combine(fingerprint_hash_, math::fnv1a64(mode));
         log::info("dflash2: copy=" + mode);
     }
@@ -880,7 +881,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         const int probe_cap = std::min(cap, draft::k_suffix_wide_max_tokens);
         const draft::SuffixWideMatch m =
             suffix_.lookup_wide(out_tokens.first(static_cast<std::size_t>(probe_cap)));
-        if (use_copy_) return copy_.select(m, cap);
+        if (use_copy_ && copy_.use_fitted_width()) return copy_.select(m, cap);
         const bool trigger =
             (m.count >= 8) &&
             (m.from_corpus ? (m.match_len >= 12)
@@ -916,7 +917,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
             if (use_copy_) {
                 copy_.observe(proposed_tokens, accepted_tokens);
-                return;
+                if (copy_.mode != draft::CopyWindow::Mode::backoff) return;
             }
             const int t_round = proposed_tokens + 1;
             const int n_acc = accepted_tokens + 1;
@@ -1055,7 +1056,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
     draft::Proposal propose_copy(std::span<const int32_t> tokens, int k, Stream stream) {
         const int count = std::min(k, inner_.max_tokens());
         auto p = inner_.override_proposal(tokens.first(static_cast<std::size_t>(count)), stream);
-        if (use_copy_) {
+        if (use_copy_ && copy_.use_fitted_width()) {
             direct_ = k == 7;
             p.tree_spec_dev = nullptr;
             p.host_count = count;
