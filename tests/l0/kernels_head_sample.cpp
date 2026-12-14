@@ -1097,14 +1097,16 @@ bool test_min_p_sampling(GpuContext& ctx, Rng& rng) {
 bool test_mapped_tree_topk(GpuContext& ctx) {
     constexpr int k_nodes = kernels::k_max_tree_nodes;
     constexpr int k_top = 20;
-    struct Packet {
-        head::AcceptResult accept;
-        int32_t emitted[k_nodes];
-    };
-    auto mapped = cuda::try_map(sizeof(Packet));
+    constexpr std::size_t k_accept = 192;
+    constexpr std::size_t k_emit = 384;
+    constexpr std::size_t k_bytes = 512;
+    constexpr auto k_poison = std::byte{0xa5};
+    auto mapped = cuda::try_pin(k_bytes);
     SEPPIA_TEST_CHECK(mapped && mapped->device_ptr());
-    auto* dst = static_cast<Packet*>(mapped->device_ptr());
-    auto* host = static_cast<const Packet*>(mapped->data());
+    auto* dev = static_cast<std::byte*>(mapped->device_ptr());
+    auto* host = mapped->data();
+    auto* result = reinterpret_cast<const head::AcceptResult*>(host + k_accept);
+    auto* actual = reinterpret_cast<const int32_t*>(host + k_emit);
     std::vector<int32_t> ids(k_nodes * k_top);
     std::vector<float> logits(k_nodes * k_top);
     for (int r = 0; r < k_nodes; ++r) {
@@ -1113,35 +1115,56 @@ bool test_mapped_tree_topk(GpuContext& ctx) {
             logits[r * k_top + i] = -static_cast<float>(i);
         }
     }
-    DeviceArray<int32_t> d_ids(ids), emitted(k_nodes);
+    DeviceArray<int32_t> d_ids(ids), expected(k_nodes);
     DeviceArray<float> d_vals(logits);
     DeviceArray<kernels::TreeSpec> d_tree(1);
     DeviceArray<kernels::TreeCommit> commit(1);
-    DeviceArray<head::AcceptResult> accept(1);
     const head::SamplingParams params{.temperature = 1.0f, .top_k = k_top, .top_p = 0.95f};
-    for (int n : {1, k_nodes}) {
-        auto tree = kernels::make_linear_tree_spec(n);
-        for (int r = 0; r < n; ++r) tree.tokens[r] = 100 + r;
+    auto check = [&](const kernels::TreeSpec& tree, uint64_t counter,
+                     std::span<const int> path, std::span<const int32_t> tokens) {
+        std::fill_n(host, k_bytes, k_poison);
         d_tree.upload(std::span<const kernels::TreeSpec>(&tree, 1));
-        for (int i = 0; i < 16; ++i) {
-            auto verify = [&](head::AcceptResult* result, int32_t* tokens) {
-                head::verify_accept_tree_topk(d_ids.get(), d_vals.get(), k_top, d_tree.get(),
-                                              params, 42, i, result, commit.get(), tokens,
-                                              ctx.stream.get());
-                ctx.sync();
-            };
-            verify(accept.get(), emitted.get());
-            const auto ref = accept.download().front();
-            const auto tokens = emitted.download();
-            verify(&dst->accept, dst->emitted);
-            SEPPIA_TEST_CHECK(ref.accepted >= 0 && ref.accepted < n);
-            SEPPIA_TEST_CHECK(host->accept.accepted == ref.accepted);
-            SEPPIA_TEST_CHECK(host->accept.next == ref.next);
-            SEPPIA_TEST_CHECK(std::equal(tokens.begin(), tokens.begin() + ref.accepted + 1,
-                                         host->emitted));
-            SEPPIA_TEST_CHECK(commit.download().front().count == ref.accepted + 1);
+        head::verify_accept_tree_topk(
+            d_ids.get(), d_vals.get(), k_top, d_tree.get(), params, 42, counter,
+            reinterpret_cast<head::AcceptResult*>(dev + k_accept), commit.get(),
+            reinterpret_cast<int32_t*>(dev + k_emit), ctx.stream.get());
+        ctx.sync();
+        const auto written = commit.download().front();
+        SEPPIA_TEST_EQ(written.count, static_cast<int>(path.size()));
+        SEPPIA_TEST_EQ(result->accepted, written.count - 1);
+        SEPPIA_TEST_EQ(result->next, tokens.back());
+        SEPPIA_TEST_CHECK(std::equal(path.begin(), path.end(), written.path));
+        SEPPIA_TEST_CHECK(std::equal(tokens.begin(), tokens.end(), actual));
+        for (std::size_t i = 0; i < k_bytes; ++i) {
+            if (i >= k_accept && i < k_accept + sizeof(*result)) continue;
+            if (i >= k_emit && i < k_emit + tokens.size_bytes()) continue;
+            SEPPIA_TEST_CHECK(host[i] == k_poison);
         }
+    };
+    auto tree = kernels::make_linear_tree_spec(k_nodes);
+    std::array<int, k_nodes> linear{};
+    std::iota(linear.begin(), linear.end(), 0);
+    for (int r = 0; r < k_nodes; ++r) tree.tokens[r] = 100 + r;
+    for (uint64_t i = 0; i < 16; ++i) {
+        head::SamplerRng rng{42, i};
+        head::sample_topk(d_ids.get(), d_vals.get(), k_nodes, k_top, params, rng,
+                          expected.get(), ctx.stream.get());
+        ctx.sync();
+        const auto tokens = expected.download();
+        int n = 1;
+        while (n < k_nodes && tokens[n - 1] == tree.tokens[n]) ++n;
+        check(tree, i, std::span(linear).first(n), std::span(tokens).first(n));
     }
+    for (float& v : logits) v *= 100.0f;
+    d_vals.upload(logits);
+    check(tree, 17, linear, std::array{101, 102, 103, 104, 105, 106, 107, 108});
+    tree.child_mask[0] = (1u << 1) | (1u << 2);
+    tree.child_mask[2] = (1u << 3) | (1u << 4) | (1u << 5);
+    tree.child_mask[5] = 0;
+    std::swap(tree.tokens[1], tree.tokens[2]);
+    std::swap(tree.tokens[3], tree.tokens[5]);
+    check(tree, 18, std::array{0, 2, 5}, std::array{101, 103, 106});
+    check(kernels::make_linear_tree_spec(1), 19, std::array{0}, std::array{101});
     return true;
 }
 
