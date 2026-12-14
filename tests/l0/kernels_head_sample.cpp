@@ -1094,6 +1094,57 @@ bool test_min_p_sampling(GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_mapped_tree_topk(GpuContext& ctx) {
+    constexpr int k_nodes = kernels::k_max_tree_nodes;
+    constexpr int k_top = 20;
+    struct Packet {
+        head::AcceptResult accept;
+        int32_t emitted[k_nodes];
+    };
+    auto mapped = cuda::try_map(sizeof(Packet));
+    SEPPIA_TEST_CHECK(mapped && mapped->device_ptr());
+    auto* dst = static_cast<Packet*>(mapped->device_ptr());
+    auto* host = static_cast<const Packet*>(mapped->data());
+    std::vector<int32_t> ids(k_nodes * k_top);
+    std::vector<float> logits(k_nodes * k_top);
+    for (int r = 0; r < k_nodes; ++r) {
+        for (int i = 0; i < k_top; ++i) {
+            ids[r * k_top + i] = 101 + r + i;
+            logits[r * k_top + i] = -static_cast<float>(i);
+        }
+    }
+    DeviceArray<int32_t> d_ids(ids), emitted(k_nodes);
+    DeviceArray<float> d_vals(logits);
+    DeviceArray<kernels::TreeSpec> d_tree(1);
+    DeviceArray<kernels::TreeCommit> commit(1);
+    DeviceArray<head::AcceptResult> accept(1);
+    const head::SamplingParams params{.temperature = 1.0f, .top_k = k_top, .top_p = 0.95f};
+    for (int n : {1, k_nodes}) {
+        auto tree = kernels::make_linear_tree_spec(n);
+        for (int r = 0; r < n; ++r) tree.tokens[r] = 100 + r;
+        d_tree.upload(std::span<const kernels::TreeSpec>(&tree, 1));
+        for (int i = 0; i < 16; ++i) {
+            auto verify = [&](head::AcceptResult* result, int32_t* tokens) {
+                head::verify_accept_tree_topk(d_ids.get(), d_vals.get(), k_top, d_tree.get(),
+                                              params, 42, i, result, commit.get(), tokens,
+                                              ctx.stream.get());
+                ctx.sync();
+            };
+            verify(accept.get(), emitted.get());
+            const auto ref = accept.download().front();
+            const auto tokens = emitted.download();
+            verify(&dst->accept, dst->emitted);
+            SEPPIA_TEST_CHECK(ref.accepted >= 0 && ref.accepted < n);
+            SEPPIA_TEST_CHECK(host->accept.accepted == ref.accepted);
+            SEPPIA_TEST_CHECK(host->accept.next == ref.next);
+            SEPPIA_TEST_CHECK(std::equal(tokens.begin(), tokens.begin() + ref.accepted + 1,
+                                         host->emitted));
+            SEPPIA_TEST_CHECK(commit.download().front().count == ref.accepted + 1);
+        }
+    }
+    return true;
+}
+
 bool test_topk_softcap(GpuContext& ctx) {
     constexpr int k_top_k = 4;
     constexpr int k_batch = 256;
@@ -1412,6 +1463,7 @@ int main() {
         ok &= test_penalties_bias_and_counts(ctx, rng);
         ok &= test_min_p_sampling(ctx, rng);
         ok &= test_topk_softcap(ctx);
+        ok &= test_mapped_tree_topk(ctx);
         ok &= test_wide_verify_policy();
         ok &= test_rejection_sampling_invariance(ctx, rng);
         SEPPIA_TEST_CHECK(ok);

@@ -34,7 +34,7 @@ $env:SEPPIA_QWEN4_TREE_IO = 'direct'
 ~~~
 
 * `FIXED_EIGHT` uses fixed dimensions in the prepared Q5_K and Q8_0 S8TC kernels. `HC_EIGHT` specializes the hyper-connection SiLU and gated mixing kernels. The integer tensor-core and reduction paths retain their original summation order.
-* `TREE_IO=direct` lets greedy tree acceptance write the result and emitted tokens into mapped pinned host memory. The CPU still waits for completion, checks the stop condition and manages the next round. The `packed` control also combines two small uploads and needs GPU-accessible n-gram history. Both modes retain the host cancellation and terminal paths.
+* `TREE_IO=direct` lets greedy and sampled top-k tree verification write the decision and emitted tokens into mapped pinned host memory. Both skip two small downloads. The GPU keeps the commit path in device memory. The CPU still waits for completion, checks the stop condition and manages the next round. The `packed` control additionally combines two uploads for greedy verification and needs GPU-accessible n-gram history. Sampling keeps the original RNG counter, proposal ranking and input transfers.
 
 ### Host-backed experts
 

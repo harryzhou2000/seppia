@@ -613,7 +613,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
             state_->host_pos_pinned[1] = static_cast<int64_t>(round_pos) + state_->rope_pos_delta;
             state_->cur_pos = round_pos;
             const auto& io = state_->tree_io;
-            const bool direct = use_fast_greedy && io.accept != nullptr;
+            const bool direct = io.accept != nullptr;
+            auto* accept = direct ? io.accept : state_->dev_accept;
+            auto* emitted = direct ? io.emitted : state_->dev_emitted;
             if (!use_fast_greedy || io.input == nullptr) {
                 CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, state_->host_pos_pinned,
                                            2 * sizeof(int64_t), cudaMemcpyHostToDevice,
@@ -624,16 +626,15 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 (void)run_decode_impl(k_max_decode_m, true, true, HeadMode::pruned_argmax, 0,
                                       tree_spec_dev);
                 kernels::head::verify_accept_tree_greedy(
-                    state_->dev_argmax, tree_spec_dev, direct ? io.accept : state_->dev_accept,
-                    state_->dev_tree_commit, direct ? io.emitted : state_->dev_emitted,
-                    stream_.get());
+                    state_->dev_argmax, tree_spec_dev, accept, state_->dev_tree_commit,
+                    emitted, stream_.get());
             } else {
                 (void)run_decode_impl(k_max_decode_m, true, true, HeadMode::pruned_topk,
                                       sampler.params.top_k, tree_spec_dev);
                 kernels::head::verify_accept_tree_topk(
                     state_->dev_topk_ids, state_->dev_topk_vals, sampler.params.top_k,
-                    tree_spec_dev, sampler.params, rng.seed, rng.counter, state_->dev_accept,
-                    state_->dev_tree_commit, state_->dev_emitted, stream_.get());
+                    tree_spec_dev, sampler.params, rng.seed, rng.counter, accept,
+                    state_->dev_tree_commit, emitted, stream_.get());
             }
             if (!direct) {
                 CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,

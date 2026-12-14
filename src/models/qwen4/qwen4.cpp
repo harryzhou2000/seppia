@@ -876,7 +876,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
                 *io.input = {};
                 state_->host_pos_pinned = io.input->pos;
             }
-            log::info("qwen4: greedy tree I/O=" + tree_io);
+            log::info("qwen4: tree I/O=" + tree_io);
         }
         state_->host_commit_count_pinned = reinterpret_cast<int32_t*>(p + 448);
         state_->host_wide_tokens_pinned[0] = reinterpret_cast<int32_t*>(p + 512);
