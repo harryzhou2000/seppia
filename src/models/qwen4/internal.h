@@ -15,6 +15,7 @@
 #include "models/common/model.h"
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/arch.h"
+#include "models/qwen4/placement.h"
 #include "models/qwen4/ple.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/tree_rank.h"
@@ -54,6 +55,11 @@ struct MoeCachePlane {
     cuda::Heap heap;
     std::size_t stride_bytes = 0;
     std::size_t chunk_bytes = 0;
+    int bias = 0;
+
+    std::size_t bytes_for(int slots) const noexcept {
+        return static_cast<std::size_t>(slots + bias) * stride_bytes;
+    }
 };
 
 struct HcWeights {
@@ -141,6 +147,7 @@ struct Weights {
     int moe_cache_live_slots = 0;
     int moe_cache_floor_slots = 0;
     std::size_t moe_cache_slot_bytes = 0;
+    bool bounded_growth = false;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 
@@ -221,6 +228,7 @@ struct State {
     int num_gdn = 0;
     bool has_ple = false;
     bool kv_grow_active = false;
+    moe_host::CacheBudget cache_budget{};
 
     cuda::Arena kv_fixed_arena;
     std::array<cuda::Heap, kv::k_max_full_visits> kv_k_heaps;
@@ -511,6 +519,9 @@ class Qwen4Runtime final : public ModelRuntime {
     bool can_use_pruned_unembed() const noexcept;
     void init_pruned_unembed();
     void ensure_kv_capacity(int needed_tokens);
+    std::size_t mapped_kv_bytes() const noexcept;
+    std::size_t mapped_cache_bytes() const noexcept;
+    void report_cache_budget() const;
     void set_kv_mapped_tokens(int target_tokens);
     void grow_kv_mapped(int target_tokens);
     void shrink_kv_mapped(int target_tokens);

@@ -33,6 +33,18 @@ struct Plan {
     }
 };
 
+struct CacheBudget {
+    std::size_t limit = 0;
+
+    std::size_t room(std::size_t mapped) const noexcept {
+        if (limit == 0) return std::numeric_limits<std::size_t>::max();
+        return mapped < limit ? limit - mapped : 0;
+    }
+
+    int fit(int live, int floor, std::size_t slot_bytes, std::size_t mapped,
+            std::size_t growth) const noexcept;
+};
+
 inline constexpr std::size_t k_runtime_reserve_bytes = std::size_t{768} << 20;
 inline constexpr std::size_t k_spec_reserve_bytes = std::size_t{768} << 20;
 inline constexpr std::size_t k_vmm_plane_overhead_per_layer_bytes = std::size_t{10} << 20;

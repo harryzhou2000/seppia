@@ -59,6 +59,14 @@ std::vector<std::size_t> select_backed(std::span<const std::size_t> expert_bytes
 
 }  // namespace
 
+int CacheBudget::fit(int live, int floor, std::size_t slot_bytes, std::size_t mapped,
+                     std::size_t growth) const noexcept {
+    const std::size_t free = room(mapped);
+    if (growth <= free || live <= floor || slot_bytes == 0) return live;
+    const std::size_t drop = 1 + (growth - free - 1) / slot_bytes;
+    return drop >= static_cast<std::size_t>(live - floor) ? floor : live - static_cast<int>(drop);
+}
+
 Plan plan(std::span<const std::size_t> expert_bytes, int experts, int min_slots,
           std::size_t resident_bytes, std::size_t budget_bytes,
           std::optional<std::size_t> host_request_bytes, std::size_t max_host_pin_bytes) {
@@ -124,7 +132,7 @@ void redistribute(Plan& p, std::span<const std::size_t> expert_bytes, int min_sl
     if (kv_grow || p.infeasible || p.slots.empty() || p.uniform_slots != 0 ||
         p.slots.size() != expert_bytes.size() ||
         p.slots.size() != static_cast<std::size_t>(p.cache_layers)) {
-        parse::fail(key, offsets, "requires --no-kv-grow and a cache in every layer");
+        parse::fail(key, offsets, "requires fixed or budgeted KV growth and a cache in every layer");
     }
     const auto fields = parse::split(offsets);
     if (fields.size() != p.slots.size()) {

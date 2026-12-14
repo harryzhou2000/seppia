@@ -56,6 +56,22 @@ void test_cache_distribution() {
     SEPPIA_TEST_THROWS(mh::redistribute(p, sizes, 64, false, valid), std::invalid_argument);
 }
 
+void test_cache_budget() {
+    using q4::moe_host::CacheBudget;
+    constexpr CacheBudget unlimited{};
+    constexpr CacheBudget budget{1000};
+    SEPPIA_TEST_EQ(unlimited.fit(100, 80, 8, 1000, 720), 100);
+    SEPPIA_TEST_EQ(budget.room(1001), std::size_t{0});
+    SEPPIA_TEST_EQ(budget.room(900), std::size_t{100});
+    SEPPIA_TEST_EQ(budget.fit(100, 80, 8, 900, 100), 100);
+    SEPPIA_TEST_EQ(budget.fit(100, 80, 8, 900, 101), 99);
+    SEPPIA_TEST_EQ(budget.fit(100, 80, 8, 900, 116), 98);
+    SEPPIA_TEST_EQ(budget.fit(98, 80, 8, 892, 116), 97);
+    SEPPIA_TEST_EQ(budget.fit(100, 80, 8, 900, 720), 80);
+    SEPPIA_TEST_EQ(budget.fit(80, 80, 8, 1000, 1), 80);
+    SEPPIA_TEST_EQ(budget.fit(100, 80, 0, 1000, 1), 100);
+}
+
 void test_tree_rank() {
     const auto base = q4::TreeRank::greedy("");
     SEPPIA_TEST_EQ(base.temperature, 1.25f);
@@ -783,5 +799,6 @@ int main() {
         test_mtp_window();
         test_tree_rank();
         test_cache_distribution();
+        test_cache_budget();
     });
 }
