@@ -102,7 +102,8 @@ SpecStats Qwen4Runtime::run_tree_decode(
         state_->keep_half = false;
     };
     HistoryLookup history(start_pos + std::min(max_new_tokens, state_->max_ctx - start_pos),
-                          cfg_.tree.guard_history, cfg_.tree.probe_history);
+                          cfg_.tree.guard_history, cfg_.tree.probe_history,
+                          weights_->moe_cache_max_slots > 0);
     const auto prepare_lookup = [&]() {
         const int cap = can_wide_verify ? std::min({wide_chunk_cap, state_->max_ctx - pos,
                                                      max_new_tokens - stats.generated_tokens}) : 0;

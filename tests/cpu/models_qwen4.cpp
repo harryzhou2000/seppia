@@ -10,12 +10,13 @@
 
 #include <array>
 #include <chrono>
-#include <thread>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -43,20 +44,24 @@ void test_narrow_history() {
 }
 
 void test_history_probe() {
-    for (const bool far : {false, true}) {
-        q4::HistoryLookup lookup(4096, false, true);
+    for (const auto& [far, cached] : {std::pair{false, true}, std::pair{true, false},
+                                     std::pair{true, true}}) {
+        q4::HistoryLookup lookup(4096, false, true, cached);
         std::vector<int32_t> ids;
         for (int i = 0; i < (far ? 2200 : 128); ++i) ids.push_back(i);
         for (int i = 0; i < 24; ++i) ids.push_back(i);
         lookup.prepare(ids, 24, 64);
         SEPPIA_TEST_EQ(lookup.width, far ? 8 : 64);
         if (!far) continue;
-        lookup.observe(7, 25);
-        for (int i = 24; i < 32; ++i) ids.push_back(i);
-        lookup.prepare(ids, 32, 64);
-        SEPPIA_TEST_EQ(lookup.width, 64);
+        for (int first = 24; first < 56; first += 8) {
+            SEPPIA_TEST_EQ(lookup.width, 8);
+            lookup.observe(7, first + 1);
+            for (int i = first; i < first + 8; ++i) ids.push_back(i);
+            lookup.prepare(ids, first + 8, 64);
+        }
+        SEPPIA_TEST_EQ(lookup.width, cached ? 8 : 64);
         lookup.observe(0, 5000);
-        ids.push_back(32);
+        ids.push_back(56);
         ids.push_back(5000);
         for (int i = 64; i < 88; ++i) ids.push_back(i);
         lookup.prepare(ids, 88, 64);

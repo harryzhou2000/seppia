@@ -34,6 +34,9 @@ class HistoryLookup {
     int group_ = -1;
     bool guard_ = false;
     bool probe_ = false;
+    bool expert_cache_ = false;
+    int confirmed_rows_ = 0;
+    static constexpr int k_confirm_rows = 32;
     int response_start_ = -1;
     int confirmed_ = -1;
     int probes_ = 0;
@@ -94,9 +97,10 @@ public:
     double repair_ms = 0;
     using Clock = std::chrono::steady_clock;
 
-    explicit HistoryLookup(int capacity, bool guard = false, bool probe = false) :
+    explicit HistoryLookup(int capacity, bool guard = false, bool probe = false,
+                           bool expert_cache = false) :
         index_(capacity > 65536 ? 262144 : capacity > 8192 ? 65536 : 8192),
-        guard_(guard), probe_(probe) {
+        guard_(guard), probe_(probe), expert_cache_(expert_cache) {
         ids_.reserve(static_cast<std::size_t>(capacity));
     }
 
@@ -136,8 +140,9 @@ public:
             width = 0;
             ++deferred_;
         }
-        if (width && probe_ && source_ != confirmed_ &&
-            (source_ >= response_start_ || available > k_local_tokens)) {
+        if (probe_ && source_ != confirmed_) confirmed_rows_ = 0;
+        if (width && probe_ && (source_ >= response_start_ || available > k_local_tokens) &&
+            (expert_cache_ || width < 64 || confirmed_rows_ < k_confirm_rows)) {
             width = 0;
             ++probes_;
         }
@@ -161,7 +166,11 @@ public:
     }
 
     void observe(int count, int32_t first) {
-        if (probe_) confirmed_ = width && count == width - 1 ? source_ + width : -1;
+        if (probe_) {
+            const bool full = width && count == width - 1;
+            confirmed_ = full ? source_ + width : -1;
+            confirmed_rows_ = full ? std::min(k_confirm_rows, confirmed_rows_ + width) : 0;
+        }
         if (width == 8) {
             window_ = count == 7 ? 16 : 8;
             if (misses_ == k_miss_limit) {
