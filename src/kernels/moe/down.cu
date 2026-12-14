@@ -270,14 +270,17 @@ __device__ __forceinline__ void plan_reduction(
     }
 }
 
-template <int kH, int kI, int kExperts, bool Tree, l2::Evict E, bool Ordered = false>
+enum class DownOrder { batch, branch, stage, merge };
+
+template <int kH, int kI, int kExperts, bool Tree, l2::Evict E, DownOrder Order = DownOrder::batch>
 __global__ void __launch_bounds__(256, 1)
 moe_down_q4k_bf16_mma_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                              const float* __restrict__ wts, const uint8_t* __restrict__ w, int m,
                              const float* __restrict__ conv_w, float* __restrict__ conv_state,
                              float* __restrict__ out, float* __restrict__ conv_hist,
-                             const uint8_t* __restrict__ tree_mask = nullptr) {
-    static_assert(kI == 512 && !(Tree && Ordered));
+                             const uint8_t* __restrict__ tree_mask, CachedDown cached) {
+    static_assert(kI == 512 && (!Tree || Order == DownOrder::batch));
+    constexpr bool k_ordered = Order == DownOrder::branch;
     constexpr int k_warps = 8;
     constexpr int k_rows = 16;
     constexpr int k_max_slots = k_topk * k_max_m;
@@ -306,8 +309,10 @@ moe_down_q4k_bf16_mma_kernel(const uint16_t* __restrict__ act, const int32_t* __
 
     static_assert(k_max_slots == 64 && k_topk == k_warps);
     __shared__ uint8_t plan[k_max_m][k_topk];
-    if constexpr (Ordered) {
+    if constexpr (k_ordered) {
         if (tid < k_max_slots) plan[tid >> 3][tid & 7] = 0xffu;
+    } else if constexpr (Order == DownOrder::merge) {
+        if (tid < nslots) plan[tid >> 3][tid & 7] = cached.hits[tid] >= 0;
     }
     if (warp == 0) {
         auto* first_lo_slot = reinterpret_cast<uint8_t*>(s_w[0]);
@@ -327,6 +332,29 @@ moe_down_q4k_bf16_mma_kernel(const uint16_t* __restrict__ act, const int32_t* __
 
 #pragma unroll 1
     for (int u = warp; u < u_count; u += k_warps) {
+        const uint64_t mask = umask[u];
+        const int col0 = 2 * t;
+        const int col1 = 2 * t + 1;
+        const uint32_t m_c0 = static_cast<uint32_t>((mask >> (8 * col0)) & 0xFFu);
+        const int sl_c0 = (col0 < m && m_c0 != 0u) ? (col0 * k_topk + (__ffs(m_c0) - 1)) : -1;
+        const uint32_t m_c1 = static_cast<uint32_t>((mask >> (8 * col1)) & 0xFFu);
+        const int sl_c1 = (col1 < m && m_c1 != 0u) ? (col1 * k_topk + (__ffs(m_c1) - 1)) : -1;
+        if constexpr (Order == DownOrder::merge) {
+            const int first = __ffsll(mask) - 1;
+            if (plan[first >> 3][first & 7]) {
+                if (sl_c0 >= 0) {
+                    const float* q = cached.terms + sl_c0 * kH + tile_row + g;
+                    out_r0[0] = __fadd_rn(out_r0[0], q[0]);
+                    out_r1[0] = __fadd_rn(out_r1[0], q[8]);
+                }
+                if (sl_c1 >= 0) {
+                    const float* q = cached.terms + sl_c1 * kH + tile_row + g;
+                    out_r0[1] = __fadd_rn(out_r0[1], q[0]);
+                    out_r1[1] = __fadd_rn(out_r1[1], q[8]);
+                }
+                continue;
+            }
+        }
         const uint8_t* row_ptr =
             w + (static_cast<std::size_t>(uexp[u]) * kH + tile_row) * k_rb;
 #pragma unroll
@@ -338,15 +366,8 @@ moe_down_q4k_bf16_mma_kernel(const uint16_t* __restrict__ act, const int32_t* __
         cp_async_wait<0>();
         __syncwarp();
 
-        const uint64_t mask = umask[u];
-        const int col0 = 2 * t;
-        const int col1 = 2 * t + 1;
         const uint32_t m_g = static_cast<uint32_t>((mask >> (8 * g)) & 0xFFu);
         const int sl_g = (g < m && m_g != 0u) ? (g * k_topk + (__ffs(m_g) - 1)) : -1;
-        const uint32_t m_c0 = static_cast<uint32_t>((mask >> (8 * col0)) & 0xFFu);
-        const int sl_c0 = (col0 < m && m_c0 != 0u) ? (col0 * k_topk + (__ffs(m_c0) - 1)) : -1;
-        const uint32_t m_c1 = static_cast<uint32_t>((mask >> (8 * col1)) & 0xFFu);
-        const int sl_c1 = (col1 < m && m_c1 != 0u) ? (col1 * k_topk + (__ffs(m_c1) - 1)) : -1;
         const uint2* act_g =
             sl_g >= 0 ? (act_u2 + static_cast<std::size_t>(sl_g) * (kI / 4) + t) : nullptr;
 
@@ -378,7 +399,18 @@ moe_down_q4k_bf16_mma_kernel(const uint16_t* __restrict__ act, const int32_t* __
                                       w0_lo, w0_hi, w1_lo, w1_hi, acc);
             }
         }
-        if constexpr (Ordered) {
+        if constexpr (Order == DownOrder::stage) {
+            if (sl_c0 >= 0) {
+                float* q = cached.terms + sl_c0 * kH + tile_row + g;
+                q[0] = __fmul_rn(swts[sl_c0], round_bf16(acc[0]));
+                q[8] = __fmul_rn(swts[sl_c0], round_bf16(acc[2]));
+            }
+            if (sl_c1 >= 0) {
+                float* q = cached.terms + sl_c1 * kH + tile_row + g;
+                q[0] = __fmul_rn(swts[sl_c1], round_bf16(acc[1]));
+                q[8] = __fmul_rn(swts[sl_c1], round_bf16(acc[3]));
+            }
+        } else if constexpr (k_ordered) {
             if (sl_c0 >= 0) {
                 const int rank = sl_c0 & 7;
                 const float w0 = swts[sl_c0];
@@ -404,7 +436,11 @@ moe_down_q4k_bf16_mma_kernel(const uint16_t* __restrict__ act, const int32_t* __
             }
         }
     }
-    if constexpr (Ordered) {
+    if constexpr (Order == DownOrder::stage) {
+        pdl_trigger();
+        return;
+    }
+    if constexpr (k_ordered) {
         if (warp < m) plan_reduction(umask, u_count, tree_mask[warp], warp, lane, plan[warp]);
     } else {
         wred[warp][2 * t][g] = out_r0[0];
@@ -419,7 +455,7 @@ moe_down_q4k_bf16_mma_kernel(const uint16_t* __restrict__ act, const int32_t* __
         const int r = tid & 15;
         const int mi = tid >> 4;
         float s = 0.0f;
-        if constexpr (Ordered) {
+        if constexpr (k_ordered) {
             float partial = 0.0f;
 #pragma unroll
             for (int i = 0; i < k_topk; ++i) {
@@ -893,11 +929,11 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
             if (ws.reduction_mask != nullptr) {
                 SEPPIA_CHECK(m == 8 && !use_tree && !conv_w, "invalid Q4_K reduction mask");
                 constexpr auto k_ordered =
-                    moe_down_q4k_bf16_mma_kernel<kH, kI, kExperts, false, kE, true>;
+                    moe_down_q4k_bf16_mma_kernel<kH, kI, kExperts, false, kE, DownOrder::branch>;
                 set_smem_carveout_once(k_ordered, 100);
                 CUDA_CHECK(pdl_launch(k_ordered, dim3(kH / 16), dim3(256), 0, stream, enable_pdl,
                                       act_bf16, idx, wts, w, m, conv_w, conv_state, out_f32,
-                                      conv_hist_f32, ws.reduction_mask));
+                                      conv_hist_f32, ws.reduction_mask, CachedDown{}));
                 return;
             }
             dispatch_bool(use_tree, [&](auto tree_c) {
@@ -907,7 +943,7 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
                 set_smem_carveout_once(k_fn, 100);
                 CUDA_CHECK(pdl_launch(k_fn, dim3(kH / 16), dim3(256), 0, stream, enable_pdl,
                                       act_bf16, idx, wts, w, m, conv_w, conv_state, out_f32,
-                                      conv_hist_f32, active_tree_mask));
+                                      conv_hist_f32, active_tree_mask, CachedDown{}));
             });
             return;
         }
@@ -1150,6 +1186,28 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           cudaStream_t stream, const Shape& shape) {
     down_dispatch(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                   nullptr, ws, policy, stream, shape, "moe::down: unsupported MoE shape");
+}
+
+void down_cached(CachePass pass, const uint16_t* act_bf16, int m, const int32_t* idx,
+                 const float* wts, const Expert& expert, const CachedDown& cached, float* out_f32,
+                 const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape) {
+    validate_down_args(act_bf16, m, idx, wts, expert, nullptr, nullptr, out_f32, nullptr, shape);
+    SEPPIA_CHECK(cached.terms && cached.hits && m == 8 && policy.cc == 89 &&
+                     shape.hidden == 2048 && shape.inter == 512 && shape.experts == 256 &&
+                     shape.top_k == 8 && expert.w2_format == ExpertFormat::q4_k,
+                 "moe::down_cached requires SM89 and eight 2048x512 Q4_K rows");
+    const auto* w = static_cast<const uint8_t*>(expert.w2);
+    dispatch_evict(policy.l2_evict_first, [&](auto evict) {
+        dispatch_bool(pass == CachePass::stage, [&](auto stage) {
+            constexpr auto k_e = std::decay_t<decltype(evict)>::value;
+            constexpr auto k_order = decltype(stage)::value ? DownOrder::stage : DownOrder::merge;
+            constexpr auto k_fn = moe_down_q4k_bf16_mma_kernel<2048, 512, 256, false, k_e, k_order>;
+            set_smem_carveout_once(k_fn, 100);
+            CUDA_CHECK(pdl_launch(k_fn, dim3(128), dim3(256), 0, stream, policy.pdl,
+                                  act_bf16, stage ? cached.hits : idx, wts, w, m, nullptr,
+                                  nullptr, out_f32, nullptr, nullptr, cached));
+        });
+    });
 }
 
 void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,

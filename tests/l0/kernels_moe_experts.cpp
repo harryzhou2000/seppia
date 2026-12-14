@@ -1134,6 +1134,27 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
     bool ok_dn = std::isfinite(l2_dn) && l2_dn < 0.015;
     if (m == 8 && w2.fmt == weights::ExpertFormat::q4_k && ctx.facts.cc() >= 89) {
         ok_dn &= test_qwen4_branch_order(ctx, ex, w2, act2, wts, mws);
+        if (ctx.facts.cc() == 89) {
+            const auto policy = nn::moe_policy(ctx.facts, ctx.paths);
+            DeviceArray<float> terms(idx.size() * k_sh.hidden);
+            for (int cut : {0, 3, 7, 8}) {
+                auto hits = idx;
+                for (auto& id : hits) {
+                    if ((id & 7) >= cut) id = -1;
+                }
+                DeviceArray<int32_t> dh(hits);
+                const moe::CachedDown cached{dh.get(), terms.get()};
+                CUDA_CHECK(cudaMemsetAsync(terms.get(), 0xff, terms.bytes(), ctx.stream.get()));
+                CUDA_CHECK(cudaMemsetAsync(dout.get(), 0xff, dout.bytes(), ctx.stream.get()));
+                for (const auto pass : {moe::CachePass::stage, moe::CachePass::merge}) {
+                    moe::down_cached(pass, dact2.get(), m, didx.get(), dwts.get(), ex, cached,
+                                     dout.get(), policy, ctx.stream.get(), k_sh);
+                }
+                ctx.sync();
+                const auto merged = dout.download();
+                SEPPIA_TEST_CHECK(std::memcmp(merged.data(), got_out.data(), dout.bytes()) == 0);
+            }
+        }
     }
     std::printf("%s qwen4 moe::down %.*s M=%d: rel_l2=%.5f (bar=0.015)\n",
                 ok_dn ? "PASS" : "FAIL", static_cast<int>(weights::name_of(w2.fmt).size()),

@@ -212,6 +212,7 @@ struct State {
     bool hc_eight = false;
     bool overlap_down = false;
     bool split_up = false;
+    bool stage_down = false;
     int max_ctx = 0;
     int mapped_ctx = 0;
     int init_mapped_ctx = 0;

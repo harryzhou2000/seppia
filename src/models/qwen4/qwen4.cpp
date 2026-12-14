@@ -215,7 +215,9 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         log::info("qwen4: fixed eight-row HC enabled");
     }
     weights_ = load_weights(cfg_, model_, stream_.get());
-    state_->split_up = env::str("SEPPIA_QWEN4_MOE_OVERLAP") == "split";
+    const auto overlap = env::str("SEPPIA_QWEN4_MOE_OVERLAP");
+    state_->stage_down = overlap == "stage";
+    state_->split_up = state_->stage_down || overlap == "split";
     state_->overlap_down = state_->split_up || env::flag("SEPPIA_QWEN4_MOE_OVERLAP").value_or(false);
     if (state_->overlap_down) {
         SEPPIA_CHECK(weights_->moe_cache_max_slots > 0 && state_->aux_stream,
@@ -230,6 +232,10 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                                  layer.moe.experts.w13_format == weights::ExpertFormat::iq4_xs,
                              "split overlap requires SM89 and Qwen4-35B IQ4_XS gate/up weights");
             }
+            if (state_->stage_down) {
+                SEPPIA_CHECK(layer.moe.experts.w2_format == weights::ExpertFormat::q4_k,
+                             "staged overlap requires Q4_K expert down weights");
+            }
             SEPPIA_CHECK(cache.plane_count == 2 &&
                              cache.planes[0].dst == layer.moe.experts.w13 &&
                              cache.planes[1].dst == layer.moe.experts.w2,
@@ -237,6 +243,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         }
         log::info("qwen4: overlapping down-weight transfers with expert up");
         if (state_->split_up) log::info("qwen4: partitioning cached and incoming expert routes");
+        if (state_->stage_down) log::info("qwen4: staging cached expert contributions");
     }
     if (!rank.empty()) {
         weights_->hash = math::hash_combine(weights_->hash, math::fnv1a64("qwen4.tree_rank.v1"));
@@ -245,6 +252,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     }
     state_->branch_order = env::flag("SEPPIA_QWEN4_BRANCH_ORDER").value_or(false);
     if (state_->branch_order) {
+        SEPPIA_CHECK(!state_->stage_down, "branch ordering requires a single down projection");
         SEPPIA_CHECK(cfg_.facts.cc() >= 89 && model_.hidden == 2048,
                      "branch order requires the SM89+ Q4_K BF16 decode kernel");
         for (const auto& layer : weights_->layers) {

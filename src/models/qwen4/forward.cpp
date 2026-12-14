@@ -1530,6 +1530,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     nn::Tensor<float> moe_acc{};
     const kernels::moe::cache::Table& cache = lw.moe.cache;
     const bool split_up = state_->split_up && cache.is_backed() && tokens > 1;
+    const bool stage_down = state_->stage_down && split_up && tokens == 8;
+    kernels::moe::CachedDown staged{};
     if (!is_prefill) {
         top_idx = c.alloc<int32_t>(tokens, shape.top_k);
         slot_idx = cache.is_backed() ? c.alloc<int32_t>(tokens * (split_up ? 3 : 1), shape.top_k)
@@ -1537,6 +1539,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         top_wts = c.alloc<float>(tokens, shape.top_k);
         up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
         moe_acc = c.alloc<float>(tokens, hidden);
+        if (stage_down) staged.terms = c.alloc<float>(tokens * shape.top_k, hidden).data;
     }
     auto run_shared = [&]() {
         auto sh_sc = c.scope();
@@ -1650,6 +1653,13 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     if (split_up) {
                         kernels::moe::up(x_u16, tokens, routes.hits, lw.moe.experts, act_u16,
                                          mpol, state_->aux_stream.get(), shape);
+                        if (stage_down) {
+                            staged.hits = routes.hits;
+                            kernels::moe::down_cached(kernels::moe::CachePass::stage, act_u16,
+                                                      tokens, slot_idx.data, top_wts.data,
+                                                      lw.moe.experts, staged, moe_acc.data, mpol,
+                                                      state_->aux_stream.get(), shape);
+                        }
                     }
                     advance_aux();
                     plane.planes[0] = cache.planes[1];
@@ -1671,11 +1681,18 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                  lw.moe.experts, act_u16, mpol, up_stream, shape);
                 if (overlap_down) join_aux();
 
-                kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
-                                            state_->moe_counters, state_->moe_counter_bytes,
-                                            reduction_mask};
-                kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
-                                   nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
+                if (staged.hits) {
+                    kernels::moe::down_cached(kernels::moe::CachePass::merge, act_u16, tokens,
+                                              exec_idx, top_wts.data, lw.moe.experts, staged,
+                                              moe_acc.data, mpol, c.stream, shape);
+                } else {
+                    kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
+                                                state_->moe_counters, state_->moe_counter_bytes,
+                                                reduction_mask};
+                    kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts,
+                                       nullptr, nullptr, moe_acc.data, nullptr, mws, mpol,
+                                       c.stream, shape);
+                }
             }
             if (!overlap_down) {
                 submit_shared();
