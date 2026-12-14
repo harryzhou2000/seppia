@@ -68,6 +68,7 @@ struct Workspace {
     std::size_t scratch_bytes = 0;
     uint32_t* counters = nullptr;
     std::size_t counter_bytes = 0;
+    const uint8_t* reduction_mask = nullptr;
 };
 
 struct alignas(16) TileDesc {

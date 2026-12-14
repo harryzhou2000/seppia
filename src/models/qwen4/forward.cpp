@@ -1496,7 +1496,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                        const float* next_norm_w,
                                        nn::Tensor<__nv_bfloat16> hc_norm_out, bool want_next_hc_q8,
                                        bool& next_hc_q8_ready, bool is_prefill,
-                                       const float* cvec_dir) const {
+                                       const float* cvec_dir, const uint8_t* reduction_mask) const {
     const int tokens = x.rows;
     const int hidden = model_.hidden;
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
@@ -1623,7 +1623,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                  shape);
 
                 kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
-                                            state_->moe_counters, state_->moe_counter_bytes};
+                                            state_->moe_counters, state_->moe_counter_bytes,
+                                            reduction_mask};
                 kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
                                    nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
             }
@@ -1748,9 +1749,13 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
         bool next_q8 = false;
         const edit::Visit mlp_edit = edit_plan_.mlp_at(layer_idx);
         const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
+        const auto* order = state_->branch_order && !is_prefill && tokens == 8 && deferred &&
+                                    deferred->tree_spec
+                                ? deferred->tree_spec->attn_mask
+                                : nullptr;
         run_moe_and_combine(c, lw, x, x_q8_ready, hc_state, inj.data, next_norm_w,
                             next_norm_w ? hc_norm : nn::Tensor<__nv_bfloat16>{}, want_next_hc_q8,
-                            next_q8, is_prefill, cvec_dir);
+                            next_q8, is_prefill, cvec_dir, order);
         hc_norm_valid = (next_norm_w != nullptr);
         hc_q8_valid = hc_norm_valid && next_q8;
     }

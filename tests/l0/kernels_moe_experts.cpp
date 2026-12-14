@@ -1010,6 +1010,84 @@ std::vector<double> moe_down_ref(const std::vector<ActT>& act, const std::vector
     return out;
 }
 
+bool test_qwen4_branch_order(const GpuContext& ctx, weights::Expert ex, const ExpertMatrix& w2,
+                             const std::vector<float>& act, const std::vector<float>& wts,
+                             moe::Workspace ws) {
+    constexpr auto k_sh = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
+    constexpr int k_m = 8;
+    constexpr int k_pool = 6 * k_e_alloc;
+    const auto codes = w2.codes->download();
+    std::vector<uint8_t> pool;
+    for (int i = 0; i < 6; ++i) pool.insert(pool.end(), codes.begin(), codes.end());
+    DeviceArray<uint8_t> dpool(pool);
+    ex.w2 = dpool.get();
+    DeviceArray<float> dout(k_m * k_sh.hidden);
+    auto run = [&](const auto& a, const auto& ids, const auto& weights, const uint8_t* mask) {
+        DeviceArray<uint16_t> da(to_bf16(a));
+        DeviceArray<int32_t> di(ids);
+        DeviceArray<float> dw(weights);
+        ws.reduction_mask = mask;
+        moe::down(da.get(), k_m, di.get(), dw.get(), ex, nullptr, nullptr, dout.get(), nullptr,
+                  ws, nn::moe_policy(ctx.facts, ctx.paths), ctx.stream.get(), k_sh);
+        ctx.sync();
+        return dout.download();
+    };
+    const std::vector<uint8_t> chain{1, 3, 7, 15, 31, 63, 127, 255};
+    const std::vector<uint8_t> tree{1, 3, 7, 11, 19, 33, 97, 161};
+    DeviceArray<uint8_t> dchain(chain), dtree(tree);
+    Rng rng(20261214);
+    bool ok = true;
+    int changes = 0;
+    for (int trial = 0; trial < 5; ++trial) {
+        auto idx = make_routing(rng, k_m, k_sh.top_k, k_pool);
+        auto inputs = act;
+        auto routing = wts;
+        if (trial == 0) {
+            std::iota(idx.begin(), idx.begin() + 16, 0);
+            constexpr int k_sibling[] = {16, 36, 26, 17, 18, 19, 20, 21};
+            constexpr int k_target[] = {16, 26, 36, 17, 18, 19, 20, 21};
+            std::copy_n(k_sibling, 8, idx.begin() + 16);
+            std::copy_n(k_target, 8, idx.begin() + 24);
+            std::fill_n(routing.begin() + 24, 8, 0.125f);
+            routing[25] *= 0x1p-28f;
+            for (int i = 0; i < k_sh.inter; ++i) {
+                inputs[24 * k_sh.inter + i] = act[i];
+                inputs[25 * k_sh.inter + i] = act[i];
+                inputs[26 * k_sh.inter + i] = -act[i];
+            }
+            std::fill_n(inputs.begin() + 27 * k_sh.inter, 5 * k_sh.inter, 0.0f);
+        }
+        const auto baseline = run(inputs, idx, routing, nullptr);
+        const auto linear = run(inputs, idx, routing, dchain.get());
+        const auto branch = run(inputs, idx, routing, dtree.get());
+        ok &= std::memcmp(linear.data(), baseline.data(), baseline.size() * sizeof(float)) == 0;
+        for (std::size_t i = 0; i < branch.size(); ++i) changes += branch[i] != baseline[i];
+        for (int t = 0; t < k_m; ++t) {
+            std::vector<int> path;
+            for (int j = 0; j <= t; ++j) {
+                if (tree[t] & (1u << j)) path.push_back(j);
+            }
+            auto gather = [&](const auto& src) {
+                auto dst = src;
+                const auto width = src.size() / k_m;
+                for (std::size_t i = 0; i < k_m; ++i) {
+                    const int j = i < path.size() ? path[i] : t;
+                    std::copy_n(src.data() + j * width, width, dst.data() + i * width);
+                }
+                return dst;
+            };
+            const auto ref = run(gather(inputs), gather(idx), gather(routing), nullptr);
+            ok &= std::memcmp(branch.data() + t * k_sh.hidden,
+                              ref.data() + (path.size() - 1) * k_sh.hidden,
+                              k_sh.hidden * sizeof(float)) == 0;
+        }
+    }
+    ok &= changes > 0;
+    std::printf("%s qwen4 Q4_K branch order: 40 paths, %d changed values\n",
+                ok ? "PASS" : "FAIL", changes);
+    return ok;
+}
+
 bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13,
                                const ExpertMatrix& w2, weights::GateUpLayout layout, int m) {
     constexpr moe::Shape k_sh = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
@@ -1054,6 +1132,9 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
 
     const double l2_dn = rel_l2(got_out, ref_out);
     bool ok_dn = std::isfinite(l2_dn) && l2_dn < 0.015;
+    if (m == 8 && w2.fmt == weights::ExpertFormat::q4_k && ctx.facts.cc() >= 89) {
+        ok_dn &= test_qwen4_branch_order(ctx, ex, w2, act2, wts, mws);
+    }
     std::printf("%s qwen4 moe::down %.*s M=%d: rel_l2=%.5f (bar=0.015)\n",
                 ok_dn ? "PASS" : "FAIL", static_cast<int>(weights::name_of(w2.fmt).size()),
                 weights::name_of(w2.fmt).data(), m, l2_dn);

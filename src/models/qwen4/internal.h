@@ -194,6 +194,7 @@ struct WideGraphPayload {
 
 struct State {
     kv::Format kv_fmt = kv::Format::fp8;
+    bool branch_order = false;
     int max_ctx = 0;
     int mapped_ctx = 0;
     int init_mapped_ctx = 0;
@@ -534,7 +535,8 @@ class Qwen4Runtime final : public ModelRuntime {
                              const float* inject_w, const float* next_norm_w,
                              nn::Tensor<__nv_bfloat16> hc_norm_out, bool want_next_hc_q8,
                              bool& next_hc_q8_ready, bool is_prefill,
-                             const float* cvec_dir = nullptr) const;
+                             const float* cvec_dir = nullptr,
+                             const uint8_t* reduction_mask = nullptr) const;
     void run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state,
                    nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid, bool& hc_q8_valid,
                    const float* next_norm_w, bool want_next_hc_q8, int pos0,

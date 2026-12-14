@@ -5,6 +5,7 @@
 #include "core/cuda_check.h"
 #include "core/check.h"
 #include "core/log.h"
+#include "core/os.h"
 #include "core/bump.h"
 #include "core/math.h"
 #include "models/common/weight_helpers.h"
@@ -201,6 +202,17 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
     weights_ = load_weights(cfg_, model_, stream_.get());
+    state_->branch_order = env::flag("SEPPIA_QWEN4_BRANCH_ORDER").value_or(false);
+    if (state_->branch_order) {
+        SEPPIA_CHECK(cfg_.facts.cc() >= 89 && model_.hidden == 2048,
+                     "branch order requires the SM89+ Q4_K BF16 decode kernel");
+        for (const auto& layer : weights_->layers) {
+            SEPPIA_CHECK(layer.moe.experts.w2_format == weights::ExpertFormat::q4_k,
+                         "branch order requires Q4_K down weights in every layer");
+        }
+        weights_->hash = math::hash_combine(weights_->hash, math::fnv1a64("q4k.branch_order.v1"));
+        log::info("qwen4: branch-local Q4_K reduction enabled");
+    }
     state_->has_ple = weights_->has_ple_table && model_.ple_layer_idx >= 0 &&
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();
