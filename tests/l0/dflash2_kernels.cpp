@@ -861,6 +861,77 @@ void test_q6k_lm_head_topk(GpuContext& ctx) {
     }
 }
 
+void test_compact_shortlist(GpuContext& ctx) {
+    if (ctx.facts.cc() < 80) return;
+    constexpr int m = 7, k = 16, cols = k_q4_cols, prefix = 12288;
+    constexpr int vocab = prefix + k_shortlist_hot_slots, rows = vocab + 32;
+    constexpr int groups = cols / 32;
+    Rng rng(699);
+    std::vector<int32_t> map(vocab);
+    std::iota(map.begin(), map.end(), 0);
+    for (int i = prefix; i < vocab; ++i) map[i] = rows - 1 - (i - prefix);
+    std::vector<float> x(m * cols);
+    for (int i = 0; i < m - 1; ++i) {
+        for (int g = 0; g < groups; ++g) {
+            x[i * cols + g * 32 + ((5 * g + 7 * i) & 31)] = (g & 1) ? -127.0f : 127.0f;
+        }
+    }
+    std::vector<seppia::kernels::BlockQ6_K> blocks(rows * (cols / 256));
+    std::vector<float> scores(m * rows);
+    for (int r = 0; r < rows; ++r) {
+        for (int j = 0; j < cols; ++j) {
+            auto& b = blocks[r * (cols / 256) + j / 256];
+            const int c = j & 255, h = c / 128, q = (c / 32) & 3, l = c & 31;
+            const int code = l == 31 ? 14 : static_cast<int>(rng.next() % 29) - 14;
+            const int sign = (r + j / 32) & 1 ? -1 : 1;
+            const int raw = code + 32;
+            b.d = f32_to_f16(1.0f);
+            b.scales[c / 16] = static_cast<int8_t>(sign);
+            b.ql[h * 64 + (q & 1) * 32 + l] |= static_cast<uint8_t>((raw & 15) << (q >= 2 ? 4 : 0));
+            b.qh[h * 32 + l] |= static_cast<uint8_t>((raw >> 4) << (2 * q));
+            const float w = static_cast<float>(sign * code);
+            const float expected = r < prefix ? 2.0f * std::nearbyint(w * 0.5f) : w;
+            for (int i = 0; i < m; ++i) scores[i * rows + r] += expected * x[i * cols + j];
+        }
+    }
+
+    DeviceArray<seppia::kernels::BlockQ6_K> weights_dev(blocks);
+    weights::Dense head{weights_dev.get(), nullptr, nullptr, nullptr, rows, cols, 0,
+                        weights::DenseFormat::q6_k};
+    DeviceArray<uint8_t> tiles((prefix / 16) * k_q4_tile_bytes);
+    DeviceArray<int32_t> remap(map);
+    DeviceArray<uint16_t> input(to_bf16(x));
+    DeviceArray<int32_t> q8(m * groups * 8), ids(m * k_q4_chunks * k), winners(m * k);
+    DeviceArray<float> scales(m * groups), values(m * k_q4_chunks * k), logits(m * k);
+    dflash2::kernels::pack_q4_prefix(head, prefix, tiles.get(), ctx.stream.get());
+    head.row_map = remap.get();
+    dflash2::kernels::q6k_lm_head_topk(
+        reinterpret_cast<const __nv_bfloat16*>(input.get()), m, cols, head, vocab, k, q8.get(),
+        scales.get(), values.get(), ids.get(), ctx.stream.get(), tiles.get());
+    dflash2::kernels::topk_merge(values.get(), ids.get(), m, k_q4_chunks, k, 1.0f, 0.0f,
+                                winners.get(), logits.get(), ctx.stream.get(), head.row_map);
+    ctx.sync();
+    const auto got = winners.download();
+    const auto vals = logits.download();
+    int hot = 0;
+    for (int i = 0; i < m; ++i) {
+        std::vector<std::pair<float, int>> oracle;
+        oracle.reserve(vocab);
+        for (int j = 0; j < vocab; ++j) {
+            const float v = scores[i * rows + map[j]];
+            oracle.emplace_back(-(j < prefix ? v : round_bf16_f32(v)), j);
+        }
+        std::partial_sort(oracle.begin(), oracle.begin() + k, oracle.end());
+        for (int j = 0; j < k; ++j) {
+            const auto [neg, logical] = oracle[j];
+            hot += logical >= prefix;
+            SEPPIA_TEST_EQ(got[i * k + j], map[logical]);
+            SEPPIA_TEST_NEAR(vals[i * k + j], -neg, 1e-4);
+        }
+    }
+    SEPPIA_TEST_CHECK(hot > 0 && hot < m * k);
+}
+
 void test_fused_norm_rope_and_conv(GpuContext& ctx) {
     Rng rng(701);
     for (int head_dim : {128, 64}) {
@@ -1108,6 +1179,7 @@ int main() {
         test_selector_walk(ctx);
         test_int4_quant_and_gemv(ctx);
         test_q6k_lm_head_topk(ctx);
+        test_compact_shortlist(ctx);
         test_fused_norm_rope_and_conv(ctx);
     });
 }

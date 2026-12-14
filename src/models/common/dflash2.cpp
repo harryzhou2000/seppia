@@ -57,6 +57,7 @@ struct DraftView {
     float c0_ratio = 0.0f;
     int tree_policy = 0;
     bool pack_paths = false;
+    const void* q4_prefix = nullptr;
     nn::Embedding embed{};
     nn::LmHead lm_head{};
     nn::RmsNorm<__nv_bfloat16> final_norm{};
@@ -397,7 +398,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                     unary_logits.data, c.stream, hw.row_map);
             }
         } else if (kernels::supports_q6k_lm_head_topk(hw, num_pred, top_k)) {
-            const int n_blocks = q6k_topk_blocks(v.valid_vocab);
+            const int n_blocks = v.q4_prefix ? k_q4_chunks : q6k_topk_blocks(v.valid_vocab);
             const int n_q8_blocks = hidden >> 5;
             auto q8_qs = c.alloc<int32_t>(num_pred, n_q8_blocks * 8);
             auto q8_d = c.alloc<float>(num_pred, n_q8_blocks);
@@ -406,7 +407,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
             if (!c.is_measuring()) {
                 kernels::q6k_lm_head_topk(pred_hidden.data, num_pred, hidden, hw, v.valid_vocab,
                                           top_k, q8_qs.data, q8_d.data, stage_vals.data,
-                                          stage_ids.data, c.stream);
+                                          stage_ids.data, c.stream, v.q4_prefix);
                 kernels::topk_merge(stage_vals.data, stage_ids.data, num_pred, n_blocks, top_k,
                                     cfg.output_multiplier, pre_cap, cand_ids.data,
                                     unary_logits.data, c.stream, hw.row_map);
@@ -1034,6 +1035,20 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
     CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
     init_shortlist(stream);
+    if (settings.tree.draft_q4 && shared_.tree_mode == draft::TreeMode::fulltree) {
+        SEPPIA_CHECK(facts_.cc() >= 80 && max_tokens_ == 7 && cfg_.selector_top_k == 16 &&
+                         shared_.unembed.format == weights::DenseFormat::q6_k &&
+                         shared_.unembed.cols == k_q4_cols && num_tiers_ > 1,
+                     "Q4 draft shortlist requires SM80+, Q6_K x 2048, seven predictions and adaptive tiers");
+        q4_rows_ = tiers_[static_cast<std::size_t>(std::min(1, num_tiers_ - 2))].hot_offset;
+        const auto bytes = static_cast<std::size_t>(q4_rows_ / 16) * k_q4_tile_bytes;
+        SEPPIA_CHECK(q4_rows_ > 0 && q4_rows_ <= k_q4_limit && q4_rows_ % 16 == 0,
+                     "invalid draft prefix size");
+        q4_prefix_ = heap_.alloc(bytes, 256);
+        kernels::pack_q4_prefix(shared_.unembed, q4_rows_, q4_prefix_, stream);
+        std::fprintf(stderr, "[tree-draft] q4_rows=%d hot=%d bytes=%zu\n",
+                     q4_rows_, k_shortlist_hot_slots, bytes);
+    }
     cuda::sync_setup(stream);
 
     uint64_t fp = math::fnv1a64("seppia.draft.dflash2.v1");
@@ -1049,6 +1064,10 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         fp = math::hash_combine(fp, static_cast<uint64_t>(pinned_tail_count_));
         fp = math::hash_combine(fp, static_cast<uint64_t>(k_exl3_shortlist_hot_strips));
         fp = math::hash_combine(fp, static_cast<uint64_t>(num_tiers_));
+    }
+    if (q4_prefix_) {
+        fp = math::hash_combine(fp, math::fnv1a64("dflash2.q4_prefix.v1"));
+        fp = math::hash_combine(fp, static_cast<uint64_t>(q4_rows_));
     }
     fingerprint_hash_ = fp;
 
@@ -1380,6 +1399,7 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx) const {
     dv.c0_ratio = c0_ratio_;
     dv.tree_policy = shared_.tree_mode == draft::TreeMode::off ? 0 : 3;
     dv.pack_paths = shared_.pack_paths;
+    if (q4_prefix_ && st.row_map_dev && st.hot_offset <= q4_rows_) dv.q4_prefix = q4_prefix_;
     if (dv.tree_policy && step_cost_ratio_ > 0.0f)
         dv.step_cost_ratio = shared_.tree_mode == draft::TreeMode::treeconv ? 0.501f : 0.001f;
     dv.embed = {shared_.embed, shared_.embed_norm_dev, &paths_, cfg_.rms_norm_eps};

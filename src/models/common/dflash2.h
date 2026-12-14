@@ -39,6 +39,13 @@ inline constexpr int k_shortlist_tier1 = 98304;
 inline constexpr int k_shortlist_tier2 = 151552;
 inline constexpr int k_shortlist_hot_slots = 512;
 inline constexpr int k_max_shortlist_tiers = 4;
+inline constexpr int k_q4_prefix_blocks = 256;
+inline constexpr int k_q4_chunks = k_q4_prefix_blocks + k_shortlist_hot_slots / 16;
+inline constexpr int k_q4_cols = 2048;
+inline constexpr int k_q4_limit = k_shortlist_tier1 - k_shortlist_hot_slots;
+inline constexpr std::size_t k_q4_tile_bytes = (k_q4_cols / 32) * 288u;
+static_assert(k_q4_chunks <= k_q6k_topk_max_blocks);
+static_assert(k_shortlist_hot_slots % 16 == 0);
 inline constexpr int k_exl3_shortlist_hot_strips = 64;
 inline constexpr int k_exl3_shortlist_tail_strips = 4;
 inline constexpr int k_exl3_shortlist_tier0_strips = 324;
@@ -173,11 +180,14 @@ void quantize_int4_g128(const __nv_bfloat16* w_bf16, int rows, int cols, uint32_
 void int4_gemv_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv_bfloat16* out,
                     bool add_to_out, Stream stream);
 
+void pack_q4_prefix(const weights::Dense& w, int rows, void* tiles, Stream stream);
+
 bool supports_q6k_lm_head_topk(const weights::Dense& w, int m, int top_k) noexcept;
 
 void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense& w,
                       int valid_vocab, int top_k, int32_t* q8_qs_ws, float* q8_d_ws,
-                      float* stage_vals, int32_t* stage_ids, Stream stream);
+                      float* stage_vals, int32_t* stage_ids, Stream stream,
+                      const void* q4_prefix = nullptr);
 
 void grouped_conv_add_norm(const __nv_bfloat16* x, const __nv_bfloat16* delta,
                            const __nv_bfloat16* base, const __nv_bfloat16* norm_w,
@@ -369,6 +379,8 @@ class DFlash2 final : public draft::Drafter {
     int pinned_tail_count_ = 0;
     int shortlist_pin_phase_ = 0;
     int32_t* shortlist_map_dev_ = nullptr;
+    void* q4_prefix_ = nullptr;
+    int q4_rows_ = 0;
     cuda::PinnedHost shortlist_hot_pinned_{};
     std::vector<uint8_t> hot_mask_;
     std::array<std::array<int32_t, k_shortlist_hot_slots>, k_max_shortlist_tiers - 1> hot_ring_{};

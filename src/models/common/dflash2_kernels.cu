@@ -618,7 +618,8 @@ q6k_topk_mma_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restric
     q6k_topk_write_stage<M, 128>(sm_vals, sm_ids, top_k, tid, stage_vals, stage_ids);
 }
 
-template <int M, int ChunksPerStep, bool Gather, seppia::kernels::l2::Evict Evict>
+template <int M, int ChunksPerStep, bool Gather, seppia::kernels::l2::Evict Evict,
+          bool Hot = false>
 __global__ void __launch_bounds__(ChunksPerStep * 128, (ChunksPerStep == 2) ? 4 : 8)
 q6k_topk_mma_cpasync_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ row_map,
                             int cols, int valid_vocab, int top_k, const int32_t* __restrict__ q8_qs,
@@ -687,7 +688,8 @@ q6k_topk_mma_cpasync_kernel(const uint8_t* __restrict__ w_data, const int32_t* _
     auto load_xd = [&](int mi, int blk) { return __ldg(q8_d + mi * nblocks + blk); };
 
     const int stride = static_cast<int>(gridDim.x) * k_tile_rows;
-    for (int r0 = static_cast<int>(blockIdx.x) * k_tile_rows; r0 < valid_vocab; r0 += stride) {
+    const int base = Hot ? valid_vocab - k_shortlist_hot_slots : 0;
+    for (int r0 = base + static_cast<int>(blockIdx.x) * k_tile_rows; r0 < valid_vocab; r0 += stride) {
         const int row_a = r0 + r_a;
         const int phys_a =
             (row_a < valid_vocab) ? (Gather ? __ldg(row_map + row_a) : row_a) : 0;
@@ -734,6 +736,16 @@ q6k_topk_mma_cpasync_kernel(const uint8_t* __restrict__ w_data, const int32_t* _
 
         const float sum = seppia::kernels::dense::mma_cpasync_reduce_row<M, k_warps>(
             sm.red, acc, tid, warp, rg, t, r0, valid_vocab);
+        if constexpr (Hot) {
+            static_assert(M == 7 && Gather);
+            if (tid < M * 16) {
+                const int chunk = k_q4_prefix_blocks + static_cast<int>(blockIdx.x);
+                const int idx = ((tid >> 4) * k_q4_chunks + chunk) * 16 + (tid & 15);
+                stage_vals[idx] = __bfloat162float(__float2bfloat16_rn(sum));
+                stage_ids[idx] = r0 + (tid & 15);
+            }
+            return;
+        }
         q6k_topk_ballot_insert<M>(sm.red[0], sm_vals, sm_ids, sm_kth_val, sm_kth_id, sum, r0,
                                   valid_vocab, top_k, tid, lane);
         __syncthreads();
@@ -1570,9 +1582,10 @@ topk_stage1_kernel(const float* __restrict__ logits, int valid_vocab, int row_st
     }
 }
 
-__device__ __forceinline__ void warp_bitonic_merge32_desc(float& v, int32_t& id, int lane) {
+template <int Width>
+__device__ __forceinline__ void warp_bitonic_merge_desc(float& v, int32_t& id, int lane) {
 #pragma unroll
-    for (int j = 16; j > 0; j >>= 1) {
+    for (int j = Width / 2; j > 0; j >>= 1) {
         const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, j);
         const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, id, j);
         const bool swap = ((lane & j) == 0)
@@ -1585,9 +1598,10 @@ __device__ __forceinline__ void warp_bitonic_merge32_desc(float& v, int32_t& id,
     }
 }
 
-__device__ __forceinline__ void warp_bitonic_sort32_asc(float& v, int32_t& id, int lane) {
+template <int Width>
+__device__ __forceinline__ void warp_bitonic_sort_asc(float& v, int32_t& id, int lane) {
 #pragma unroll
-    for (int k = 2; k <= 32; k <<= 1) {
+    for (int k = 2; k <= Width; k <<= 1) {
 #pragma unroll
         for (int j = k >> 1; j > 0; j >>= 1) {
             const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, j);
@@ -1601,6 +1615,125 @@ __device__ __forceinline__ void warp_bitonic_sort32_asc(float& v, int32_t& id, i
                 id = oi;
             }
         }
+    }
+}
+
+struct alignas(256) PrefixTile {
+    uint2 codes[64][32];
+    __half2 scales[64][8];
+};
+static_assert(sizeof(PrefixTile) == k_q4_tile_bytes);
+
+__device__ __forceinline__ uint32_t quantize_group(const weights::Dense& w, int row, int group,
+                                                    int t, float& scale) {
+    using Tile = seppia::kernels::dense::WeightTile<weights::DenseFormat::q6_k>;
+    const auto block = Tile::load_block(w, row, group / 8);
+    float v[8];
+    Tile::decode8_f32(block, (group & 7) * 32 + t * 8, v);
+    float peak = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) peak = fmaxf(peak, fabsf(v[i]));
+    peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 1));
+    peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 2));
+    scale = peak * (1.0f / 7);
+    const float inv = peak > 1e-12f ? 7.0f / peak : 0.0f;
+    uint32_t q = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int code = max(-7, min(7, __float2int_rn(v[i] * inv)));
+        q |= static_cast<uint32_t>(code + 8) << (8 * (i & 3) + 4 * (i >> 2));
+    }
+    // MMA lanes consume k=[4t,4t+3] and k=[4t+16,4t+19] in the two nibbles.
+    const int src = t >> 1;
+    const uint32_t lo = __shfl_sync(0xffffffffu, q, src, 4);
+    const uint32_t hi = __shfl_sync(0xffffffffu, q, src + 2, 4);
+    const int shift = (t & 1) * 4;
+    return ((lo >> shift) & 0x0f0f0f0fu) | (((hi >> shift) & 0x0f0f0f0fu) << 4);
+}
+
+__global__ void __launch_bounds__(128)
+pack_prefix_kernel(weights::Dense w, PrefixTile* __restrict__ tiles) {
+    const int tile = static_cast<int>(blockIdx.x) / 16;
+    const int group = (static_cast<int>(blockIdx.x) & 15) * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int row = tile * 16 + (lane >> 2);
+    const int t = lane & 3;
+    float d0, d1;
+    const uint32_t a = quantize_group(w, row, group, t, d0);
+    const uint32_t b = quantize_group(w, row + 8, group, t, d1);
+    tiles[tile].codes[group][lane] = make_uint2(a, b);
+    if (t == 0) tiles[tile].scales[group][lane >> 2] = __floats2half2_rn(d0, d1);
+}
+
+__global__ void __launch_bounds__(128, 4)
+prefix_topk_kernel(const PrefixTile* __restrict__ tiles, int tile_count,
+                   const int32_t* __restrict__ q8, const float* __restrict__ scales,
+                   float* __restrict__ values, int32_t* __restrict__ ids) {
+    constexpr int k_rows = 7;
+    __shared__ int32_t x[64][k_rows][9];
+    __shared__ float d[64][k_rows];
+    __shared__ float partial[2][4][k_rows][17];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int m = tid >> 4;
+    const int r = tid & 15;
+    for (int i = tid; i < k_rows * 64 * 8; i += 128)
+        x[(i >> 3) & 63][i >> 9][i & 7] = q8[i];
+    for (int i = tid; i < k_rows * 64; i += 128) d[i & 63][i >> 6] = scales[i];
+    __syncthreads();
+
+    float best = -INFINITY;
+    int best_id = INT_MAX;
+    int slot = 0;
+    for (int tile = blockIdx.x; tile < tile_count; tile += k_q4_prefix_blocks) {
+        float acc[4]{};
+#pragma unroll 4
+        for (int i = 0; i < 16; ++i) {
+            const int b = warp * 16 + i;
+            const uint2 q = __ldg(&tiles[tile].codes[b][lane]);
+            const float2 ws = __half22float2(tiles[tile].scales[b][g]);
+            const uint32_t a[4] = {
+                __vsub4(q.x & 0x0f0f0f0fu, 0x08080808u),
+                __vsub4(q.y & 0x0f0f0f0fu, 0x08080808u),
+                __vsub4((q.x >> 4) & 0x0f0f0f0fu, 0x08080808u),
+                __vsub4((q.y >> 4) & 0x0f0f0f0fu, 0x08080808u)};
+            const uint32_t lo = g < k_rows ? x[b][g][t] : 0;
+            const uint32_t hi = g < k_rows ? x[b][g][t + 4] : 0;
+            int32_t dot[4]{};
+            seppia::kernels::mma_m16n8k32_s8(dot, a, lo, hi);
+            const float d0 = d[b][2 * t];
+            const float d1 = t == 3 ? 0.0f : d[b][2 * t + 1];
+            acc[0] = fmaf(ws.x * d0, static_cast<float>(dot[0]), acc[0]);
+            acc[1] = fmaf(ws.x * d1, static_cast<float>(dot[1]), acc[1]);
+            acc[2] = fmaf(ws.y * d0, static_cast<float>(dot[2]), acc[2]);
+            acc[3] = fmaf(ws.y * d1, static_cast<float>(dot[3]), acc[3]);
+        }
+        auto& sm = partial[slot];
+        sm[warp][2 * t][g] = acc[0];
+        sm[warp][2 * t][g + 8] = acc[2];
+        if (t != 3) {
+            sm[warp][2 * t + 1][g] = acc[1];
+            sm[warp][2 * t + 1][g + 8] = acc[3];
+        }
+        __syncthreads();
+        float v = m < k_rows ? (sm[0][m][r] + sm[1][m][r]) +
+                                  (sm[2][m][r] + sm[3][m][r]) : -INFINITY;
+        int id = tile * 16 + r;
+        warp_bitonic_sort_asc<16>(v, id, r);
+        if (seppia::kernels::common::topk_better(v, id, best, best_id)) {
+            best = v;
+            best_id = id;
+        }
+        warp_bitonic_merge_desc<16>(best, best_id, r);
+        slot ^= 1;
+    }
+    if (m < k_rows) {
+        const int out = (m * k_q4_chunks + static_cast<int>(blockIdx.x)) * 16 + r;
+        values[out] = best;
+        ids[out] = best_id;
     }
 }
 
@@ -1637,12 +1770,12 @@ topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restri
         if (__ballot_sync(0xFFFFFFFFu, pass) == 0u) continue;
         float cand_v = pass ? in_v : -INFINITY;
         int32_t cand_id = pass ? in_id : 0x7FFFFFFF;
-        warp_bitonic_sort32_asc(cand_v, cand_id, lane);
+        warp_bitonic_sort_asc<32>(cand_v, cand_id, lane);
         if (seppia::kernels::common::topk_better(cand_v, cand_id, cur_v, cur_id)) {
             cur_v = cand_v;
             cur_id = cand_id;
         }
-        warp_bitonic_merge32_desc(cur_v, cur_id, lane);
+        warp_bitonic_merge_desc<32>(cur_v, cur_id, lane);
         if (lane >= top_k) {
             cur_v = -INFINITY;
             cur_id = 0x7FFFFFFF;
@@ -1664,7 +1797,7 @@ topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restri
                 v = pv;
                 id = pi;
             }
-            warp_bitonic_merge32_desc(v, id, lane);
+            warp_bitonic_merge_desc<32>(v, id, lane);
             sm_vals[warp][lane] = (lane < top_k) ? v : -INFINITY;
             sm_ids[warp][lane] = (lane < top_k) ? id : 0x7FFFFFFF;
         }
@@ -2317,9 +2450,20 @@ void launch_q6k_topk_cpasync(dim3 grid, cudaStream_t stream, const uint8_t* w_by
     }
 }
 
+void pack_q4_prefix(const weights::Dense& w, int rows, void* tiles, Stream stream) {
+    SEPPIA_CHECK(w.data && tiles && !w.row_map && w.format == weights::DenseFormat::q6_k &&
+                     w.cols == k_q4_cols && rows >= 16 && rows <= k_q4_limit && rows <= w.rows &&
+                     rows % 16 == 0 && (reinterpret_cast<std::uintptr_t>(tiles) & 255u) == 0,
+                 "invalid Q4 draft prefix");
+    pack_prefix_kernel<<<static_cast<unsigned>(rows), 128, 0, stream>>>(
+        w, static_cast<PrefixTile*>(tiles));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense& w,
                       int valid_vocab, int top_k, int32_t* q8_qs_ws, float* q8_d_ws,
-                      float* stage_vals, int32_t* stage_ids, Stream stream) {
+                      float* stage_vals, int32_t* stage_ids, Stream stream,
+                      const void* q4_prefix) {
     if (m <= 0) return;
     SEPPIA_CHECK(x != nullptr && w.data != nullptr && q8_qs_ws != nullptr && q8_d_ws != nullptr &&
                      stage_vals != nullptr && stage_ids != nullptr,
@@ -2336,6 +2480,22 @@ void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense
     const dim3 grid(static_cast<unsigned>(n_blocks));
     const auto* w_bytes = static_cast<const uint8_t*>(w.data);
     const bool aligned16 = (reinterpret_cast<std::uintptr_t>(w_bytes) & 15u) == 0u;
+    if (q4_prefix) {
+        const int prefix = valid_vocab - k_shortlist_hot_slots;
+        SEPPIA_CHECK(aligned16 && w.row_map && m == 7 && top_k == 16 && k == k_q4_cols &&
+                         prefix > 0 && prefix <= k_q4_limit && prefix % 16 == 0 &&
+                         (reinterpret_cast<std::uintptr_t>(q4_prefix) & 255u) == 0,
+                     "invalid compact shortlist shape");
+        prefix_topk_kernel<<<k_q4_prefix_blocks, 128, 0, stream>>>(
+            static_cast<const PrefixTile*>(q4_prefix), prefix / 16, q8_qs_ws, q8_d_ws,
+            stage_vals, stage_ids);
+        CUDA_CHECK(cudaGetLastError());
+        q6k_topk_mma_cpasync_kernel<7, 1, true, seppia::kernels::l2::Evict::first, true>
+            <<<k_shortlist_hot_slots / 16, 128, 0, stream>>>(
+                w_bytes, w.row_map, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     auto launch = [&](auto mc) {
         constexpr int k_m = std::decay_t<decltype(mc)>::value;
         if constexpr (k_m >= 4) {

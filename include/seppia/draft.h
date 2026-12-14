@@ -60,6 +60,7 @@ struct TreeOptions {
     bool pack_gdn = true;
     bool pack_hc = true;
     bool guard_history = false;
+    bool draft_q4 = false;
 
     bool enabled() const noexcept { return mode != TreeMode::off; }
 };
