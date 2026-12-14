@@ -221,7 +221,7 @@ struct State {
     bool split_up = false;
     bool stage_down = false;
     bool prefill_pipeline = false;
-    int prefill_limit = 2048;
+    int required_prefill_chunk = 0;
     int max_ctx = 0;
     int mapped_ctx = 0;
     int init_mapped_ctx = 0;
@@ -317,6 +317,7 @@ struct State {
 
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
+    int prefill_chunk_cap = 0;
 
     cuda::OwnedStream aux_stream;
     cuda::Event fork_event;

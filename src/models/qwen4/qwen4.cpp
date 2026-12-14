@@ -30,6 +30,9 @@ namespace {
 constexpr std::size_t k_align_bytes = model::k_align_bytes;
 constexpr std::size_t k_max_ple_ring_bytes = std::size_t{24} << 20;
 constexpr std::size_t k_kv_grow_headroom_bytes = std::size_t{256} << 20;
+constexpr std::size_t k_prefill_vram_headroom_bytes = std::size_t{512} << 20;
+constexpr int k_min_vram_clamped_chunk = 2048;
+constexpr int k_max_prefill_chunk_tokens = 16384;
 constexpr double k_mib_bytes = 1048576.0;
 
 struct KvLayoutBytes {
@@ -275,8 +278,8 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                          weights_->ple_uva_dev_ptr && model_.hidden == 2048 &&
                          model_.experts == 256 && model_.top_k == 8,
                      "wide prefill needs a multiple of 128 in [2176, 8320], SM89, FP8 KV and UVA PLE");
-        state_->prefill_limit = chunk;
-        weights_->hash = math::hash_combine(weights_->hash, math::fnv1a64("qwen4.prefill.v1"));
+        state_->required_prefill_chunk = chunk;
+        weights_->hash = math::hash_combine(weights_->hash, math::fnv1a64("qwen4.prefill.v2"));
         weights_->hash = math::hash_combine(weights_->hash, static_cast<uint64_t>(chunk));
     }
 
@@ -899,7 +902,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->ple_dev_in_use = false;
         state_->ple_row_bytes = weights_->ple_table.row_bytes();
         const int n_heads = weights_->ple_table.params().n_heads;
-        const int chunk_cap = std::max(k_max_decode_m, std::min(cfg_.profile.prefill_chunk_tokens, 2048));
+        const int chunk_cap = std::max(k_max_decode_m, cfg_.profile.prefill_chunk_tokens);
         const std::size_t per_tok_bytes = static_cast<std::size_t>(n_heads) * state_->ple_row_bytes;
         const std::size_t want_bytes =
             std::min(k_max_ple_ring_bytes, static_cast<std::size_t>(chunk_cap) * per_tok_bytes);
@@ -950,7 +953,11 @@ void Qwen4Runtime::allocate_scratch() {
     }
     state_->decode_scratch.resize(decode_bytes);
 
-    const int chunk_cap = prefill_chunk_cap();
+    int cap = std::clamp(cfg_.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
+    if (state_->max_ctx > 0) cap = std::min(cap, state_->max_ctx);
+    if (state_->has_ple && state_->ple_max_stage_tokens > 0) {
+        cap = std::min(cap, state_->ple_max_stage_tokens);
+    }
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * model_.hidden;
 
@@ -1041,7 +1048,32 @@ void Qwen4Runtime::allocate_scratch() {
                          dummy_q8);
         return mw.total_bytes();
     };
-    std::size_t peak_prefill = measure_prefill(chunk_cap);
+    std::size_t peak_prefill = measure_prefill(cap);
+    if (cap > k_min_vram_clamped_chunk) {
+        std::size_t free_bytes = 0;
+        std::size_t total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        const std::size_t avail_bytes = free_bytes + state_->prefill_scratch.capacity_bytes();
+        const std::size_t reserve_bytes = finalize_reserve_bytes() + k_prefill_vram_headroom_bytes;
+        const std::size_t budget_bytes =
+            avail_bytes > reserve_bytes ? (avail_bytes - reserve_bytes) : 0;
+        const int req_cap = cap;
+        while (cap > k_min_vram_clamped_chunk && peak_prefill > budget_bytes) {
+            cap = std::max(k_min_vram_clamped_chunk, cap / 2);
+            peak_prefill = measure_prefill(cap);
+        }
+        if (cap < req_cap) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                          "qwen4: clamped prefill_chunk %d -> %d to fit VRAM (scratch %.0f MiB)",
+                          req_cap, cap, static_cast<double>(peak_prefill) / k_mib_bytes);
+            log::info(msg);
+        }
+    }
+    SEPPIA_CHECK(!state_->required_prefill_chunk || state_->required_prefill_chunk == cap,
+                 "requested wide prefill chunk exceeds the fitted context, PLE or VRAM limit");
+    state_->prefill_chunk_cap = cap;
+    const int chunk_cap = cap;
     for (int tail_m : {255, 128, 63, 17, 16}) {
         if (tail_m > 0 && tail_m < chunk_cap) {
             peak_prefill = std::max(peak_prefill, measure_prefill(tail_m));
