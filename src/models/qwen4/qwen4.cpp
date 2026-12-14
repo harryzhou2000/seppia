@@ -209,6 +209,20 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         log::info("qwen4: fixed eight-row S8TC enabled");
     }
     weights_ = load_weights(cfg_, model_, stream_.get());
+    state_->overlap_down = env::flag("SEPPIA_QWEN4_MOE_OVERLAP").value_or(false);
+    if (state_->overlap_down) {
+        SEPPIA_CHECK(weights_->moe_cache_max_slots > 0 && state_->aux_stream,
+                     "overlap requires an expert cache and an auxiliary stream");
+        for (const auto& layer : weights_->layers) {
+            const auto& cache = layer.moe.cache;
+            if (!cache.is_backed()) continue;
+            SEPPIA_CHECK(cache.plane_count == 2 &&
+                             cache.planes[0].dst == layer.moe.experts.w13 &&
+                             cache.planes[1].dst == layer.moe.experts.w2,
+                         "overlap expects separate gate/up and down planes without side tensors");
+        }
+        log::info("qwen4: overlapping down-weight transfers with expert up");
+    }
     if (!rank.empty()) {
         weights_->hash = math::hash_combine(weights_->hash, math::fnv1a64("qwen4.tree_rank.v1"));
         weights_->hash = math::hash_combine(weights_->hash, math::fnv1a64(rank));

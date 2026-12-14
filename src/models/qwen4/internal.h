@@ -198,6 +198,7 @@ struct State {
     bool branch_order = false;
     TreeRank greedy_tree{};
     bool fixed_eight = false;
+    bool overlap_down = false;
     int max_ctx = 0;
     int mapped_ctx = 0;
     int init_mapped_ctx = 0;

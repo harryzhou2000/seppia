@@ -1601,12 +1601,36 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 rcall.extra_row_w_bf16 = lw.moe.shared_gate_inp.data;
                 rcall.extra_row_out_bf16 = shared_gate.data;
             }
+            const bool overlap_down = state_->overlap_down && cache.active();
+            auto submit_shared = [&]() {
+                if (fork_shared) {
+                    state_->fork_event.wait(state_->aux_stream.get());
+                    c.stream = state_->aux_stream.get();
+                }
+                run_shared();
+                c.stream = main_stream;
+            };
+            auto join_aux = [&]() {
+                state_->join_event.record(state_->aux_stream.get());
+                state_->join_event.wait(main_stream);
+            };
             if (fork_shared) state_->fork_event.record(main_stream);
             kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
             if (cache.active()) {
                 kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
                                            slot_idx.data, c.stream);
-                kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
+                if (overlap_down) {
+                    auto plane = cache;
+                    plane.plane_count = 1;
+                    kernels::moe::cache::fill(plane, cfg_.facts.sms, main_stream);
+                    submit_shared();
+                    state_->fork_event.record(main_stream);
+                    state_->fork_event.wait(state_->aux_stream.get());
+                    plane.planes[0] = cache.planes[1];
+                    kernels::moe::cache::fill(plane, cfg_.facts.sms, main_stream);
+                } else {
+                    kernels::moe::cache::fill(cache, cfg_.facts.sms, main_stream);
+                }
             }
 
             const int32_t* const exec_idx = cache.active() ? slot_idx.data : top_idx.data;
@@ -1620,8 +1644,10 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     exl3_ws.bytes, mpol, c.stream, shape);
             } else {
                 auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
-                kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol, c.stream,
+                const auto up_stream = overlap_down ? state_->aux_stream.get() : main_stream;
+                kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol, up_stream,
                                  shape);
+                if (overlap_down) join_aux();
 
                 kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                             state_->moe_counters, state_->moe_counter_bytes,
@@ -1629,15 +1655,9 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
                                    nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
             }
-            if (fork_shared) {
-                state_->fork_event.wait(state_->aux_stream.get());
-                c.stream = state_->aux_stream.get();
-            }
-            run_shared();
-            if (fork_shared) {
-                state_->join_event.record(state_->aux_stream.get());
-                c.stream = main_stream;
-                state_->join_event.wait(main_stream);
+            if (!overlap_down) {
+                submit_shared();
+                if (fork_shared) join_aux();
             }
             const bool emit_q8 = want_next_hc_q8 && next_norm_w != nullptr &&
                                  hc_norm_out.data != nullptr;
