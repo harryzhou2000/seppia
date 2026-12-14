@@ -16,6 +16,10 @@ Set the two paths to the first GGUF shard and the DFlash2 directory. Use greedy 
 |---|---|
 | SEPPIA_QWEN4_TREE | Unset or off keeps the upstream speculative policy. treeconv uses an adaptive proposal width. fulltree prefers seven proposals plus the anchor. Both use ancestor-aware target verification and the same suffix lookup. |
 | SEPPIA_TREE_GUARD_HISTORY | Set to 1 to pause wide verification after two successive wide passes retain less than half their rows. Four complete, consecutive eight-row copies restore eligibility. Default off. |
+| SEPPIA_TREE_DRAFT_SMALL | Set to 1 for adaptive draft tiers of 32,768, 65,536, 151,552 and full vocabulary. The first two normally contain 65,536 and 98,304 rows. |
+| SEPPIA_TREE_DRAFT_Q4 | Set to 1 to pack a second copy of the static prefix of the first two tiers into signed four-bit weights on startup. This can change the draft, acceptance, and generated text. See the repetition warning below. |
+| SEPPIA_TREE_DRAFT_SPLIT | Set to 1 for 32-way split attention in the five DFlash2 layers, up from eight. This changes the reduction order and uses a larger slice of the existing scratch pool. |
+| SEPPIA_TREE_PROBE_HISTORY | For a match from the response or more than 2,048 tokens back, set to 1 to start with eight rows. With resident experts the same run can progress to 64 rows after 32 fully confirmed rows. With an expert cache those matches stay at eight rows. Recent prompt matches retain the usual policy. |
 | SEPPIA_TREE_PACK_FP8 | Set to 0 to skip the extra packed projection rows, about 1,509 MiB on the tested model. |
 | SEPPIA_TREE_PACK_GDN | Set to 0 to skip the 495 MiB GDN panels. |
 | SEPPIA_TREE_PACK_HC | Set to 0 to skip the 181 MiB hyperconnection panels. |
@@ -30,6 +34,18 @@ Set the two paths to the first GGUF shard and the DFlash2 directory. Use greedy 
 The packs default on in tree modes. Budget them separately from KV and expert residency. They do not change the checkpoint on disk. For a constrained GPU, disable all three first. The engine checks the Qwen4 dimensions and FP8 KV format. Requests outside the supported greedy path use plain generation with a tree_bypass diagnostic. Other model families retain their existing decode paths.
 
 The eight-row FullTree schedule borrows the [projection overlap from upstream](https://github.com/sfumato-ai/seppia/commit/c1b65fb). It overlaps the small GDN beta/alpha projection with QKVZ and convolution when the merged Q5_K and Q8_0 paths share a prepared activation. It also overlaps separate BF16 index GEMVs with the merged QSA projection and query preparation. The two paths reuse existing streams and events and join before the first consumer. The other tree widths, prefill and the off policy keep their original ordering.
+
+### Draft experiments
+
+All four new switches require FullTree and default off. The three draft controls target the Qwen4 DFlash2 geometry with 16 query heads, two KV heads, 128 channels, eight rows and four adaptive tiers. Leave `SEPPIA_DFLASH2_VOCAB` unset. The last 512 rows of each pruned tier track recent out-of-prefix IDs. Misses on more than one sixteenth of the observed window can widen the shortlist. The 32-way split follows [upstream DFlash2](https://github.com/sfumato-ai/seppia/blob/80587d00cd27459cfc9cb71cd83437133e5ad1a9/src/models/common/dflash2_kernels.cu). It applies only to the draft network.
+
+**Q4 is a research control.** In one 64K Django run the model repeated a 5,139-character passage and throughput rose to 580.7 tok/s. That rate is misleading. The prefix follows [upstream's compact shortlist design](https://github.com/sfumato-ai/seppia/blob/80587d00cd27459cfc9cb71cd83437133e5ad1a9/src/models/common/dflash2.cpp) with a separate register top-16 selection and a mapped Q6_K tail. The extra allocation is 107.44 MiB, or 71.44 MiB with the smaller tiers. Each group of 32 shares an FP16 scale. The kernel unpacks signed weights for INT8 tensor-core products with Q8 activations. The adaptive tail and larger tiers use the original Q6_K weights. The target verifier, model file, expert weights and FP8 KV format stay unchanged. Check total board use after enabling the additional allocation.
+
+With a draft control enabled, startup prints the first two tier sizes, attention split count and any extra prefix bytes under `[tree-draft]`. The four launch counters correspond to the tiers in ascending order. History copies skip the draft head. The optional probe counter counts attempts redirected from a wide pass to the direct path. See the [64K controls and measurement instructions](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-shortlist.md).
+
+**Keep these switches off for normal use.** Against guarded FullTree on the same 4,096 upstream IDs at 64K, the revised probe gained 0.6% with resident experts and 1.1% under a 16 GiB ceiling on a modified RTX 4080. It still trailed upstream. A resident live answer repeated 2,081 characters. The probe passed 157/164 HumanEval tasks at both budgets with one changed answer. The Q4 prefix also passed 157, but needed more rounds on both resident 64K replays. Smaller tiers alone passed 157. The 32-way split alone and in combination with smaller tiers scored 155 and failed the gate.
+
+### Runtime behavior
 
 One target graph covers the layer loop and head at each narrow width and attention mode. A history match can invoke a separate wide pass. The host supervises cancellation, history lookup and token delivery. Graph hits alone cannot measure whole-round GPU coverage.
 
