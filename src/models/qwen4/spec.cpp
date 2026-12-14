@@ -19,6 +19,12 @@
 namespace seppia::models::qwen4 {
 namespace {
 
+nn::Sampler decode_sampler(const Sampling& sampling) noexcept {
+    auto params = to_sampling_params(sampling);
+    if (params.top_k == 1) params.temperature = 0.0f;
+    return nn::Sampler{params};
+}
+
 BitmaskBuf bitmask_buf(const State& st) noexcept {
     return {st.host_bitmask_pinned, st.dev_bitmask, st.bitmask_words, st.bitmask_stride_words};
 }
@@ -312,7 +318,7 @@ SpecStats Qwen4Runtime::run_plain_decode(
 
     const kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
                                        state_->head_counters, state_->head_counter_bytes};
-    nn::Sampler sampler{to_sampling_params(sampling)};
+    nn::Sampler sampler = decode_sampler(sampling);
     kernels::head::SamplerRng rng{resolve_seed(sampling.seed), 0ULL};
     LogitModifier modifier;
     modifier.begin(state_->penalty_buf, sampling, prompt_ids, stream_.get());
@@ -450,7 +456,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
     const kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
                                        state_->head_counters, state_->head_counter_bytes};
-    nn::Sampler sampler{to_sampling_params(sampling)};
+    nn::Sampler sampler = decode_sampler(sampling);
     kernels::head::SamplerRng rng{resolve_seed(sampling.seed), 0ULL};
     LogitModifier modifier;
     modifier.begin(state_->penalty_buf, sampling, prompt_ids, stream_.get());
