@@ -1,5 +1,7 @@
 # Qwen4 DFlash2 hybrid experiments
 
+For the later SM89 work on plain DFlash2, see [coding decode and host-backed experts](QWEN4_CODING.md). It uses a 154/164 HumanEval floor. The results below describe the earlier hybrid study, which required 157.
+
 This branch starts at [Seppia main 80587d0](https://github.com/sfumato-ai/seppia/commit/80587d00cd27459cfc9cb71cd83437133e5ad1a9). All switches below are optional. With them unset, the original copy policy, draft packing and expert reduction remain active. No checkpoint conversion is needed. See the [RTX 4080 measurements and reproducible run manifest](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-hybrid.md) before choosing a configuration.
 
 **Keep the switches unset for ordinary use.** All three builds reproduced the 164 upstream hybrid responses with the switches off. Backoff alone preserved the upstream score of 154/164 and improved matched 64K decode by 1–2% in single trials. It repeated a 2,254-character passage in both live 64K trials. No configuration on this branch reached the 157/164 gate achieved by [guarded FullTree](https://github.com/harryzhou2000/seppia/tree/codex/qwen4-geforce).
