@@ -1139,17 +1139,27 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
             DeviceArray<float> terms(idx.size() * k_sh.hidden);
             for (int cut : {0, 3, 7, 8}) {
                 auto hits = idx;
-                for (auto& id : hits) {
-                    if ((id & 7) >= cut) id = -1;
+                auto early = to_bf16(act2);
+                auto late = early;
+                for (std::size_t i = 0; i < hits.size(); ++i) {
+                    if ((hits[i] & 7) >= cut) hits[i] = -1;
+                    auto& poison = hits[i] < 0 ? early : late;
+                    std::fill_n(poison.data() + i * k_sh.inter, k_sh.inter, uint16_t{0x7fc0});
                 }
+                DeviceArray<uint16_t> before(early), after(late);
                 DeviceArray<int32_t> dh(hits);
                 const moe::CachedDown cached{dh.get(), terms.get()};
                 CUDA_CHECK(cudaMemsetAsync(terms.get(), 0xff, terms.bytes(), ctx.stream.get()));
                 CUDA_CHECK(cudaMemsetAsync(dout.get(), 0xff, dout.bytes(), ctx.stream.get()));
-                for (const auto pass : {moe::CachePass::stage, moe::CachePass::merge}) {
-                    moe::down_cached(pass, dact2.get(), m, didx.get(), dwts.get(), ex, cached,
-                                     dout.get(), policy, ctx.stream.get(), k_sh);
+                moe::down_cached(moe::CachePass::stage, before.get(), m, didx.get(), dwts.get(),
+                                 ex, cached, dout.get(), policy, ctx.stream.get(), k_sh);
+                ctx.sync();
+                const auto saved = terms.download();
+                for (std::size_t i = 0; i < saved.size(); ++i) {
+                    SEPPIA_TEST_CHECK(std::isfinite(saved[i]) == (hits[i / k_sh.hidden] >= 0));
                 }
+                moe::down_cached(moe::CachePass::merge, after.get(), m, didx.get(), dwts.get(),
+                                 ex, cached, dout.get(), policy, ctx.stream.get(), k_sh);
                 ctx.sync();
                 const auto merged = dout.download();
                 SEPPIA_TEST_CHECK(std::memcmp(merged.data(), got_out.data(), dout.bytes()) == 0);
