@@ -1296,9 +1296,13 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
 }
 
 constexpr bool can_group_sparse(const GqaPrefill& args) noexcept {
-    return args.compress_ratio >= 1 && args.compress_ratio <= 16 &&
+    return !args.ordered_sparse && args.compress_ratio >= 1 && args.compress_ratio <= 16 &&
            (16 % args.compress_ratio) == 0 && args.top_blocks <= k_qsa_max_top_blocks;
 }
+
+static_assert(can_group_sparse(GqaPrefill{.top_blocks = 512, .compress_ratio = 4}));
+static_assert(!can_group_sparse(
+    GqaPrefill{.top_blocks = 512, .compress_ratio = 4, .ordered_sparse = true}));
 
 template <class Tag, bool RotateQOut = Tag::k_is_seal>
 void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,

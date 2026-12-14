@@ -1513,6 +1513,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             pre.pos_dev = pos_dev;
             pre.kv_len = pos_dev ? 0 : (pos0 + tokens);
             pre.selected_blocks = use_sparse ? sel_blocks.data : nullptr;
+            pre.ordered_sparse = state_->ordered_sparse;
             pre.top_blocks = use_sparse ? top_blocks : 0;
             pre.compress_ratio = idx_ratio;
             pre.budget_tokens = idx_budget;

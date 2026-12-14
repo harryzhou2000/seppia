@@ -271,6 +271,12 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             math::hash_combine(weights_->hash, math::fnv1a64("qwen4.gdn_single_stage.v1"));
         log::info("qwen4: single-stage GDN prefill enabled");
     }
+    state_->ordered_sparse = env::flag("SEPPIA_QWEN4_ORDERED_SPARSE").value_or(false);
+    if (state_->ordered_sparse) {
+        weights_->hash =
+            math::hash_combine(weights_->hash, math::fnv1a64("qwen4.ordered_sparse.v1"));
+        log::info("qwen4: ordered sparse prefill enabled");
+    }
     state_->has_ple = weights_->has_ple_table && model_.ple_layer_idx >= 0 &&
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();

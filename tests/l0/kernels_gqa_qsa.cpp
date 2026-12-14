@@ -762,15 +762,23 @@ void check_sparse_prefill_vs_decode(const GpuContext& gpu, kv::Format fmt, int t
     }
     gpu.sync();
 
-    const auto got_pre = bf16_download(d_out_pre);
     const auto got_dec = bf16_download(d_out_dec);
     const std::vector<double> ref_dec(got_dec.begin(), got_dec.end());
-    const double rel = rel_l2(got_pre, ref_dec);
-    const double cos = cosine(got_pre, ref_dec);
-    std::printf("  %s_%s ctx=%d pos0=%d: pre_vs_dec rel=%.5f cos=%.6f\n", label,
-                std::string(kv::name_of(fmt)).c_str(), total_ctx, pos0, rel, cos);
-    SEPPIA_TEST_CHECK(rel < 1e-2);
-    SEPPIA_TEST_CHECK(cos > 0.9999);
+    const auto check = [&] {
+        const auto got_pre = bf16_download(d_out_pre);
+        const double rel = rel_l2(got_pre, ref_dec);
+        const double cos = cosine(got_pre, ref_dec);
+        std::printf("  %s_%s ctx=%d pos0=%d ordered=%d: pre_vs_dec rel=%.5f cos=%.6f\n", label,
+                    std::string(kv::name_of(fmt)).c_str(), total_ctx, pos0, pre.ordered_sparse, rel,
+                    cos);
+        SEPPIA_TEST_CHECK(rel < 1e-2);
+        SEPPIA_TEST_CHECK(cos > 0.9999);
+    };
+    check();
+    pre.ordered_sparse = true;
+    verify_graph_capture_parity(
+        gpu.stream.get(), [&] { attn::gqa_prefill(pre, gpu.stream.get()); }, d_out_pre, [] {});
+    check();
 }
 
 void test_gqa_seal_long_sparse_unpack(const GpuContext& gpu, kv::Format fmt, int total_ctx,
@@ -2002,6 +2010,7 @@ int main(int argc, char** argv) {
         test_gqa_seal_long_sparse_unpack(gpu, kv::Format::seal4, 17000, 307);
         test_gqa_sparse_prod_budget(gpu, kv::Format::bf16, 8448, 8192, true, 308);
         test_gqa_sparse_prod_budget(gpu, kv::Format::fp8, 8448, 8192, true, 309);
+        test_gqa_sparse_prod_budget(gpu, kv::Format::fp8, 8205, 8192, false, 312);
         test_gqa_sparse_prod_budget(gpu, kv::Format::bf16, 2176, 1920, false, 310);
         test_gqa_sparse_prod_budget(gpu, kv::Format::fp8, 2176, 1920, false, 311);
 

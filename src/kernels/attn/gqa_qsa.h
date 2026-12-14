@@ -270,6 +270,7 @@ struct GqaPrefill {
     GqaShape shape{};
     void* scratch = nullptr;
     std::size_t scratch_bytes = 0;
+    bool ordered_sparse = false;
 };
 static_assert(std::is_trivially_copyable_v<GqaPrefill>);
 static_assert(!std::is_polymorphic_v<GqaPrefill>);
