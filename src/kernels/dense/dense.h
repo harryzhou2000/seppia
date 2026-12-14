@@ -85,6 +85,7 @@ struct SiluQ8Spec {
     float tail_scale = 2.0f;
     int q8_in_slot = 0;
     int q8_out_slot = 1;
+    bool fixed_eight = false;
 };
 static_assert(std::is_trivially_copyable_v<SiluQ8Spec>);
 static_assert(!std::is_polymorphic_v<SiluQ8Spec>);
@@ -117,6 +118,7 @@ struct GatedMixSpec {
     void* tap_out = nullptr;
     std::size_t tap_row_elems = 0;
     std::size_t tap_col_offset = 0;
+    bool fixed_eight = false;
 };
 static_assert(std::is_trivially_copyable_v<GatedMixSpec>);
 static_assert(!std::is_polymorphic_v<GatedMixSpec>);

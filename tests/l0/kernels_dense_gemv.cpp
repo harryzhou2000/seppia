@@ -2064,6 +2064,39 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
             ok &= check_dp4a_parity("s8tc silu_q8 tail", tail_s8.download(), tr_d);
             ok &= check_dp4a_parity("s8tc gated_mix", bf16_download(mix_s8), mr_d);
 
+            if (m == 8) {
+                auto facts = ctx.facts;
+                facts.sms = 76;
+                dense::gemv_silu_q8(dxn.get(), m, cols, w_dn, sspec, false, silu_s8.get(),
+                                    tail_s8.get(), facts, ctx.paths, ctx.stream.get());
+                dense::gemv_gated_mix(silu_s8.get(), dxn.get(), m, 256, w_up, mspec, true,
+                                      mix_s8.get(), facts, ctx.paths, ctx.stream.get());
+                ctx.sync();
+                const auto silu_expected = silu_s8.download();
+                const auto tail_expected = tail_s8.download();
+                const auto mix_expected = mix_s8.download();
+                DeviceArray<uint16_t> taps(static_cast<std::size_t>(m) * 4096);
+                sspec.fixed_eight = true;
+                mspec.fixed_eight = true;
+                mspec.tap_out = taps.get();
+                mspec.tap_row_elems = 4096;
+                mspec.tap_col_offset = 2048;
+                dense::gemv_silu_q8(dxn.get(), m, cols, w_dn, sspec, false, silu_s8.get(),
+                                    tail_s8.get(), facts, ctx.paths, ctx.stream.get());
+                dense::gemv_gated_mix(silu_s8.get(), dxn.get(), m, 256, w_up, mspec, true,
+                                      mix_s8.get(), facts, ctx.paths, ctx.stream.get());
+                ctx.sync();
+                SEPPIA_TEST_CHECK(silu_s8.download() == silu_expected);
+                SEPPIA_TEST_CHECK(tail_s8.download() == tail_expected);
+                SEPPIA_TEST_CHECK(mix_s8.download() == mix_expected);
+                const auto actual = taps.download();
+                for (int i = 0; i < m; ++i) {
+                    const auto first = mix_expected.begin() + i * 2048;
+                    SEPPIA_TEST_CHECK(std::equal(first, first + 2048,
+                                                 actual.begin() + i * 4096 + 2048));
+                }
+            }
+
             if (m == 1) {
                 for (int test_sms : {82, 128, 188}) {
                     gpu::Facts f_sms = ctx.facts;

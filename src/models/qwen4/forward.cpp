@@ -678,6 +678,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
         lo_q8 = true;
         if (!c.is_measuring()) {
             kernels::dense::SiluQ8Spec spec{};
+            spec.fixed_eight = state_->hc_eight;
             spec.silu_rows = hc_lowrank;
             spec.tail_rows = tail_rows;
             spec.pre_scale = 1.0f / static_cast<float>(hc_count);
@@ -724,6 +725,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
     if (use_fused_up) {
         if (!c.is_measuring()) {
             kernels::dense::GatedMixSpec spec{};
+            spec.fixed_eight = state_->hc_eight;
             spec.groups = hc_count;
             spec.group_dim = hidden;
             spec.q8_in_slot = lo_q8_slot;
@@ -1487,7 +1489,15 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         }
     }
 
-    run_linear_bf16(c, lw.qsa.o, attn_out, out);
+    const auto& proj = lw.qsa.o;
+    const bool fixed_out = state_->fixed_eight && tokens == 8 &&
+                           proj.layout == weights::DenseLayout::s8tc_16x32 &&
+                           proj.format == weights::DenseFormat::q8_0 &&
+                           kernels::dense::can_prepare_q8_1(proj, tokens);
+    if (fixed_out && !c.is_measuring()) {
+        kernels::dense::prepare_q8_1(attn_out.data, tokens, proj.cols, false, c.stream);
+    }
+    run_linear_bf16_prepared(c, proj, attn_out, out, fixed_out);
     return out;
 }
 

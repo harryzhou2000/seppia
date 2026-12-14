@@ -892,10 +892,9 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
         acc[bt][3] = 0.0f;
     }
 
-    if constexpr (FixedBlocks > 0) {
+    if constexpr (FixedBlocks > 0 && (Fmt == weights::DenseFormat::q5_k || FixedBlocks == 16)) {
         pdl_wait();
-        constexpr int k_unroll = (Fmt == weights::DenseFormat::q8_0 && FixedBlocks == 64) ? 2 : 1;
-#pragma unroll k_unroll
+#pragma unroll 1
         for (int blk = wid; blk < FixedBlocks; blk += Warps) {
             const auto tile = fetch_raw_tile<Fmt, Evict>(
                 tp + static_cast<std::size_t>(blk) * k_tb, lane, gid, wpol);
@@ -1252,7 +1251,7 @@ s8tc_gemv_64r_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restr
     pdl_trigger();
 }
 
-template <weights::DenseFormat Fmt, int BT, l2::Evict Evict>
+template <weights::DenseFormat Fmt, int BT, l2::Evict Evict, bool HcEight = false>
 __global__ void __launch_bounds__(256)
 s8tc_gated_mix_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
                       const float2* __restrict__ q8_ds, const __nv_bfloat16* __restrict__ xn,
@@ -1260,7 +1259,13 @@ s8tc_gated_mix_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __rest
                       std::size_t tap_row_elems, std::size_t tap_col_offset,
                       int32_t* __restrict__ q8_qs_out, float2* __restrict__ q8_ds_out,
                       int group_dim, int cols, int active_m) {
-    const int m_off = static_cast<int>(blockIdx.y) * (BT * 8);
+    if constexpr (HcEight) {
+        static_assert(BT == 1 && Fmt == weights::DenseFormat::q6_k);
+        group_dim = 2048;
+        cols = 256;
+        active_m = 8;
+    }
+    const int m_off = HcEight ? 0 : static_cast<int>(blockIdx.y) * (BT * 8);
     if (m_off >= active_m) return;
     const int loc_m = min(BT * 8, active_m - m_off);
     const int qblk = static_cast<int>(blockIdx.x);
@@ -1299,6 +1304,8 @@ s8tc_gated_mix_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __rest
     __shared__ float s_acc[4][8][32];
     const int lr0 = wid_dt * 16 + gid;
     const int lr1 = lr0 + 8;
+    const int store_xor = HcEight ? (gth << 3) : 0;
+    const int load_col = HcEight ? (lane ^ ((wid >> 1) << 3)) : lane;
     const int d0 = qblk * 32 + lr0;
     const int d1 = qblk * 32 + lr1;
     const std::size_t hc_dim = static_cast<std::size_t>(group_dim) * 4u;
@@ -1313,22 +1320,24 @@ s8tc_gated_mix_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __rest
             const __nv_bfloat16* nr = xn + static_cast<std::size_t>(m_off + lt0) * hc_dim + grp_off;
             const float sig0 = 1.0f / (1.0f + expf(-round_bf16(acc[bt][0])));
             const float sig2 = 1.0f / (1.0f + expf(-round_bf16(acc[bt][2])));
-            s_acc[wid_s][2 * gth][lr0] = sig0 * __bfloat162float(pdl_ldg_dep_bf16(nr + d0));
-            s_acc[wid_s][2 * gth][lr1] = sig2 * __bfloat162float(pdl_ldg_dep_bf16(nr + d1));
+            auto* group = s_acc[wid_s][2 * gth];
+            group[lr0 ^ store_xor] = sig0 * __bfloat162float(pdl_ldg_dep_bf16(nr + d0));
+            group[lr1 ^ store_xor] = sig2 * __bfloat162float(pdl_ldg_dep_bf16(nr + d1));
         }
         if (lt1 < loc_m) {
             const __nv_bfloat16* nr = xn + static_cast<std::size_t>(m_off + lt1) * hc_dim + grp_off;
             const float sig1 = 1.0f / (1.0f + expf(-round_bf16(acc[bt][1])));
             const float sig3 = 1.0f / (1.0f + expf(-round_bf16(acc[bt][3])));
-            s_acc[wid_s][2 * gth + 1][lr0] = sig1 * __bfloat162float(pdl_ldg_dep_bf16(nr + d0));
-            s_acc[wid_s][2 * gth + 1][lr1] = sig3 * __bfloat162float(pdl_ldg_dep_bf16(nr + d1));
+            auto* group = s_acc[wid_s][2 * gth + 1];
+            group[lr0 ^ store_xor] = sig1 * __bfloat162float(pdl_ldg_dep_bf16(nr + d0));
+            group[lr1 ^ store_xor] = sig3 * __bfloat162float(pdl_ldg_dep_bf16(nr + d1));
         }
         __syncthreads();
 
         const int lt = m_base + wid;
         if (lt < loc_m) {
-            const float mix = (s_acc[0][wid][lane] + s_acc[1][wid][lane]) +
-                              (s_acc[2][wid][lane] + s_acc[3][wid][lane]);
+            const float mix = (s_acc[0][wid][load_col] + s_acc[1][wid][load_col]) +
+                              (s_acc[2][wid][load_col] + s_acc[3][wid][load_col]);
             const uint16_t bf_bits = f32_to_bf16_bits(mix * 0.25f);
             const int gm = m_off + lt;
             const int d = qblk * 32 + lane;
@@ -1463,7 +1472,8 @@ s8tc_gated_mix_m1_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __r
     pdl_trigger();
 }
 
-template <weights::DenseFormat Fmt, bool IsM1, int WarpsPerTile, l2::Evict Evict>
+template <weights::DenseFormat Fmt, bool IsM1, int WarpsPerTile, l2::Evict Evict,
+          bool HcEight = false>
 __global__ void __launch_bounds__(WarpsPerTile * 64)
 s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
                           const float2* __restrict__ q8_ds, float* __restrict__ split_partial,
@@ -1472,10 +1482,18 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
                           float2* __restrict__ q8_ds_out, int rows, int cols, int active_m,
                           int silu_rows, int tail_rows, float pre_scale, float tail_scale) {
     static_assert(WarpsPerTile == 4 || WarpsPerTile == 8);
+    if constexpr (HcEight) {
+        static_assert(!IsM1 && WarpsPerTile == 4 && Fmt == weights::DenseFormat::q8_0);
+        rows = 260;
+        cols = 8192;
+        active_m = 8;
+        silu_rows = 256;
+        tail_rows = 4;
+    }
     constexpr int k_w_shift = (WarpsPerTile == 8) ? 3 : 2;
     const int bx = static_cast<int>(blockIdx.x);
     const int sk = static_cast<int>(blockIdx.y);
-    const int split_k = static_cast<int>(gridDim.y);
+    const int split_k = HcEight ? 8 : static_cast<int>(gridDim.y);
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -1495,7 +1513,19 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
     constexpr std::size_t k_tb = detail::s8tc_tile_bytes_ct<Fmt>();
 
     float acc[1][4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
-    if (row0 < rows && blk_start < blk1) {
+    if constexpr (HcEight) {
+        const auto* tp = w_tiles + static_cast<std::size_t>(tile_idx) * n_blks * k_tb;
+        pdl_wait();
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int blk = blk_start + i * blk_stride;
+            if (blk < blk1) {
+                const auto tile = fetch_raw_tile<Fmt, Evict>(
+                    tp + static_cast<std::size_t>(blk) * k_tb, lane, gid, wpol);
+                mma_raw_tile_step<Fmt, 1>(tile, q8_qs, q8_ds, n_blks, blk, 8, gid, gth, acc);
+            }
+        }
+    } else if (row0 < rows && blk_start < blk1) {
         const uint8_t* tp =
             w_tiles + static_cast<std::size_t>(tile_idx) * static_cast<std::size_t>(n_blks) * k_tb;
         RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
@@ -1574,10 +1604,13 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
 
     __shared__ float sm[2][WarpsPerTile][16][8];
     __shared__ uint32_t s_last;
-    sm[half_tile][sub_w][gid][2 * gth] = acc[0][0];
-    sm[half_tile][sub_w][gid][2 * gth + 1] = acc[0][1];
-    sm[half_tile][sub_w][gid + 8][2 * gth] = acc[0][2];
-    sm[half_tile][sub_w][gid + 8][2 * gth + 1] = acc[0][3];
+    auto column = [](int half, int row, int token) {
+        return HcEight ? (token ^ (half << 2) ^ (row >> 2)) : token;
+    };
+    sm[half_tile][sub_w][gid][column(half_tile, gid, 2 * gth)] = acc[0][0];
+    sm[half_tile][sub_w][gid][column(half_tile, gid, 2 * gth + 1)] = acc[0][1];
+    sm[half_tile][sub_w][gid + 8][column(half_tile, gid + 8, 2 * gth)] = acc[0][2];
+    sm[half_tile][sub_w][gid + 8][column(half_tile, gid + 8, 2 * gth + 1)] = acc[0][3];
     __syncthreads();
 
     if (tid < active_m * 32) {
@@ -1589,11 +1622,13 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
         if (single_tile) {
             if (lr < 16) {
 #pragma unroll
-                for (int w = 0; w < WarpsPerTile; ++w) s += sm[0][w][lr][mi] + sm[1][w][lr][mi];
+                for (int w = 0; w < WarpsPerTile; ++w) {
+                    s += sm[0][w][lr][column(0, lr, mi)] + sm[1][w][lr][column(1, lr, mi)];
+                }
             }
         } else {
 #pragma unroll
-            for (int w = 0; w < WarpsPerTile; ++w) s += sm[ht][w][r16][mi];
+            for (int w = 0; w < WarpsPerTile; ++w) s += sm[ht][w][r16][column(ht, r16, mi)];
         }
         const std::size_t dst_idx =
             (static_cast<std::size_t>(bx * split_k + sk) * static_cast<std::size_t>(active_m) +
@@ -2019,8 +2054,14 @@ void launch_s8tc_gated_mix_fmt(const weights::Dense& w, int m, const int32_t* q8
                                   qs_o, ds_o, spec.group_dim));
         } else if (m <= 8) {
             const dim3 grid(static_cast<unsigned>(n_qblk), 1u);
-            CUDA_CHECK(pdl_launch(s8tc_gated_mix_kernel<Fmt, 1, k_ev>, grid, dim3(256), 0, stream,
-                                  pdl, w_bytes, q8_qs, q8_ds, xn, out_bf16, tap, spec.tap_row_elems,
+            auto fn = s8tc_gated_mix_kernel<Fmt, 1, k_ev>;
+            if constexpr (Fmt == weights::DenseFormat::q6_k) {
+                if (spec.fixed_eight && m == 8 && spec.group_dim == 2048 && w.cols == 256) {
+                    fn = s8tc_gated_mix_kernel<Fmt, 1, k_ev, true>;
+                }
+            }
+            CUDA_CHECK(pdl_launch(fn, grid, dim3(256), 0, stream, pdl, w_bytes,
+                                  q8_qs, q8_ds, xn, out_bf16, tap, spec.tap_row_elems,
                                   spec.tap_col_offset, qs_o, ds_o, spec.group_dim, w.cols, m));
         } else if (m <= 16) {
             const dim3 grid(static_cast<unsigned>(n_qblk), 1u);
@@ -2045,9 +2086,16 @@ void launch_s8tc_silu_q8_cfg(const uint8_t* w_bytes, int rows, int cols, int m, 
                              int32_t* q8_qs_out, float2* q8_ds_out, const SiluQ8Spec& spec,
                              bool use_pdl, bool use_l2, cudaStream_t stream) {
     l2::dispatch_evict(use_l2, [&](auto ev_c) {
+        constexpr auto k_ev = decltype(ev_c)::value;
+        auto fn = s8tc_silu_q8_fused_kernel<Fmt, IsM1, WarpsPerTile, k_ev>;
+        if constexpr (!IsM1 && WarpsPerTile == 4 && Fmt == weights::DenseFormat::q8_0) {
+            if (spec.fixed_eight && m == 8 && rows == 260 && cols == 8192 && grid.y == 8 &&
+                spec.silu_rows == 256 && spec.tail_rows == 4) {
+                fn = s8tc_silu_q8_fused_kernel<Fmt, IsM1, WarpsPerTile, k_ev, true>;
+            }
+        }
         CUDA_CHECK(pdl_launch(
-            s8tc_silu_q8_fused_kernel<Fmt, IsM1, WarpsPerTile, std::decay_t<decltype(ev_c)>::value>,
-            grid, dim3(WarpsPerTile * 64), 0, stream, use_pdl, w_bytes, q8_qs, q8_ds, split_partial,
+            fn, grid, dim3(WarpsPerTile * 64), 0, stream, use_pdl, w_bytes, q8_qs, q8_ds, split_partial,
             split_done, silu_bf16_out, tail_out, q8_qs_out, q8_ds_out, rows, cols, m,
             spec.silu_rows, spec.tail_rows, spec.pre_scale, spec.tail_scale));
     });

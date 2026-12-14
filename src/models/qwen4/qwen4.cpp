@@ -208,6 +208,11 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         SEPPIA_CHECK(cfg_.facts.cc() == 89, "fixed eight-row S8TC requires SM89");
         log::info("qwen4: fixed eight-row S8TC enabled");
     }
+    state_->hc_eight = env::flag("SEPPIA_QWEN4_HC_EIGHT").value_or(false);
+    if (state_->hc_eight) {
+        SEPPIA_CHECK(cfg_.facts.cc() == 89, "fixed eight-row HC requires SM89");
+        log::info("qwen4: fixed eight-row HC enabled");
+    }
     weights_ = load_weights(cfg_, model_, stream_.get());
     state_->split_up = env::str("SEPPIA_QWEN4_MOE_OVERLAP") == "split";
     state_->overlap_down = state_->split_up || env::flag("SEPPIA_QWEN4_MOE_OVERLAP").value_or(false);
