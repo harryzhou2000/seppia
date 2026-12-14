@@ -199,6 +199,7 @@ struct State {
     TreeRank greedy_tree{};
     bool fixed_eight = false;
     bool overlap_down = false;
+    bool split_up = false;
     int max_ctx = 0;
     int mapped_ctx = 0;
     int init_mapped_ctx = 0;

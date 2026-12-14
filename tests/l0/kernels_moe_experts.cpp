@@ -1210,6 +1210,27 @@ bool test_qwen4_cached_kquant(const GpuContext& ctx, Rng& rng, const ExpertMatri
         ctx.sync();
 
         const auto got_out = dout.download();
+        if (m == 8 && w13.fmt == weights::ExpertFormat::iq4_xs) {
+            const auto expected = dact.download();
+            const auto slots_in = dslot.download();
+            DeviceArray<uint16_t> actual(expected.size());
+            for (int cut : {0, 5, 8}) {
+                auto hits = slots_in;
+                auto misses = slots_in;
+                for (std::size_t i = 0; i < slots_in.size(); ++i) {
+                    if (static_cast<int>(i % 8) < cut) misses[i] = -1;
+                    else hits[i] = -1;
+                }
+                DeviceArray<int32_t> dh(hits), dm(misses);
+                CUDA_CHECK(cudaMemsetAsync(actual.get(), 0xff, actual.bytes(), ctx.stream.get()));
+                for (const int32_t* routes : {dh.get(), dm.get()}) {
+                    moe::up(dx.get(), m, routes, cached_ex, actual.get(),
+                            nn::moe_policy(ctx.facts, ctx.paths), ctx.stream.get(), k_sh);
+                }
+                ctx.sync();
+                SEPPIA_TEST_CHECK(actual.download() == expected);
+            }
+        }
         const std::vector<double> ref_act = moe_up_ref(x, idx, w13, split, m, k_sh, true);
         const std::vector<double> ref_out = moe_down_ref(ref_act, idx, wts, w2, m, k_sh);
         const double l2 = rel_l2(got_out, ref_out);
@@ -1994,6 +2015,9 @@ int main() {
                 ok &= test_qwen4_decode_up_down(ctx, rng, q4_w13_q4k, q4_w2_iq4xs,
                                                 weights::GateUpLayout::interleaved, m);
             }
+            Rng cached_rng(20261214);
+            ok &= test_qwen4_cached_kquant(ctx, cached_rng, q4_w13_iq4xs, q4_w2_q4k,
+                                           weights::GateUpLayout::split);
             Rng kq_rng(20261206);
             const ExpertMatrix q4_w13_q5k =
                 make_expert_matrix(kq_rng, 2 * k_q4.inter, k_q4.hidden, weights::ExpertFormat::q5_k, 0.03);

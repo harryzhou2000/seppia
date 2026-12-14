@@ -1519,9 +1519,11 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     nn::Tensor<__nv_bfloat16> up_act{};
     nn::Tensor<float> moe_acc{};
     const kernels::moe::cache::Table& cache = lw.moe.cache;
+    const bool split_up = state_->split_up && cache.is_backed() && tokens > 1;
     if (!is_prefill) {
         top_idx = c.alloc<int32_t>(tokens, shape.top_k);
-        slot_idx = cache.is_backed() ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
+        slot_idx = cache.is_backed() ? c.alloc<int32_t>(tokens * (split_up ? 3 : 1), shape.top_k)
+                                     : top_idx;
         top_wts = c.alloc<float>(tokens, shape.top_k);
         up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
         moe_acc = c.alloc<float>(tokens, hidden);
@@ -1602,6 +1604,11 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 rcall.extra_row_out_bf16 = shared_gate.data;
             }
             const bool overlap_down = state_->overlap_down && cache.active();
+            const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
+            auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
+            const kernels::moe::LaunchPolicy mpol =
+                nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
+            kernels::moe::cache::Partition routes{};
             auto submit_shared = [&]() {
                 if (fork_shared) {
                     state_->fork_event.wait(state_->aux_stream.get());
@@ -1614,18 +1621,27 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 state_->join_event.record(state_->aux_stream.get());
                 state_->join_event.wait(main_stream);
             };
+            auto advance_aux = [&]() {
+                state_->fork_event.record(main_stream);
+                state_->fork_event.wait(state_->aux_stream.get());
+            };
             if (fork_shared) state_->fork_event.record(main_stream);
             kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
             if (cache.active()) {
-                kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
-                                           slot_idx.data, c.stream);
+                const int n = tokens * shape.top_k;
+                if (split_up) routes = {slot_idx.data + n, slot_idx.data + 2 * n};
+                kernels::moe::cache::remap(cache, top_idx.data, n, slot_idx.data, c.stream, routes);
                 if (overlap_down) {
                     auto plane = cache;
                     plane.plane_count = 1;
-                    kernels::moe::cache::fill(plane, cfg_.facts.sms, main_stream);
                     submit_shared();
-                    state_->fork_event.record(main_stream);
-                    state_->fork_event.wait(state_->aux_stream.get());
+                    if (split_up) advance_aux();
+                    kernels::moe::cache::fill(plane, cfg_.facts.sms, main_stream);
+                    if (split_up) {
+                        kernels::moe::up(x_u16, tokens, routes.hits, lw.moe.experts, act_u16,
+                                         mpol, state_->aux_stream.get(), shape);
+                    }
+                    advance_aux();
                     plane.planes[0] = cache.planes[1];
                     kernels::moe::cache::fill(plane, cfg_.facts.sms, main_stream);
                 } else {
@@ -1634,19 +1650,15 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             }
 
             const int32_t* const exec_idx = cache.active() ? slot_idx.data : top_idx.data;
-            const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
             const float* exl3_slots_f32 = nullptr;
-            const kernels::moe::LaunchPolicy mpol =
-                nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
             if (use_exl3_v2) {
                 exl3_slots_f32 = kernels::moe::exl3_up_down_slots(
                     x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, exl3_ws.data,
                     exl3_ws.bytes, mpol, c.stream, shape);
             } else {
-                auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
                 const auto up_stream = overlap_down ? state_->aux_stream.get() : main_stream;
-                kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol, up_stream,
-                                 shape);
+                kernels::moe::up(x_u16, tokens, routes.misses ? routes.misses : exec_idx,
+                                 lw.moe.experts, act_u16, mpol, up_stream, shape);
                 if (overlap_down) join_aux();
 
                 kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,

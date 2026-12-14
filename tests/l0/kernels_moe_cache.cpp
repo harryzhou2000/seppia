@@ -328,12 +328,20 @@ void test_wide_fast_hit_and_miss(bool frequency) {
     std::vector<int32_t> miss_in = hit_in;
     miss_in[63] = 100;
     d_in.upload(miss_in);
-    cache::remap(t, d_in.get(), 64, d_out.get(), ctx.stream.get());
+    DeviceArray<int32_t> d_hits(64), d_misses(64);
+    const cache::Partition partition{d_hits.get(), d_misses.get()};
+    cache::remap(t, d_in.get(), 64, d_out.get(), ctx.stream.get(), partition);
     cache::fill(t, ctx.facts.sms, ctx.stream.get());
     ctx.sync();
     const std::vector<int32_t> out2 = d_out.download();
     const int slot100 = out2[63];
     SEPPIA_TEST_CHECK(slot100 >= 0 && slot100 < k_s);
+    auto expected_hits = hit_in;
+    expected_hits[63] = -1;
+    std::vector<int32_t> expected_misses(64, -1);
+    expected_misses[63] = slot100;
+    SEPPIA_TEST_CHECK(d_hits.download() == expected_hits);
+    SEPPIA_TEST_CHECK(d_misses.download() == expected_misses);
     std::vector<uint8_t> got(k_stride);
     CUDA_CHECK(cudaMemcpy(got.data(), static_cast<const uint8_t*>(pool.data()) + slot100 * k_stride,
                           k_stride, cudaMemcpyDeviceToHost));
