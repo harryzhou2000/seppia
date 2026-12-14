@@ -267,11 +267,12 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();
     if (env::flag("SEPPIA_QWEN4_WIDE_PREFILL").value_or(false)) {
         const int chunk = cfg_.profile.prefill_chunk_tokens;
-        SEPPIA_CHECK((chunk == 4096 || chunk == 8192) && cfg_.facts.cc() == 89 &&
+        SEPPIA_CHECK(chunk > 2048 && chunk <= 8192 + 128 && chunk % 128 == 0 &&
+                         cfg_.facts.cc() == 89 &&
                          state_->kv_fmt == kv::Format::fp8 && state_->has_ple &&
                          weights_->ple_uva_dev_ptr && model_.hidden == 2048 &&
                          model_.experts == 256 && model_.top_k == 8,
-                     "wide prefill needs --prefill-chunk 4096 or 8192, SM89, FP8 KV and UVA PLE");
+                     "wide prefill needs a multiple of 128 in [2176, 8320], SM89, FP8 KV and UVA PLE");
         state_->prefill_limit = chunk;
         weights_->hash = math::hash_combine(weights_->hash, math::fnv1a64("qwen4.prefill.v1"));
         weights_->hash = math::hash_combine(weights_->hash, static_cast<uint64_t>(chunk));
