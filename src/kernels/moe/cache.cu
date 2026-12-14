@@ -222,22 +222,27 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     const int route = (Split && tid < n) ? idx[tid] : 0;
     const bool cached = Split && tid < n && t.expert_slot[route] >= 0;
     const int live = static_cast<int>(t.ctl[3]);
-    if constexpr (Frequency) {
+    if constexpr (Frequency || Split) {
         if (tid < (t.experts + 31) / 32) sh.requested[tid] = 0;
-        if (tid < live) sh.key[tid] = frequency_key(t, tid, clock);
-        __syncthreads();
+    } else {
+        if (tid < t.experts) sh.state[tid] = 0;
+    }
+    if (tid < live) {
+        if constexpr (Frequency) {
+            sh.key[tid] = frequency_key(t, tid, clock);
+        } else {
+            const uint64_t stamp =
+                t.slot_expert[tid] < 0 ? 0ULL : (static_cast<uint64_t>(t.slot_stamp[tid]) + 1ULL);
+            sh.key[tid] = (stamp << 32) | static_cast<uint32_t>(tid);
+        }
+    }
+    __syncthreads();
+    if constexpr (Frequency || Split) {
         for (int i = tid; i < n; i += stride) {
             const int id = idx[i];
             atomicOr(&sh.requested[id >> 5], 1u << (id & 31));
         }
     } else {
-        if (tid < t.experts) sh.state[tid] = 0;
-        if (tid < live) {
-            const uint64_t stamp =
-                t.slot_expert[tid] < 0 ? 0ULL : (static_cast<uint64_t>(t.slot_stamp[tid]) + 1ULL);
-            sh.key[tid] = (stamp << 32) | static_cast<uint32_t>(tid);
-        }
-        __syncthreads();
         for (int i = tid; i < n; i += stride) sh.state[idx[i]] = 1;
     }
     __syncthreads();
@@ -247,9 +252,9 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     int slot = -1;
     if (e < t.experts) {
         slot = t.expert_slot[e];
-        if constexpr (Frequency) {
+        if constexpr (Frequency || Split) {
             want = (sh.requested[e >> 5] & (1u << (e & 31))) != 0;
-            t.frequency[e] = decay(t.frequency[e]) + (want ? 64u : 0u);
+            if constexpr (Frequency) t.frequency[e] = decay(t.frequency[e]) + (want ? 64u : 0u);
         } else {
             want = sh.state[e] != 0;
         }
