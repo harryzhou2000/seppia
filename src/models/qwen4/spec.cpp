@@ -19,9 +19,9 @@
 namespace seppia::models::qwen4 {
 namespace {
 
-nn::Sampler decode_sampler(const Sampling& sampling) noexcept {
+nn::Sampler decode_sampler(const Sampling& sampling, bool greedy_top1) noexcept {
     auto params = to_sampling_params(sampling);
-    if (params.top_k == 1) params.temperature = 0.0f;
+    if (greedy_top1 && params.top_k == 1) params.temperature = 0.0f;
     return nn::Sampler{params};
 }
 
@@ -318,7 +318,7 @@ SpecStats Qwen4Runtime::run_plain_decode(
 
     const kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
                                        state_->head_counters, state_->head_counter_bytes};
-    nn::Sampler sampler = decode_sampler(sampling);
+    nn::Sampler sampler = decode_sampler(sampling, state_->greedy_top1);
     kernels::head::SamplerRng rng{resolve_seed(sampling.seed), 0ULL};
     LogitModifier modifier;
     modifier.begin(state_->penalty_buf, sampling, prompt_ids, stream_.get());
@@ -456,7 +456,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
     const kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
                                        state_->head_counters, state_->head_counter_bytes};
-    nn::Sampler sampler = decode_sampler(sampling);
+    nn::Sampler sampler = decode_sampler(sampling, state_->greedy_top1);
     kernels::head::SamplerRng rng{resolve_seed(sampling.seed), 0ULL};
     LogitModifier modifier;
     modifier.begin(state_->penalty_buf, sampling, prompt_ids, stream_.get());

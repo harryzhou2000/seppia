@@ -203,6 +203,8 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 
     const auto rank = env::str("SEPPIA_QWEN4_TREE_RANK");
     state_->greedy_tree = TreeRank::greedy(rank);
+    state_->greedy_top1 = env::flag("SEPPIA_QWEN4_GREEDY_TOP1").value_or(false);
+    if (state_->greedy_top1) log::info("qwen4: greedy head for top_k=1 enabled");
     state_->fixed_eight = env::flag("SEPPIA_QWEN4_FIXED_EIGHT").value_or(false);
     if (state_->fixed_eight) {
         SEPPIA_CHECK(cfg_.facts.cc() == 89, "fixed eight-row S8TC requires SM89");

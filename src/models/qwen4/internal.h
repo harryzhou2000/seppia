@@ -215,6 +215,7 @@ struct State {
     kv::Format kv_fmt = kv::Format::fp8;
     bool branch_order = false;
     TreeRank greedy_tree{};
+    bool greedy_top1 = false;
     bool fixed_eight = false;
     bool hc_eight = false;
     bool overlap_down = false;
