@@ -193,6 +193,17 @@ struct WideGraphPayload {
     __nv_bfloat16* final_h = nullptr;
 };
 
+struct TreeInput {
+    int64_t pos[2];
+    int32_t prev[k_max_ple_ngram];
+};
+
+struct TreeIO {
+    TreeInput* input = nullptr;
+    kernels::head::AcceptResult* accept = nullptr;
+    int32_t* emitted = nullptr;
+};
+
 struct State {
     kv::Format kv_fmt = kv::Format::fp8;
     bool branch_order = false;
@@ -339,6 +350,7 @@ struct State {
     } ple_pretouch;
 
     cuda::PinnedHost io_pinned;
+    TreeIO tree_io{};
     int32_t* host_tokens_pinned = nullptr;
     int64_t* host_pos_pinned = nullptr;
     int32_t* host_ple_prev_ring = nullptr;
@@ -503,7 +515,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void shrink_kv_mapped(int target_tokens);
     void stage_ple_async(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens);
     void stage_ple_from_history(std::span<const int32_t> tokens);
-    void upload_ple_prev_from_history();
+    void upload_ple_prev_from_history(TreeInput* packet = nullptr);
     void pretouch_ple_async(std::span<const int32_t> tokens,
                             std::span<const int32_t> prev_tokens);
     void stage_embed_if_host(std::span<const int32_t> tokens);

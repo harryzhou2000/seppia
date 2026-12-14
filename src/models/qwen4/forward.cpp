@@ -1955,7 +1955,9 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
             state_->ple_ready_event.wait(stream_.get());
         }
     } else if (ple_uva) {
-        upload_ple_prev_from_history();
+        upload_ple_prev_from_history(head_mode == HeadMode::pruned_argmax
+                                         ? state_->tree_io.input
+                                         : nullptr);
     }
 
     const bool use_graph = allow_graph && graphs_enabled_;
@@ -2009,12 +2011,17 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
     return state_->dev_logits;
 }
 
-void Qwen4Runtime::upload_ple_prev_from_history() {
+void Qwen4Runtime::upload_ple_prev_from_history(TreeInput* packet) {
     const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
     if (n_prev <= 0) return;
-    const int slot = state_->ple_prev_ring_slot;
-    state_->ple_prev_ring_slot = (slot + 1) & 63;
-    int32_t* host_prev = state_->host_ple_prev_ring + static_cast<std::size_t>(slot) * k_max_ple_ngram;
+    int32_t* host_prev = nullptr;
+    if (packet != nullptr) {
+        host_prev = packet->prev;
+    } else {
+        const int slot = state_->ple_prev_ring_slot;
+        state_->ple_prev_ring_slot = (slot + 1) & 63;
+        host_prev = state_->host_ple_prev_ring + static_cast<std::size_t>(slot) * k_max_ple_ngram;
+    }
     const int hist_len = static_cast<int>(state_->token_history.size());
     for (int i = 0; i < n_prev; ++i) {
         const int h_idx = hist_len - (n_prev - i);
@@ -2022,9 +2029,14 @@ void Qwen4Runtime::upload_ple_prev_from_history() {
                            ? state_->token_history[static_cast<std::size_t>(h_idx)]
                            : -1;
     }
-    CUDA_CHECK(cudaMemcpyAsync(state_->dev_ple_prev, host_prev,
-                               static_cast<std::size_t>(n_prev) * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream_.get()));
+    if (packet != nullptr) {
+        CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, packet, sizeof(TreeInput),
+                                   cudaMemcpyHostToDevice, stream_.get()));
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(state_->dev_ple_prev, host_prev,
+                                   static_cast<std::size_t>(n_prev) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream_.get()));
+    }
 }
 
 void Qwen4Runtime::stage_ple_from_history(std::span<const int32_t> tokens) {

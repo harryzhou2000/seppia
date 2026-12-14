@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -346,6 +347,13 @@ void Qwen4Runtime::bind_drafter(draft::Drafter* drafter) {
 }
 
 void Qwen4Runtime::allocate_state(int ctx_tokens) {
+    const auto tree_io = env::str("SEPPIA_QWEN4_TREE_IO");
+    const bool packed = tree_io == "packed";
+    SEPPIA_CHECK(tree_io.empty() || tree_io == "direct" || packed,
+                 "invalid SEPPIA_QWEN4_TREE_IO (expected direct or packed)");
+    SEPPIA_CHECK(!packed || (state_->has_ple && weights_->ple_uva_dev_ptr != nullptr &&
+                             weights_->ple_table.params().ngram_size > 1),
+                 "packed tree input requires GPU-accessible PLE history");
     SEPPIA_CHECK(ctx_tokens >= 16, "qwen4: ctx_tokens must be >= 16");
     state_->max_ctx = ctx_tokens;
     const int ratio =
@@ -691,9 +699,11 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
 
         Bump b = Bump::measure();
         const std::size_t o_tok = model::bump_offset(b, k_max_decode_m * sizeof(int32_t), k_align_bytes);
-        const std::size_t o_pos = model::bump_offset(b, 2 * sizeof(int64_t), k_align_bytes);
+        const std::size_t o_pos = model::bump_offset(
+            b, packed ? sizeof(TreeInput) : 2 * sizeof(int64_t), k_align_bytes);
         const std::size_t o_ple_prev =
-            model::bump_offset(b, k_max_ple_ngram * sizeof(int32_t), k_align_bytes);
+            packed ? o_pos + offsetof(TreeInput, prev)
+                   : model::bump_offset(b, k_max_ple_ngram * sizeof(int32_t), k_align_bytes);
         const std::size_t o_emb =
             model::bump_offset(b, static_cast<std::size_t>(k_max_decode_m) * model_.hidden * 2, k_align_bytes);
         const std::size_t o_hc =
@@ -815,11 +825,14 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             perf::state().note("unpinned_host", "qwen4: decode IO buffer fell back to pageable");
         }
         state_->io_pinned = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(io_bytes);
+        constexpr std::size_t k_accept_offset = 192;
+        constexpr std::size_t k_emitted_offset = 384;
         std::byte* p = state_->io_pinned.data();
         state_->host_tokens_pinned = reinterpret_cast<int32_t*>(p);
         state_->host_pos_pinned = reinterpret_cast<int64_t*>(p + 64);
         state_->host_out_token_pinned = reinterpret_cast<int32_t*>(p + 128);
-        state_->host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(p + 192);
+        state_->host_accept_pinned =
+            reinterpret_cast<kernels::head::AcceptResult*>(p + k_accept_offset);
         state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
         constexpr std::size_t k_wide_slot_bytes =
             static_cast<std::size_t>(draft::k_suffix_wide_max_tokens + 1) * sizeof(int32_t);
@@ -829,7 +842,22 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         static_assert(512 + 2 * k_wide_slot_bytes <= k_ple_prev_ring_off);
         static_assert(k_ple_prev_ring_off + k_ple_prev_ring_bytes <= 4096);
         state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
-        state_->host_emitted_pinned = reinterpret_cast<int32_t*>(p + 384);
+        state_->host_emitted_pinned = reinterpret_cast<int32_t*>(p + k_emitted_offset);
+        state_->tree_io = {};
+        if (!tree_io.empty()) {
+            auto* mapped = static_cast<std::byte*>(state_->io_pinned.device_ptr());
+            SEPPIA_CHECK(mapped != nullptr, "direct tree results require mapped pinned memory");
+            auto& io = state_->tree_io;
+            io.accept = reinterpret_cast<kernels::head::AcceptResult*>(mapped + k_accept_offset);
+            io.emitted = reinterpret_cast<int32_t*>(mapped + k_emitted_offset);
+            if (packed) {
+                static_assert(sizeof(TreeInput) <= 64);
+                io.input = reinterpret_cast<TreeInput*>(p + 64);
+                *io.input = {};
+                state_->host_pos_pinned = io.input->pos;
+            }
+            log::info("qwen4: greedy tree I/O=" + tree_io);
+        }
         state_->host_commit_count_pinned = reinterpret_cast<int32_t*>(p + 448);
         state_->host_wide_tokens_pinned[0] = reinterpret_cast<int32_t*>(p + 512);
         state_->host_wide_tokens_pinned[1] = reinterpret_cast<int32_t*>(p + 512 + k_wide_slot_bytes);
