@@ -328,6 +328,64 @@ void populate_byte_ids(std::array<std::int32_t, 256>& byte_ids, const StringIdMa
     }
 }
 
+constexpr std::int32_t k_max_tiktoken_id = 16 * 1024 * 1024;
+
+std::int32_t parse_nonneg_id(std::string_view src, const char* err) {
+    if (src.empty()) throw std::invalid_argument(err);
+    std::int64_t v = 0;
+    for (char ch : src) {
+        if (ch < '0' || ch > '9') throw std::invalid_argument(err);
+        v = v * 10 + (ch - '0');
+        if (v > k_max_tiktoken_id) throw std::invalid_argument(err);
+    }
+    return static_cast<std::int32_t>(v);
+}
+
+std::string decode_base64_bytes(std::string_view src) {
+    if (src.empty() || (src.size() & 3u) == 1u) {
+        throw std::invalid_argument("tiktoken.model: invalid base64 token");
+    }
+    auto val = [](unsigned char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    std::string out;
+    out.reserve((src.size() * 3u) / 4u);
+    std::uint32_t buf = 0;
+    int bits = 0;
+    int pad_count = 0;
+    for (unsigned char ch : src) {
+        if (ch == '=') {
+            if (++pad_count > 2) throw std::invalid_argument("tiktoken.model: invalid base64 token");
+            continue;
+        }
+        const int v = val(ch);
+        if (v < 0 || pad_count > 0) throw std::invalid_argument("tiktoken.model: invalid base64 token");
+        buf = (buf << 6) | static_cast<std::uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<char>((buf >> bits) & 0xFFu));
+        }
+    }
+    if (out.empty()) throw std::invalid_argument("tiktoken.model: empty base64 token");
+    return out;
+}
+
+std::string extract_config_token(const Json& cfg, const char* key) {
+    if (!cfg.is_object() || !cfg.contains(key)) return {};
+    const Json& v = cfg[key];
+    if (v.is_string()) return v.get<std::string>();
+    if (v.is_object() && v.contains("content") && v["content"].is_string()) {
+        return v["content"].get<std::string>();
+    }
+    return {};
+}
+
 }
 
 void BpeMergeTable::reset(std::size_t rule_count) {
@@ -363,7 +421,125 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
         const gguf::File file(model_path);
         return from_gguf(file);
     }
-    return from_json(os::read_text(model_path / "tokenizer.json"));
+    const auto tok_json = model_path / "tokenizer.json";
+    if (std::filesystem::is_regular_file(tok_json)) {
+        return from_json(os::read_text(tok_json));
+    }
+    const auto tiktoken_path = model_path / "tiktoken.model";
+    if (std::filesystem::is_regular_file(tiktoken_path)) {
+        const auto cfg_path = model_path / "tokenizer_config.json";
+        const std::string cfg =
+            std::filesystem::is_regular_file(cfg_path) ? os::read_text(cfg_path) : std::string{};
+        return from_tiktoken(os::read_text(tiktoken_path), cfg);
+    }
+    return from_json(os::read_text(tok_json));
+}
+
+Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,
+                                   std::string_view tokenizer_config_json) {
+    Tokenizer tok;
+    tok.rank_bpe_ = true;
+    tok.split_rule_ = SplitRule::qwen2;
+
+    std::vector<std::pair<std::int32_t, std::string>> base_entries;
+    base_entries.reserve(std::min<std::size_t>(tiktoken_model.size() / 6u + 1u, 262144u));
+    std::int32_t max_id = -1;
+    for (std::size_t pos = 0; pos < tiktoken_model.size();) {
+        std::size_t end = tiktoken_model.find('\n', pos);
+        if (end == std::string_view::npos) end = tiktoken_model.size();
+        std::string_view line = tiktoken_model.substr(pos, end - pos);
+        pos = (end < tiktoken_model.size()) ? end + 1 : end;
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.empty()) continue;
+        const std::size_t sp = line.find(' ');
+        if (sp == std::string_view::npos || sp == 0 || sp + 1 >= line.size()) {
+            throw std::invalid_argument("tiktoken.model: malformed line");
+        }
+        const std::int32_t rank = parse_nonneg_id(line.substr(sp + 1), "tiktoken.model: invalid rank");
+        base_entries.emplace_back(rank, decode_base64_bytes(line.substr(0, sp)));
+        max_id = std::max(max_id, rank);
+    }
+    if (base_entries.empty()) throw std::invalid_argument("tiktoken.model: empty vocabulary");
+
+    Json cfg;
+    std::vector<AddedToken> parsed_added;
+    if (!tokenizer_config_json.empty()) {
+        cfg = Json::parse(tokenizer_config_json);
+        if (cfg.is_object()) {
+            if (cfg.contains("pretokenize_regex") && cfg["pretokenize_regex"].is_string()) {
+                const std::string& regex = cfg["pretokenize_regex"].get_ref<const std::string&>();
+                if (regex == k_o200k_split_pattern) {
+                    tok.split_rule_ = SplitRule::gpt4_o200k;
+                } else if (regex == k_qwen2_split_pattern) {
+                    tok.split_rule_ = SplitRule::qwen2;
+                }
+            }
+            if (cfg.contains("added_tokens_decoder") && cfg["added_tokens_decoder"].is_object()) {
+                for (const auto& item : cfg["added_tokens_decoder"].items()) {
+                    const Json& a = item.value();
+                    AddedToken t;
+                    t.id = parse_nonneg_id(item.key(), "tokenizer_config.json: invalid added token id");
+                    t.content = a.at("content").get<std::string>();
+                    t.special = a.contains("special") && a["special"].is_boolean() &&
+                                a["special"].get<bool>();
+                    if (t.content.empty()) continue;
+                    max_id = std::max(max_id, t.id);
+                    parsed_added.push_back(std::move(t));
+                }
+            }
+        }
+    }
+
+    const auto size = static_cast<std::size_t>(max_id + 1);
+    tok.token_bytes_.assign(size, {});
+    tok.special_.assign(size, false);
+    tok.added_.assign(size, false);
+    std::vector<bool> present(size, false);
+    tok.vocab_by_bytes_.reserve(base_entries.size());
+    std::array<bool, 256> seen_byte{};
+
+    for (auto& [rank, bytes] : base_entries) {
+        const auto idx = static_cast<std::size_t>(rank);
+        if (present[idx]) throw std::invalid_argument("tiktoken.model: duplicate rank");
+        present[idx] = true;
+        if (bytes.size() == 1) {
+            const auto b = static_cast<unsigned char>(bytes[0]);
+            tok.byte_ids_[b] = rank;
+            seen_byte[b] = true;
+        }
+        if (!tok.vocab_by_bytes_.emplace(bytes, rank).second) {
+            throw std::invalid_argument("tiktoken.model: duplicate token bytes");
+        }
+        tok.token_bytes_[idx] = std::move(bytes);
+    }
+    for (int b = 0; b < 256; ++b) {
+        if (!seen_byte[static_cast<std::size_t>(b)]) {
+            throw std::invalid_argument("tiktoken.model: byte token missing");
+        }
+    }
+
+    for (AddedToken& t : parsed_added) {
+        const auto idx = static_cast<std::size_t>(t.id);
+        if (present[idx]) throw std::invalid_argument("tokenizer_config.json: added token overlaps vocabulary");
+        present[idx] = true;
+        tok.token_bytes_[idx] = t.content;
+        tok.special_[idx] = t.special;
+        tok.added_[idx] = true;
+        tok.added_by_content_.emplace(t.content, t.id);
+        tok.max_added_bytes_ = std::max(tok.max_added_bytes_, t.content.size());
+        tok.added_tokens_.push_back(std::move(t));
+    }
+    tok.finalize_added_candidates();
+
+    if (cfg.is_object()) {
+        if (const std::string bos = extract_config_token(cfg, "bos_token"); !bos.empty()) {
+            tok.bos_id_ = tok.token_id(bos);
+        }
+        if (const std::string eos = extract_config_token(cfg, "eos_token"); !eos.empty()) {
+            tok.eos_id_ = tok.token_id(eos);
+        }
+    }
+    return tok;
 }
 
 Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
@@ -546,14 +722,34 @@ void Tokenizer::encode_piece(std::string_view piece, std::vector<int32_t>& ids) 
                            .next = i + 1 == piece.size() ? -1 : static_cast<std::int32_t>(i + 1)};
     }
     std::priority_queue<BpeCandidate, std::vector<BpeCandidate>, LaterBpeCandidate> queue;
+    std::string merged;
     const auto push_candidate = [&](std::int32_t left) {
         if (left < 0 || !nodes[static_cast<std::size_t>(left)].live) return;
         const std::int32_t right = nodes[static_cast<std::size_t>(left)].next;
         if (right < 0) return;
-        const auto* rule = merges_.find(
-            pair_key(nodes[static_cast<std::size_t>(left)].symbol, nodes[static_cast<std::size_t>(right)].symbol));
-        if (rule == nullptr) return;
-        queue.push(BpeCandidate{rule->rank, left, right, rule->result, nodes[static_cast<std::size_t>(left)].generation,
+        const std::int32_t ls = nodes[static_cast<std::size_t>(left)].symbol;
+        const std::int32_t rs = nodes[static_cast<std::size_t>(right)].symbol;
+        std::int32_t rank = -1;
+        std::int32_t result = -1;
+        if (rank_bpe_) {
+            const std::string& lb = token_bytes_[static_cast<std::size_t>(ls)];
+            const std::string& rb = token_bytes_[static_cast<std::size_t>(rs)];
+            merged.clear();
+            merged.reserve(lb.size() + rb.size());
+            merged.append(lb);
+            merged.append(rb);
+            const auto it = vocab_by_bytes_.find(std::string_view(merged));
+            if (it == vocab_by_bytes_.end()) return;
+            rank = it->second;
+            result = it->second;
+        } else {
+            const auto* rule = merges_.find(pair_key(ls, rs));
+            if (rule == nullptr) return;
+            rank = rule->rank;
+            result = rule->result;
+        }
+        queue.push(BpeCandidate{rank, left, right, result,
+                                nodes[static_cast<std::size_t>(left)].generation,
                                 nodes[static_cast<std::size_t>(right)].generation});
     };
     for (std::size_t i = 0; i + 1 < nodes.size(); ++i) push_candidate(static_cast<std::int32_t>(i));
