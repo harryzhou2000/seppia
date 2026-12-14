@@ -32,7 +32,7 @@ struct Fixture {
     cuda::DeviceBuffer table_mem;
     cache::Table t{};
 
-    Fixture() {
+    explicit Fixture(bool frequency = false) {
         auto w = cuda::try_map(k_experts * k_stride);
         auto f = cuda::try_map(k_experts * k_factor_stride);
         SEPPIA_TEST_CHECK(w.has_value() && f.has_value());
@@ -46,8 +46,8 @@ struct Fixture {
         }
         pool_w = cuda::DeviceBuffer(k_slots * k_stride);
         pool_f = cuda::DeviceBuffer(k_slots * 16);
-        table_mem = cuda::DeviceBuffer(cache::bytes(k_experts, k_slots));
-        t = cache::bind(table_mem.data(), k_experts, k_slots);
+        table_mem = cuda::DeviceBuffer(cache::bytes(k_experts, k_slots, frequency));
+        t = cache::bind(table_mem.data(), k_experts, k_slots, frequency);
         t.planes[0] = cache::Plane{static_cast<const std::byte*>(host_w.device_ptr()),
                                    static_cast<std::byte*>(pool_w.data()), k_stride};
         t.planes[1] = cache::Plane{static_cast<const std::byte*>(host_f.device_ptr()),
@@ -263,7 +263,35 @@ void test_resize_shrink_and_regrow(Fixture& fx) {
     SEPPIA_TEST_EQ(es_regrow[6], 3);
 }
 
-void test_wide_fast_hit_and_miss() {
+void test_frequency() {
+    Fixture fx(true);
+    for (int i = 0; i < 6; ++i) (void)fx.remap({0, 0, 0, 0});
+    SEPPIA_TEST_EQ(fx.stats().hits, 6ULL);
+    uint32_t f = 0;
+    CUDA_CHECK(cudaMemcpy(&f, fx.t.frequency, sizeof(f), cudaMemcpyDeviceToHost));
+    SEPPIA_TEST_EQ(f, 375u);
+    (void)fx.remap({1, 2, 3});
+    const auto miss = fx.remap({4});
+    SEPPIA_TEST_EQ(miss[0], 1);
+    fx.expect_slot_holds(0, 0);
+    fx.expect_slot_holds(1, 4);
+    const auto mixed = fx.remap({2, 4, 7, 8});
+    SEPPIA_TEST_CHECK(mixed == (std::vector<int32_t>{2, 1, 3, 0}));
+    fx.expect_slot_holds(3, 7);
+    fx.expect_slot_holds(0, 8);
+    cache::resize(fx.t, 2, fx.ctx.stream.get());
+    cache::resize(fx.t, 4, fx.ctx.stream.get());
+    const auto grown = fx.remap({9, 10});
+    SEPPIA_TEST_CHECK(grown == (std::vector<int32_t>{2, 3}));
+    fx.expect_slot_holds(2, 9);
+    fx.expect_slot_holds(3, 10);
+    cache::seed(fx.t, fx.ctx.stream.get());
+    fx.ctx.sync();
+    CUDA_CHECK(cudaMemcpy(&f, fx.t.frequency, sizeof(f), cudaMemcpyDeviceToHost));
+    SEPPIA_TEST_EQ(f, 0u);
+}
+
+void test_wide_fast_hit_and_miss(bool frequency) {
     constexpr int k_e = 128;
     constexpr int k_s = 64;
     GpuContext ctx;
@@ -274,8 +302,8 @@ void test_wide_fast_hit_and_miss() {
         for (std::size_t b = 0; b < k_stride; ++b) hp[e * k_stride + b] = pattern(e, b);
     }
     cuda::DeviceBuffer pool(k_s * k_stride);
-    cuda::DeviceBuffer tbl(cache::bytes(k_e, k_s));
-    cache::Table t = cache::bind(tbl.data(), k_e, k_s);
+    cuda::DeviceBuffer tbl(cache::bytes(k_e, k_s, frequency));
+    cache::Table t = cache::bind(tbl.data(), k_e, k_s, frequency);
     t.planes[0] = cache::Plane{static_cast<const std::byte*>(hw->device_ptr()),
                                static_cast<std::byte*>(pool.data()), k_stride};
     t.plane_count = 1;
@@ -325,6 +353,8 @@ int main() {
         test_active_set_pinning(fx);
         test_split_tiles_preserves_cache(fx);
         test_resize_shrink_and_regrow(fx);
-        test_wide_fast_hit_and_miss();
+        test_frequency();
+        test_wide_fast_hit_and_miss(false);
+        test_wide_fast_hit_and_miss(true);
     });
 }

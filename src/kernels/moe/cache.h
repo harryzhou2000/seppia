@@ -33,6 +33,7 @@ struct Table {
     int32_t* expert_slot = nullptr;
     int32_t* slot_expert = nullptr;
     uint32_t* slot_stamp = nullptr;
+    uint32_t* frequency = nullptr;
     int32_t* job_slot = nullptr;
     int32_t* job_expert = nullptr;
     uint32_t* ctl = nullptr;
@@ -52,8 +53,8 @@ struct Table {
 static_assert(std::is_trivially_copyable_v<Table>);
 static_assert(std::is_trivially_copyable_v<StagePlanes>);
 
-std::size_t bytes(int experts, int slots) noexcept;
-Table bind(void* base, int experts, int slots);
+std::size_t bytes(int experts, int slots, bool frequency = false) noexcept;
+Table bind(void* base, int experts, int slots, bool frequency = false);
 void seed(const Table& t, cudaStream_t stream);
 void resize(Table& t, int live_slots, cudaStream_t stream);
 void remap(const Table& t, const int32_t* idx, int n, int32_t* out, cudaStream_t stream);

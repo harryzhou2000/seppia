@@ -2251,7 +2251,7 @@ std::size_t pinned_bytes(const std::vector<cuda::PinnedHost>& pool, const void* 
 constexpr std::size_t k_vmm_plane_min_bytes = std::size_t{2} << 20;
 
 std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, int floor_slots,
-                        Stream stream) {
+                        bool frequency, Stream stream) {
     namespace cache = kernels::moe::cache;
     weights::Expert& ex = lw.moe.experts;
     if (ex.w13_format == weights::ExpertFormat::exl3 ||
@@ -2273,8 +2273,8 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
     for (std::size_t i = 0; i < src.size(); ++i) {
         if (src[i] != nullptr && (total[i] == 0 || total[i] % e != 0)) return 0;
     }
-    std::size_t vram = cache::bytes(experts, slots);
-    cache::Table t = cache::bind(w.heap.alloc(vram, 256), experts, slots);
+    std::size_t vram = cache::bytes(experts, slots, frequency);
+    cache::Table t = cache::bind(w.heap.alloc(vram, 256), experts, slots, frequency);
     std::array<void*, cache::k_max_planes> dst{};
     std::size_t layer_slot_bytes = 0;
     const int floor_clamped = std::min(floor_slots, slots);
@@ -2317,6 +2317,7 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
 
 void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Stream stream) {
     const moe_host::Plan& plan = residency.plan;
+    const bool frequency = env::flag("SEPPIA_QWEN4_MOE_FREQUENCY").value_or(false);
     std::size_t vram = 0;
     int cached = 0;
     int slots = 0;
@@ -2325,7 +2326,8 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
         if (!plan.is_cached(static_cast<int>(il)) && !residency.elastic_full) continue;
         const int layer_slots = residency.elastic_full ? experts : plan.slots[il];
         const std::size_t b =
-            cache_layer(w, w.layers[il], experts, layer_slots, residency.floor_slots, stream);
+            cache_layer(w, w.layers[il], experts, layer_slots, residency.floor_slots, frequency,
+                        stream);
         if (b == 0) {
             perf::state().note("moe_cache", "unsupported expert layout: layer stays zero-copy");
             continue;
@@ -2336,6 +2338,7 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
     }
     cuda::sync_setup(stream);
     if (cached == 0) return;
+    if (frequency) log::info("qwen4: frequency-aware expert eviction enabled");
     w.moe_cache_max_slots = slots;
     w.moe_cache_live_slots = slots;
     w.moe_cache_floor_slots = std::min(residency.floor_slots, slots);
