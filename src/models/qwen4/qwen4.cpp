@@ -103,20 +103,16 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
     target_slots = std::clamp(target_slots, moe_cache_floor_slots, moe_cache_max_slots);
     if (target_slots == moe_cache_live_slots) return false;
 
-    auto any_active = [&]() noexcept {
-        for (const LayerWeights& lw : layers) {
-            if (lw.moe.cache.active()) return true;
-        }
-        return false;
-    };
-    const bool was_active = any_active();
+    bool changed_path = false;
     auto resize_layers = [&]() {
         const int drop = moe_cache_max_slots - target_slots;
         for (LayerWeights& lw : layers) {
             auto& cache = lw.moe.cache;
             if (!cache.is_backed()) continue;
             const int live = bounded_growth ? cache.slots - drop : target_slots;
+            const bool active = cache.active();
             kernels::moe::cache::resize(cache, live, stream);
+            changed_path |= active != cache.active();
         }
     };
 
@@ -144,7 +140,7 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
         resize_layers();
         moe_cache_live_slots = target_slots;
     }
-    return was_active != any_active();
+    return changed_path;
 }
 
 void register_family() { register_factory(ArchFamily::qwen4, &make_runtime); }
@@ -1152,6 +1148,11 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
                       heap_grow_delta(state_->qsa_pool_heaps[fi], b.pool);
         if (b.aux > 0) need_bytes += heap_grow_delta(state_->kv_aux_heaps[fi], b.aux);
     }
+    auto reclaim = [&](int slots) {
+        if (weights_->set_moe_cache_slots(slots, stream_.get())) graphs_.clear();
+        SEPPIA_CHECK(weights_->moe_cache_live_slots == slots, "cannot reclaim expert pages");
+        wide_graphs_.clear();
+    };
     if (!is_initial && state_->cache_budget.limit && need_bytes > 0) {
         for (;;) {
             const auto mapped = mapped_cache_bytes();
@@ -1161,8 +1162,7 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
                                                       weights_->moe_cache_slot_bytes, mapped,
                                                       need_bytes);
             SEPPIA_CHECK(next < live, "KV growth cannot fit at the minimum expert cache size");
-            weights_->set_moe_cache_slots(next, stream_.get());
-            SEPPIA_CHECK(weights_->moe_cache_live_slots == next, "cannot reclaim expert pages");
+            reclaim(next);
         }
     }
     if (!is_initial && need_bytes > 0 && weights_->moe_cache_slot_bytes > 0 &&
@@ -1177,10 +1177,7 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
                 1, static_cast<int>(math::ceil_div(deficit, weights_->moe_cache_slot_bytes)));
             const int next_slots = std::max(weights_->moe_cache_floor_slots,
                                             weights_->moe_cache_live_slots - drop);
-            if (weights_->set_moe_cache_slots(next_slots, stream_.get())) {
-                graphs_.clear();
-                wide_graphs_.clear();
-            }
+            reclaim(next_slots);
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         }
     }
