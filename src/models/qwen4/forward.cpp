@@ -170,7 +170,7 @@ nn::LmHead Qwen4Runtime::make_lm_head() const noexcept {
 }
 
 int Qwen4Runtime::prefill_chunk_cap() const noexcept {
-    int cap = std::max(1, std::min(cfg_.profile.prefill_chunk_tokens, 2048));
+    int cap = std::clamp(cfg_.profile.prefill_chunk_tokens, 1, state_->prefill_limit);
     if (state_->has_ple && state_->ple_max_stage_tokens > 0) {
         cap = std::min(cap, state_->ple_max_stage_tokens);
     }

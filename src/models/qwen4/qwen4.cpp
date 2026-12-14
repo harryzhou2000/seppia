@@ -265,6 +265,17 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->has_ple = weights_->has_ple_table && model_.ple_layer_idx >= 0 &&
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();
+    if (env::flag("SEPPIA_QWEN4_WIDE_PREFILL").value_or(false)) {
+        const int chunk = cfg_.profile.prefill_chunk_tokens;
+        SEPPIA_CHECK((chunk == 4096 || chunk == 8192) && cfg_.facts.cc() == 89 &&
+                         state_->kv_fmt == kv::Format::fp8 && state_->has_ple &&
+                         weights_->ple_uva_dev_ptr && model_.hidden == 2048 &&
+                         model_.experts == 256 && model_.top_k == 8,
+                     "wide prefill needs --prefill-chunk 4096 or 8192, SM89, FP8 KV and UVA PLE");
+        state_->prefill_limit = chunk;
+        weights_->hash = math::hash_combine(weights_->hash, math::fnv1a64("qwen4.prefill.v1"));
+        weights_->hash = math::hash_combine(weights_->hash, static_cast<uint64_t>(chunk));
+    }
 
     if (!cfg_.vision_disabled) {
         std::optional<std::filesystem::path> vpath = cfg_.vision_path;
@@ -1038,6 +1049,12 @@ void Qwen4Runtime::allocate_scratch() {
         peak_prefill = std::max(peak_prefill, measure_wide(wide_max));
     }
     state_->prefill_scratch.resize(std::max(peak_prefill, std::size_t{4096}));
+    if (chunk_cap > 2048) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "qwen4: wide prefill chunk=%d scratch=%zu",
+                      chunk_cap, state_->prefill_scratch.capacity_bytes());
+        log::info(msg);
+    }
 }
 
 std::size_t Qwen4Runtime::mapped_kv_bytes() const noexcept {
