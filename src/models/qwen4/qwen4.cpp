@@ -201,7 +201,14 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     verify_widths_ = {1, 2, 3, 4, 5, 6, 7, 8};
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
+    const auto rank = env::str("SEPPIA_QWEN4_TREE_RANK");
+    state_->greedy_tree = TreeRank::greedy(rank);
     weights_ = load_weights(cfg_, model_, stream_.get());
+    if (!rank.empty()) {
+        weights_->hash = math::hash_combine(weights_->hash, math::fnv1a64("qwen4.tree_rank.v1"));
+        weights_->hash = math::hash_combine(weights_->hash, math::fnv1a64(rank));
+        log::info("qwen4: greedy tree rank=" + rank);
+    }
     state_->branch_order = env::flag("SEPPIA_QWEN4_BRANCH_ORDER").value_or(false);
     if (state_->branch_order) {
         SEPPIA_CHECK(cfg_.facts.cc() >= 89 && model_.hidden == 2048,

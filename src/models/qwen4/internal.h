@@ -17,6 +17,7 @@
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
 #include "models/qwen4/kernels.h"
+#include "models/qwen4/tree_rank.h"
 #include "models/qwen4/vision.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -195,6 +196,7 @@ struct WideGraphPayload {
 struct State {
     kv::Format kv_fmt = kv::Format::fp8;
     bool branch_order = false;
+    TreeRank greedy_tree{};
     int max_ctx = 0;
     int mapped_ctx = 0;
     int init_mapped_ctx = 0;

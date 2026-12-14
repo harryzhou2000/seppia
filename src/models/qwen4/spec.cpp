@@ -476,12 +476,13 @@ SpecStats Qwen4Runtime::run_spec_decode(
         (state_->kv_fmt == kv::Format::fp8 || state_->kv_fmt == kv::Format::bf16 ||
          kv::is_sealed(state_->kv_fmt)) &&
         !modifier.is_active() && (supports_fast_greedy || supports_fast_topk);
-    const float tree_temp = (sampler.params.temperature <= 0.0f) ? 1.25f : 1.60f;
+    const TreeRank rank = (sampler.params.temperature <= 0.0f) ? state_->greedy_tree
+                                                               : TreeRank{1.60f, 0.95f, 4};
     const TreeModeGuard tree_guard{drafter};
     bool tree_mode_enabled = false;
     auto sync_tree_mode = [&](bool want) noexcept {
         if (want == tree_mode_enabled) return;
-        drafter.set_tree_mode(want, want ? tree_temp : 0.0f, 0.95f, 4);
+        drafter.set_tree_mode(want, want ? rank.temperature : 0.0f, rank.decay, rank.width);
         tree_mode_enabled = want;
     };
     sync_tree_mode(supports_tree_verify && !(constraint != nullptr && constraint->is_active()));
