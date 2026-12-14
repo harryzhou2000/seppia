@@ -220,6 +220,7 @@ struct State {
     bool overlap_down = false;
     bool split_up = false;
     bool stage_down = false;
+    bool prefill_pipeline = false;
     int prefill_limit = 2048;
     int max_ctx = 0;
     int mapped_ctx = 0;

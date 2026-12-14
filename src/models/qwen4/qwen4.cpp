@@ -219,29 +219,31 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->stage_down = overlap == "stage";
     state_->split_up = state_->stage_down || overlap == "split";
     state_->overlap_down = state_->split_up || env::flag("SEPPIA_QWEN4_MOE_OVERLAP").value_or(false);
-    if (state_->overlap_down) {
+    state_->prefill_pipeline = env::flag("SEPPIA_QWEN4_PREFILL_PIPELINE").value_or(false);
+    if (state_->overlap_down || state_->prefill_pipeline) {
         SEPPIA_CHECK(weights_->moe_cache_max_slots > 0 && state_->aux_stream,
                      "overlap requires an expert cache and an auxiliary stream");
         const auto shape = nn::moe_shape(model_);
         for (const auto& layer : weights_->layers) {
             const auto& cache = layer.moe.cache;
             if (!cache.is_backed()) continue;
-            if (state_->split_up) {
+            if (state_->split_up || state_->prefill_pipeline) {
                 SEPPIA_CHECK(shape.hidden == 2048 && shape.inter == 512 && shape.experts == 256 &&
                                  shape.top_k == 8 && cfg_.facts.cc() == 89 &&
                                  layer.moe.experts.w13_format == weights::ExpertFormat::iq4_xs,
-                             "split overlap requires SM89 and Qwen4-35B IQ4_XS gate/up weights");
+                             "expert overlap requires SM89 and Qwen4-35B IQ4_XS gate/up weights");
             }
-            if (state_->stage_down) {
+            if (state_->stage_down || state_->prefill_pipeline) {
                 SEPPIA_CHECK(layer.moe.experts.w2_format == weights::ExpertFormat::q4_k,
-                             "staged overlap requires Q4_K expert down weights");
+                             "expert staging requires Q4_K expert down weights");
             }
             SEPPIA_CHECK(cache.plane_count == 2 &&
                              cache.planes[0].dst == layer.moe.experts.w13 &&
                              cache.planes[1].dst == layer.moe.experts.w2,
                          "overlap expects separate gate/up and down planes without side tensors");
         }
-        log::info("qwen4: overlapping down-weight transfers with expert up");
+        if (state_->prefill_pipeline) log::info("qwen4: pipelining prefill expert transfers");
+        if (state_->overlap_down) log::info("qwen4: overlapping down-weight transfers with expert up");
         if (state_->split_up) log::info("qwen4: partitioning cached and incoming expert routes");
         if (state_->stage_down) log::info("qwen4: staging cached expert contributions");
     }
