@@ -58,6 +58,7 @@ struct DraftView {
     int tree_policy = 0;
     bool pack_paths = false;
     const void* q4_prefix = nullptr;
+    bool parallel_attention = false;
     nn::Embedding embed{};
     nn::LmHead lm_head{};
     nn::RmsNorm<__nv_bfloat16> final_norm{};
@@ -237,7 +238,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                 auto k = c.alloc<__nv_bfloat16>(blk, kv_dim);
                 auto v_blk = c.alloc<__nv_bfloat16>(blk, kv_dim);
                 const std::size_t attn_ws_bytes = kernels::block_attention_scratch_bytes(
-                    blk, cfg.num_attention_heads, cfg.num_kv_heads, cfg.head_dim);
+                    blk, cfg.num_attention_heads, cfg.num_kv_heads, cfg.head_dim, v.parallel_attention);
                 auto attn_ws = (attn_ws_bytes > 0) ? c.alloc_ws(attn_ws_bytes) : nn::Workspace{};
                 {
                     auto proj_scope = c.scope();
@@ -257,7 +258,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                              cfg.num_kv_heads, cfg.head_dim,
                                              &v.params->prefix_len, 0, v.ring_slots, sliding,
                                              cfg.is_causal, c.stream,
-                                             static_cast<float*>(attn_ws.data), attn_ws.bytes);
+                                             static_cast<float*>(attn_ws.data), attn_ws.bytes,
+                                             v.parallel_attention);
                 }
             }
 
@@ -703,7 +705,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
 
 std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
                                         const weights::Dense& unembed, int valid_vocab,
-                                        bool with_strip_map, int map_strips) {
+                                        bool with_strip_map, int map_strips, bool parallel) {
     cfg.validate();
     const int hidden = cfg.hidden_size;
     SEPPIA_CHECK(unembed.rows > 0 && unembed.cols == hidden, "dflash2: unembed shape mismatch");
@@ -738,6 +740,7 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
     static constexpr int32_t k_sentinel_strip = 0;
     DraftView dv{};
     dv.cfg = &cfg;
+    dv.parallel_attention = parallel;
     dv.ring_slots = cfg.effective_ring_slots(cfg.block_size);
     dv.global_valid_vocab = clamped_vocab;
     dv.valid_vocab = clamped_vocab;
@@ -831,10 +834,12 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                                           k_max_top_k));
 
     shared_ = shared_weights;
-
-
+    const bool fulltree = shared_.tree_mode == draft::TreeMode::fulltree;
+    const bool small = fulltree && settings.tree.draft_small;
+    parallel_attention_ = fulltree && settings.tree.draft_split;
+    report_draft_ = parallel_attention_ || small || (fulltree && settings.tree.draft_q4);
     std::size_t draft_ws = measure_draft_scratch_bytes(
-        cfg_, weight_format_, shared_weights.unembed, valid_vocab_, false, 0);
+        cfg_, weight_format_, shared_weights.unembed, valid_vocab_, false, 0, parallel_attention_);
     if (shared_weights.unembed.format == weights::DenseFormat::exl3) {
         for (int ts : {k_exl3_shortlist_tier0_strips, k_exl3_shortlist_tier1_strips,
                        k_exl3_shortlist_tier2_strips}) {
@@ -842,7 +847,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                 draft_ws = std::max(
                     draft_ws, measure_draft_scratch_bytes(cfg_, weight_format_,
                                                           shared_weights.unembed, valid_vocab_,
-                                                          true, ts));
+                                                          true, ts, parallel_attention_));
             }
         }
     }
@@ -1034,13 +1039,20 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
 
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
     CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
-    init_shortlist(stream);
-    if (settings.tree.draft_q4 && shared_.tree_mode == draft::TreeMode::fulltree) {
+    init_shortlist(stream, small);
+    if (report_draft_) {
+        SEPPIA_CHECK(cfg_.num_attention_heads == 16 && cfg_.num_kv_heads == 2 &&
+                         cfg_.head_dim == 128 && cfg_.block_size == 8 && num_tiers_ == 4 &&
+                         shared_.unembed.format == weights::DenseFormat::q6_k,
+                     "draft experiments require a Q6_K head, four adaptive tiers and 16/2 x 128 attention");
+        std::fprintf(stderr, "[tree-draft] first=%d second=%d splits=%d\n",
+                     tiers_[0].vocab, tiers_[1].vocab, parallel_attention_ ? 32 : 8);
+    }
+    if (fulltree && settings.tree.draft_q4) {
         SEPPIA_CHECK(facts_.cc() >= 80 && max_tokens_ == 7 && cfg_.selector_top_k == 16 &&
-                         shared_.unembed.format == weights::DenseFormat::q6_k &&
-                         shared_.unembed.cols == k_q4_cols && num_tiers_ > 1,
+                         shared_.unembed.cols == k_q4_cols,
                      "Q4 draft shortlist requires SM80+, Q6_K x 2048, seven predictions and adaptive tiers");
-        q4_rows_ = tiers_[static_cast<std::size_t>(std::min(1, num_tiers_ - 2))].hot_offset;
+        q4_rows_ = tiers_[1].hot_offset;
         const auto bytes = static_cast<std::size_t>(q4_rows_ / 16) * k_q4_tile_bytes;
         SEPPIA_CHECK(q4_rows_ > 0 && q4_rows_ <= k_q4_limit && q4_rows_ % 16 == 0,
                      "invalid draft prefix size");
@@ -1069,6 +1081,9 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         fp = math::hash_combine(fp, math::fnv1a64("dflash2.q4_prefix.v1"));
         fp = math::hash_combine(fp, static_cast<uint64_t>(q4_rows_));
     }
+    if (small) fp = math::hash_combine(fp, math::fnv1a64("dflash2.small_tiers.v1"));
+    if (parallel_attention_)
+        fp = math::hash_combine(fp, math::fnv1a64("dflash2.attention.split32.v1"));
     fingerprint_hash_ = fp;
 
     if (use_cuda_graphs_) ensure_graph(stream);
@@ -1124,7 +1139,7 @@ draft::Proposal DFlash2::make_proposal(bool stochastic) const noexcept {
 
 draft::Proposal DFlash2::proposal_buffers() const noexcept { return make_proposal(false); }
 
-void DFlash2::init_shortlist(Stream stream) {
+void DFlash2::init_shortlist(Stream stream, bool small) {
     const int env_vocab = env::integer_or("SEPPIA_DFLASH2_VOCAB", 0);
     if (env_vocab > 0) {
         vocab_override_ = std::clamp(env_vocab, cfg_.selector_top_k, valid_vocab_);
@@ -1239,10 +1254,11 @@ void DFlash2::init_shortlist(Stream stream) {
         return;
     }
 
-    constexpr std::array<int, 3> k_candidates = {
-        k_shortlist_tier0, k_shortlist_tier1, k_shortlist_tier2};
+    const std::array<int, 3> candidates = {
+        small ? k_shortlist_tier0 / 2 : k_shortlist_tier0,
+        small ? k_shortlist_tier0 : k_shortlist_tier1, k_shortlist_tier2};
     std::size_t map_elems = 0;
-    for (int tv : k_candidates) {
+    for (int tv : candidates) {
         if (tv < valid_vocab_ - 4096 && num_tiers_ < k_max_shortlist_tiers - 1) {
             tiers_[static_cast<std::size_t>(num_tiers_)] =
                 ShortlistTier{tv, tv - k_shortlist_hot_slots, nullptr, 0};
@@ -1350,6 +1366,7 @@ void DFlash2::observe_tokens(std::span<const int32_t> tokens) noexcept {
 }
 
 void DFlash2::sync_active_shortlist(Stream stream) {
+    if (report_draft_) ++tier_calls_[static_cast<std::size_t>(active_tier_)];
     if (num_tiers_ <= 1) return;
     const int t = active_tier_;
     if (t >= num_tiers_ - 1) return;
@@ -1387,6 +1404,7 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx) const {
     const ShortlistTier& st = tiers_[static_cast<std::size_t>(tier_idx)];
     DraftView dv{};
     dv.cfg = &cfg_;
+    dv.parallel_attention = parallel_attention_;
     dv.ring_slots = ring_slots_;
     dv.valid_vocab = st.vocab;
     dv.global_valid_vocab = valid_vocab_;
@@ -1627,6 +1645,7 @@ draft::Proposal DFlash2::propose(int32_t anchor_token, int token_pos, float temp
     SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < cfg_.vocab_size,
                  "dflash2::propose: anchor out of range");
     SEPPIA_CHECK(token_pos >= 0, "dflash2::propose: negative token_pos");
+    if (report_draft_) tier_calls_.fill(0);
     const std::array<int32_t, 1> anchor_arr{safe_anchor};
     observe_tokens(anchor_arr);
     if (skip_tree_) return {};
@@ -1721,6 +1740,10 @@ void DFlash2::finish_round(std::span<const int32_t> accepted_tokens,
     (void)accepted_tokens_dev;
     SEPPIA_CHECK(first_accepted_pos >= 1, "dflash2::finish_round: first_accepted_pos must be >= 1");
     SEPPIA_CHECK(verified_taps_bf16_dev != nullptr, "dflash2::finish_round: null verified taps");
+    if (report_draft_) {
+        std::fprintf(stderr, "[tree-draft] launches=%d,%d,%d,%d\n",
+                     tier_calls_[0], tier_calls_[1], tier_calls_[2], tier_calls_[3]);
+    }
     if (!accepted_tokens.empty()) observe_tokens(accepted_tokens);
     const int commit_rows = static_cast<int>(accepted_tokens.size()) + 1;
     const int commit_start = first_accepted_pos - 1;

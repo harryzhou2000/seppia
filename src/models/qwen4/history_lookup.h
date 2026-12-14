@@ -33,6 +33,11 @@ class HistoryLookup {
     std::array<Runs, 3> runs_{{{47, 3}, {96, 4}, {147, 3}}};
     int group_ = -1;
     bool guard_ = false;
+    bool probe_ = false;
+    int response_start_ = -1;
+    int confirmed_ = -1;
+    int probes_ = 0;
+    static constexpr int k_local_tokens = 2048;
     int misses_ = 0;
     int complete_copies_ = 0;
     int deferred_ = 0;
@@ -89,13 +94,15 @@ public:
     double repair_ms = 0;
     using Clock = std::chrono::steady_clock;
 
-    explicit HistoryLookup(int capacity, bool guard = false) :
-        index_(capacity > 65536 ? 262144 : capacity > 8192 ? 65536 : 8192), guard_(guard) {
+    explicit HistoryLookup(int capacity, bool guard = false, bool probe = false) :
+        index_(capacity > 65536 ? 262144 : capacity > 8192 ? 65536 : 8192),
+        guard_(guard), probe_(probe) {
         ids_.reserve(static_cast<std::size_t>(capacity));
     }
 
     bool prepare(std::span<const int32_t> history, int32_t anchor, int max_rows) {
         const int n = static_cast<int>(history.size());
+        if (response_start_ < 0) response_start_ = n;
         const int old = static_cast<int>(ids_.size());
         SEPPIA_CHECK(old <= n && (!old || ids_.back() == history[old - 1]),
                      "inconsistent committed lookup history");
@@ -129,6 +136,11 @@ public:
             width = 0;
             ++deferred_;
         }
+        if (width && probe_ && source_ != confirmed_ &&
+            (source_ >= response_start_ || available > k_local_tokens)) {
+            width = 0;
+            ++probes_;
+        }
         if (!width && match >= 12 && max_rows >= 8 && available >= 7) {
             width = 8;
             ++direct;
@@ -149,6 +161,7 @@ public:
     }
 
     void observe(int count, int32_t first) {
+        if (probe_) confirmed_ = width && count == width - 1 ? source_ + width : -1;
         if (width == 8) {
             window_ = count == 7 ? 16 : 8;
             if (misses_ == k_miss_limit) {
@@ -179,6 +192,7 @@ public:
     }
 
     void report(int tokens) const {
+        if (probe_) std::fprintf(stderr, "[tree-history] probes=%d\n", probes_);
         if (guard_)
             std::fprintf(stderr, "[tree-history] deferred=%d resumed=%d\n", deferred_, resumed_);
         std::fprintf(stderr, "[direct] %d %d\n", tokens, direct);

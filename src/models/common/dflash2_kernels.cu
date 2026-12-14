@@ -1122,12 +1122,13 @@ constexpr int k_attn_bc = 16;
 constexpr int k_attn_q_warps = 2;
 constexpr int k_attn_q_tile = k_attn_q_warps * 16;
 
-inline int attn_split_count(int block_size, int q_heads, int kv_heads) noexcept {
+inline int attn_split_count(int block_size, int q_heads, int kv_heads, bool parallel) noexcept {
     const int gqa = q_heads / kv_heads;
     const int q_tiles = (gqa * block_size + k_attn_q_tile - 1) / k_attn_q_tile;
     const int total = kv_heads * q_tiles;
     const int s = 128 / (total > 0 ? total : 1);
-    return (s < 1) ? 1 : ((s > 8) ? 8 : s);
+    const int cap = parallel ? 32 : 8;
+    return (s < 1) ? 1 : ((s > cap) ? cap : s);
 }
 
 template <int HeadDim, bool SplitK>
@@ -2471,21 +2472,23 @@ void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense
     SEPPIA_CHECK(supports_q6k_lm_head_topk(w, m, top_k) && k == w.cols &&
                      valid_vocab >= top_k && valid_vocab <= w.rows,
                  "dflash2::q6k_lm_head_topk: invalid shape or format");
+    const int n_blocks = q6k_topk_blocks(valid_vocab);
+    const dim3 grid(static_cast<unsigned>(n_blocks));
+    const auto* w_bytes = static_cast<const uint8_t*>(w.data);
+    const bool aligned16 = (reinterpret_cast<std::uintptr_t>(w_bytes) & 15u) == 0u;
+    const int prefix = valid_vocab - k_shortlist_hot_slots;
+    if (q4_prefix) {
+        SEPPIA_CHECK(aligned16 && w.row_map && m == 7 && top_k == 16 && k == k_q4_cols &&
+                         prefix > 0 && prefix <= k_q4_limit && prefix % 16 == 0 &&
+                         (reinterpret_cast<std::uintptr_t>(q4_prefix) & 255u) == 0,
+                     "invalid compact shortlist shape");
+    }
     const int nblocks = k >> 5;
     const dim3 qgrid(static_cast<unsigned>((m * nblocks + 3) / 4));
     quantize_x_q8_1_dflash2_kernel<<<qgrid, 128, 0, stream>>>(x, m, k, nblocks, q8_qs_ws, q8_d_ws);
     CUDA_CHECK(cudaGetLastError());
 
-    const int n_blocks = q6k_topk_blocks(valid_vocab);
-    const dim3 grid(static_cast<unsigned>(n_blocks));
-    const auto* w_bytes = static_cast<const uint8_t*>(w.data);
-    const bool aligned16 = (reinterpret_cast<std::uintptr_t>(w_bytes) & 15u) == 0u;
     if (q4_prefix) {
-        const int prefix = valid_vocab - k_shortlist_hot_slots;
-        SEPPIA_CHECK(aligned16 && w.row_map && m == 7 && top_k == 16 && k == k_q4_cols &&
-                         prefix > 0 && prefix <= k_q4_limit && prefix % 16 == 0 &&
-                         (reinterpret_cast<std::uintptr_t>(q4_prefix) & 255u) == 0,
-                     "invalid compact shortlist shape");
         prefix_topk_kernel<<<k_q4_prefix_blocks, 128, 0, stream>>>(
             static_cast<const PrefixTile*>(q4_prefix), prefix / 16, q8_qs_ws, q8_d_ws,
             stage_vals, stage_ids);
@@ -2633,9 +2636,9 @@ void grouped_conv(const __nv_bfloat16* x, const __nv_bfloat16* delta, const __nv
 }
 
 std::size_t block_attention_scratch_bytes(int block_size, int q_heads, int kv_heads,
-                                        int head_dim) noexcept {
+                                        int head_dim, bool parallel) noexcept {
     if (block_size <= 0 || q_heads <= 0 || kv_heads <= 0 || (q_heads % kv_heads) != 0) return 0;
-    const int splits = attn_split_count(block_size, q_heads, kv_heads);
+    const int splits = attn_split_count(block_size, q_heads, kv_heads, parallel);
     if (splits <= 1) return 0;
     return static_cast<std::size_t>(splits) * static_cast<std::size_t>(q_heads) *
            static_cast<std::size_t>(block_size) * static_cast<std::size_t>(head_dim + 4) *
@@ -2647,7 +2650,7 @@ void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
                      const __nv_bfloat16* v_ring, __nv_bfloat16* out, int block_size, int q_heads,
                      int kv_heads, int head_dim, const int64_t* prefix_len_dev, int64_t prefix_len,
                      int ring_slots, int sliding_window, bool is_causal, Stream stream,
-                     float* split_scratch, std::size_t split_scratch_bytes) {
+                     float* split_scratch, std::size_t split_scratch_bytes, bool parallel) {
     SEPPIA_CHECK(q != nullptr && k_blk != nullptr && v_blk != nullptr && k_ring != nullptr &&
                      v_ring != nullptr && out != nullptr,
                  "dflash2::block_attention: null pointer");
@@ -2658,9 +2661,10 @@ void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
 
     const int gqa = q_heads / kv_heads;
     const int q_tiles = (gqa * block_size + k_attn_q_tile - 1) / k_attn_q_tile;
-    const std::size_t need_ws = block_attention_scratch_bytes(block_size, q_heads, kv_heads, head_dim);
+    const std::size_t need_ws =
+        block_attention_scratch_bytes(block_size, q_heads, kv_heads, head_dim, parallel);
     int splits = (split_scratch != nullptr && split_scratch_bytes >= need_ws && need_ws > 0)
-                     ? attn_split_count(block_size, q_heads, kv_heads)
+                     ? attn_split_count(block_size, q_heads, kv_heads, parallel)
                      : 1;
     if (splits > 1 && prefix_len_dev == nullptr) {
         const int64_t ctx_max = (prefix_len > static_cast<int64_t>(ring_slots))

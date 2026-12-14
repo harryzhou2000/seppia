@@ -191,8 +191,15 @@ Options options_from_env(Options base) {
             tree.guard_history = parse_env_bool("SEPPIA_TREE_GUARD_HISTORY");
         if (!env::str("SEPPIA_TREE_DRAFT_Q4").empty())
             tree.draft_q4 = parse_env_bool("SEPPIA_TREE_DRAFT_Q4");
-        if (tree.draft_q4 && tree.mode != draft::TreeMode::fulltree)
-            throw std::invalid_argument("Q4 draft shortlist requires FullTree");
+        if (!env::str("SEPPIA_TREE_DRAFT_SMALL").empty())
+            tree.draft_small = parse_env_bool("SEPPIA_TREE_DRAFT_SMALL");
+        if (!env::str("SEPPIA_TREE_DRAFT_SPLIT").empty())
+            tree.draft_split = parse_env_bool("SEPPIA_TREE_DRAFT_SPLIT");
+        if (!env::str("SEPPIA_TREE_PROBE_HISTORY").empty())
+            tree.probe_history = parse_env_bool("SEPPIA_TREE_PROBE_HISTORY");
+        if ((tree.draft_q4 || tree.draft_small || tree.draft_split || tree.probe_history) &&
+            tree.mode != draft::TreeMode::fulltree)
+            throw std::invalid_argument("draft and history probe experiments require FullTree");
         if (!env::str("SEPPIA_TREE_PACK_PATHS").empty())
             tree.pack_paths = parse_env_bool("SEPPIA_TREE_PACK_PATHS");
         if (!env::str("SEPPIA_TREE_PACK_FP8").empty())

@@ -216,14 +216,15 @@ void grouped_conv(const __nv_bfloat16* x, const __nv_bfloat16* delta, const __nv
                   Stream stream);
 
 std::size_t block_attention_scratch_bytes(int block_size, int q_heads, int kv_heads,
-                                        int head_dim) noexcept;
+                                        int head_dim, bool parallel = false) noexcept;
 
 void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
                      const __nv_bfloat16* v_blk, const __nv_bfloat16* k_ring,
                      const __nv_bfloat16* v_ring, __nv_bfloat16* out, int block_size, int q_heads,
                      int kv_heads, int head_dim, const int64_t* prefix_len_dev, int64_t prefix_len,
                      int ring_slots, int sliding_window, bool is_causal, Stream stream,
-                     float* split_scratch = nullptr, std::size_t split_scratch_bytes = 0);
+                     float* split_scratch = nullptr, std::size_t split_scratch_bytes = 0,
+                     bool parallel = false);
 
 void topk_merge(const float* stage_vals, const int32_t* stage_ids, int rows, int num_chunks,
                 int top_k, float output_multiplier, float pre_softcap, int32_t* cand_ids_out,
@@ -250,7 +251,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
 
 std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
                                         const weights::Dense& unembed, int valid_vocab = 0,
-                                        bool with_strip_map = false, int map_strips = 0);
+                                        bool with_strip_map = false, int map_strips = 0,
+                                        bool parallel = false);
 
 std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
                                          int max_chunk_rows = k_ctx_chunk_rows);
@@ -317,7 +319,7 @@ class DFlash2 final : public draft::Drafter {
         int32_t* strip_map_dev = nullptr;
     };
 
-    void init_shortlist(Stream stream);
+    void init_shortlist(Stream stream, bool small);
     void observe_tokens(std::span<const int32_t> tokens) noexcept;
     void sync_active_shortlist(Stream stream);
     void run_draft_pass(nn::Ctx& c, int tier_idx) const;
@@ -381,6 +383,9 @@ class DFlash2 final : public draft::Drafter {
     int32_t* shortlist_map_dev_ = nullptr;
     void* q4_prefix_ = nullptr;
     int q4_rows_ = 0;
+    bool parallel_attention_ = false;
+    bool report_draft_ = false;
+    std::array<int, k_max_shortlist_tiers> tier_calls_{};
     cuda::PinnedHost shortlist_hot_pinned_{};
     std::vector<uint8_t> hot_mask_;
     std::array<std::array<int32_t, k_shortlist_hot_slots>, k_max_shortlist_tiers - 1> hot_ring_{};

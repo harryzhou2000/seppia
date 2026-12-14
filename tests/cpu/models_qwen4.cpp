@@ -42,6 +42,35 @@ void test_narrow_history() {
     }
 }
 
+void test_history_probe() {
+    for (const bool far : {false, true}) {
+        q4::HistoryLookup lookup(4096, false, true);
+        std::vector<int32_t> ids;
+        for (int i = 0; i < (far ? 2200 : 128); ++i) ids.push_back(i);
+        for (int i = 0; i < 24; ++i) ids.push_back(i);
+        lookup.prepare(ids, 24, 64);
+        SEPPIA_TEST_EQ(lookup.width, far ? 8 : 64);
+        if (!far) continue;
+        lookup.observe(7, 25);
+        for (int i = 24; i < 32; ++i) ids.push_back(i);
+        lookup.prepare(ids, 32, 64);
+        SEPPIA_TEST_EQ(lookup.width, 64);
+        lookup.observe(0, 5000);
+        ids.push_back(32);
+        ids.push_back(5000);
+        for (int i = 64; i < 88; ++i) ids.push_back(i);
+        lookup.prepare(ids, 88, 64);
+        SEPPIA_TEST_EQ(lookup.width, 8);
+    }
+    q4::HistoryLookup self(512, false, true);
+    std::vector<int32_t> ids;
+    self.prepare(ids, 0, 64);
+    for (int i = 0; i < 128; ++i) ids.push_back(i);
+    for (int i = 0; i < 24; ++i) ids.push_back(i);
+    self.prepare(ids, 24, 64);
+    SEPPIA_TEST_EQ(self.width, 8);
+}
+
 void test_history_backoff() {
     for (const bool guard : {false, true}) {
         q4::HistoryLookup lookup(512, guard);
@@ -341,6 +370,7 @@ void test_ple_host_table_gather_and_pretouch() {
 int main() {
     test_narrow_history();
     test_history_backoff();
+    test_history_probe();
     test_classify_and_detect();
     test_layer_pattern();
     test_ple_hash_parity();

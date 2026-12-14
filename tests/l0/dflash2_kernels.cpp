@@ -81,11 +81,12 @@ void test_grouped_conv(GpuContext& ctx) {
 }
 
 void run_block_attn_case(GpuContext& ctx, int head_dim, int64_t prefix_len, int ring_slots,
-                         int sliding_window, bool is_causal, uint64_t seed, const char* label) {
+                         int sliding_window, bool is_causal, uint64_t seed, const char* label,
+                         bool parallel = false) {
     Rng rng(seed);
     const int block_size = 8;
-    const int q_heads = 32;
-    const int kv_heads = 8;
+    const int q_heads = parallel ? 16 : 32;
+    const int kv_heads = parallel ? 2 : 8;
     const int q_dim = q_heads * head_dim;
     const int kv_dim = kv_heads * head_dim;
 
@@ -104,7 +105,13 @@ void run_block_attn_case(GpuContext& ctx, int head_dim, int64_t prefix_len, int 
     DeviceArray<int64_t> pos_dev(std::vector<int64_t>{prefix_len});
 
     const std::size_t ws_bytes =
-        dflash2::kernels::block_attention_scratch_bytes(block_size, q_heads, kv_heads, head_dim);
+        dflash2::kernels::block_attention_scratch_bytes(block_size, q_heads, kv_heads, head_dim,
+                                                        parallel);
+    if (parallel) {
+        const auto base = dflash2::kernels::block_attention_scratch_bytes(
+            block_size, q_heads, kv_heads, head_dim);
+        SEPPIA_TEST_EQ(ws_bytes, 4 * base);
+    }
     DeviceArray<float> ws_dev(ws_bytes / sizeof(float));
     DeviceArray<uint16_t> out_split_dev(block_size * q_dim);
 
@@ -124,7 +131,7 @@ void run_block_attn_case(GpuContext& ctx, int head_dim, int64_t prefix_len, int 
         reinterpret_cast<const __nv_bfloat16*>(vr_dev.get()),
         reinterpret_cast<__nv_bfloat16*>(out_split_dev.get()), block_size, q_heads, kv_heads,
         head_dim, pos_dev.get(), 0, ring_slots, sliding_window, is_causal, ctx.stream.get(),
-        ws_dev.get(), ws_bytes);
+        ws_dev.get(), ws_bytes, parallel);
     ctx.sync();
 
     const auto ref =
@@ -137,6 +144,8 @@ void run_block_attn_case(GpuContext& ctx, int head_dim, int64_t prefix_len, int 
 }
 
 void test_block_attention(GpuContext& ctx) {
+    run_block_attn_case(ctx, 128, 3, 2048, 2048, false, 208, "dflash2_attn_split32_empty_tiles", true);
+    run_block_attn_case(ctx, 128, 65558, 2048, 2048, false, 209, "dflash2_attn_split32_wrap", true);
     run_block_attn_case(ctx, 128, 0, 256, 256, false, 201, "dflash2_attn_d128_empty");
     run_block_attn_case(ctx, 128, 73, 256, 256, false, 202, "dflash2_attn_d128_mid");
     run_block_attn_case(ctx, 128, 619, 256, 256, false, 203, "dflash2_attn_d128_wrap");
