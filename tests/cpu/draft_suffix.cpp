@@ -1,5 +1,6 @@
 #include "cli/history.h"
 #include "core/os.h"
+#include "models/common/copy_window.h"
 #include "models/common/suffix.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "test_support.h"
@@ -622,6 +623,42 @@ void test_wide_lookup_tier1_and_tier2() {
     }
 }
 
+void test_copy_window() {
+    using Mode = draft::CopyWindow::Mode;
+    draft::CopyWindow fit{Mode::fit};
+    draft::CopyWindow guard{Mode::guard};
+    draft::SuffixWideMatch match{.count = 127, .match_len = 11};
+    SEPPIA_TEST_EQ(fit.select(match, 127), 0);
+    match.match_len = 12;
+    for (int cap = 0; cap <= 127; ++cap) {
+        for (int n = 0; n <= 127; ++n) {
+            match.count = n;
+            const int k = fit.select(match, cap);
+            SEPPIA_TEST_CHECK(k == 0 || k == 7 || k == 15 || k == 31 || k == 63);
+            SEPPIA_TEST_CHECK(k <= cap && k <= n);
+            const int next = k == 0 ? 7 : 2 * k + 1;
+            SEPPIA_TEST_CHECK(k == 63 || next > cap || next > n);
+        }
+    }
+    guard.observe(63, 30);
+    guard.observe(31, 15);
+    guard.observe(15, 6);
+    SEPPIA_TEST_EQ(guard.select(match, 127), 63);
+    guard.observe(31, 14);
+    SEPPIA_TEST_EQ(guard.select(match, 127), 7);
+    for (int i = 0; i < 3; ++i) guard.observe(7, 7);
+    guard.observe(7, 6);
+    guard.observe(7, 7);
+    guard.observe(0, 0);
+    for (int i = 0; i < 3; ++i) guard.observe(7, 7);
+    SEPPIA_TEST_EQ(guard.select(match, 127), 7);
+    guard.observe(7, 7);
+    SEPPIA_TEST_EQ(guard.select(match, 127), 63);
+    fit.observe(63, 0);
+    fit.observe(63, 0);
+    SEPPIA_TEST_EQ(fit.select(match, 127), 63);
+}
+
 void test_suffix_aimd() {
     draft::SuffixAimd aimd;
     SEPPIA_TEST_EQ(aimd.window_tokens(), 16);
@@ -695,6 +732,7 @@ int main() {
         test_tier2_mmap_and_validation();
         test_wide_lookup_tier1_and_tier2();
         test_suffix_aimd();
+        test_copy_window();
         test_tree_graft_topology();
         test_lookup_latency_budget();
         test_history_scrub();

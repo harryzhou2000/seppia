@@ -13,6 +13,7 @@
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
+#include "models/common/copy_window.h"
 #include "models/common/spec_helpers.h"
 #include "models/common/suffix.h"
 #include "nn/ctx.h"
@@ -828,6 +829,12 @@ std::filesystem::path resolve_dflash2_path(const draft::Settings& settings,
         "dflash2: no DFlash2 checkpoint found; pass --drafter-path <dflash2-dir>");
 }
 
+bool grouped_int4(const Config& cfg, weights::DenseFormat fmt) {
+    return fmt != weights::DenseFormat::bf16 && cfg.hidden_size % 128 == 0 &&
+           cfg.q_dim() % 128 == 0 && cfg.intermediate_size % 128 == 0 &&
+           (fmt != weights::DenseFormat::int8 || env::flag("SEPPIA_DFLASH2_Q4_HEAVY").value_or(true));
+}
+
 class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
   public:
     HybridDFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
@@ -837,13 +844,20 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
                             draft::k_suffix_placeholder_sentinel, settings, facts, use_cuda_graphs,
                             model_path, shared_weights, max_ctx_tokens, stream) {
         placeholder_id_ = inner_.config().mask_token_id;
+        const auto mode = env::str("SEPPIA_DFLASH2_COPY");
+        if (mode.empty()) return;
+        if (mode == "fit") copy_.mode = draft::CopyWindow::Mode::fit;
+        else if (mode == "guard") copy_.mode = draft::CopyWindow::Mode::guard;
+        else throw std::invalid_argument("SEPPIA_DFLASH2_COPY expects fit or guard");
+        fingerprint_hash_ = math::hash_combine(fingerprint_hash_, math::fnv1a64(mode));
+        log::info("dflash2: copy=" + mode);
     }
 
     std::string_view display_name() const noexcept override { return "DFlash2 + Suffix drafter"; }
 
     void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
                        int max_width) noexcept override {
-        tree_wide_win_ = 8;
+        reset_window();
         SuffixHybridMixin::set_tree_mode(enabled, tree_temp, depth_decay, max_width);
     }
 
@@ -866,6 +880,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         const int probe_cap = std::min(cap, draft::k_suffix_wide_max_tokens);
         const draft::SuffixWideMatch m =
             suffix_.lookup_wide(out_tokens.first(static_cast<std::size_t>(probe_cap)));
+        if (use_copy_) return copy_.select(m, cap);
         const bool trigger =
             (m.count >= 8) &&
             (m.from_corpus ? (m.match_len >= 12)
@@ -899,6 +914,10 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
 
     void on_wide_round(int proposed_tokens, int accepted_tokens) noexcept override {
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
+            if (use_copy_) {
+                copy_.observe(proposed_tokens, accepted_tokens);
+                return;
+            }
             const int t_round = proposed_tokens + 1;
             const int n_acc = accepted_tokens + 1;
             if (n_acc >= t_round) {
@@ -915,12 +934,12 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
     }
 
     void reset(Stream stream) override {
-        tree_wide_win_ = 8;
+        reset_window();
         SuffixHybridMixin::reset(stream);
     }
 
     void restore_checkpoint(Stream stream) override {
-        tree_wide_win_ = 8;
+        reset_window();
         SuffixHybridMixin::restore_checkpoint(stream);
     }
 
@@ -929,15 +948,10 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         const int32_t anchor_arr[1] = {draft::sanitize_token_id(anchor_token, placeholder_id_)};
         suffix_.append(token_pos, anchor_arr);
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
+            enable_copy(temperature);
             std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
             const int wide_k = lookup_tree_wide(wide_probe);
-            if (wide_k >= 15) {
-                return inner_.override_proposal(
-                    std::span<const int32_t>(
-                        wide_probe.data(),
-                        static_cast<std::size_t>(std::min(wide_k, inner_.max_tokens()))),
-                    stream);
-            }
+            if (wide_k > 0) return propose_copy(wide_probe, wide_k, stream);
             tree_wide_win_ = 8;
             const draft::SuffixMatch m = suffix_.lookup(seppia::kernels::k_max_tree_nodes - 1);
             if (m.count > 0 && m.match_len >= 6) {
@@ -975,18 +989,19 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
                      "draft::hybrid_dflash2::advance: verified_tokens is empty");
         suffix_.append(first_verified_pos, verified_tokens);
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
+            if (use_copy_ && direct_) {
+                copy_.observe(7, static_cast<int>(verified_tokens.size()) - 1);
+            }
+            enable_copy(temperature);
             std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
             const int wide_k = lookup_tree_wide(wide_probe);
-            if (wide_k >= 15) {
+            if (wide_k > 0) {
                 const int commit_rows = static_cast<int>(verified_tokens.size());
                 const int commit_start = first_verified_pos - 1;
                 inner_.commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
-                return inner_.override_proposal(
-                    std::span<const int32_t>(
-                        wide_probe.data(),
-                        static_cast<std::size_t>(std::min(wide_k, inner_.max_tokens()))),
-                    stream);
+                return propose_copy(wide_probe, wide_k, stream);
             }
+            if (use_copy_) copy_.observe(0, 0);
             tree_wide_win_ = 8;
             const draft::SuffixMatch m = suffix_.lookup(seppia::kernels::k_max_tree_nodes - 1);
             if (m.count > 0 && m.match_len >= 6) {
@@ -1025,6 +1040,32 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
     }
 
   private:
+    void reset_window() noexcept {
+        tree_wide_win_ = 8;
+        copy_ = draft::CopyWindow{copy_.mode};
+        direct_ = use_copy_ = false;
+    }
+
+    void enable_copy(float temperature) noexcept {
+        direct_ = false;
+        use_copy_ = copy_.mode != draft::CopyWindow::Mode::stock && temperature <= 0.0f &&
+                    inner_.max_tokens() == 7 && wide_max_tokens_ >= 15;
+    }
+
+    draft::Proposal propose_copy(std::span<const int32_t> tokens, int k, Stream stream) {
+        const int count = std::min(k, inner_.max_tokens());
+        auto p = inner_.override_proposal(tokens.first(static_cast<std::size_t>(count)), stream);
+        if (use_copy_) {
+            direct_ = k == 7;
+            p.tree_spec_dev = nullptr;
+            p.host_count = count;
+        }
+        return p;
+    }
+
+    draft::CopyWindow copy_;
+    bool use_copy_ = false;
+    bool direct_ = false;
     int tree_wide_win_ = 8;
 };
 
@@ -1043,9 +1084,7 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
     const int kv_dim = cfg.kv_dim();
     const int conv_proj = cfg.conv_proj_out();
 
-    const bool use_int4_g32_heavy =
-        weight_format != weights::DenseFormat::bf16 && (hidden % 128) == 0 && (q_dim % 128) == 0 &&
-        (cfg.intermediate_size % 128) == 0;
+    const bool use_int4_g32_heavy = grouped_int4(cfg, weight_format);
     const weights::DenseFormat heavy_fmt =
         use_int4_g32_heavy ? weights::DenseFormat::int4 : weight_format;
     const int heavy_grp = use_int4_g32_heavy ? 32 : 128;
@@ -1343,9 +1382,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         }
     }
 
-    const bool use_int4_g32_heavy =
-        weight_format_ != weights::DenseFormat::bf16 && (hidden % 128) == 0 && (q_dim % 128) == 0 &&
-        (inter % 128) == 0;
+    const bool use_int4_g32_heavy = grouped_int4(cfg_, weight_format_);
     const weights::DenseFormat heavy_fmt =
         use_int4_g32_heavy ? weights::DenseFormat::int4 : weight_format_;
     const int heavy_grp = use_int4_g32_heavy ? 32 : 128;
@@ -1442,6 +1479,14 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.selector_rank));
     fp = math::hash_combine(fp, static_cast<uint64_t>(ring_slots_));
     fp = math::hash_combine(fp, static_cast<uint64_t>(weight_format_));
+    if (!env::flag("SEPPIA_DFLASH2_Q4_HEAVY").value_or(true) ||
+        !env::flag("SEPPIA_DFLASH2_Q4_HEAD").value_or(true)) {
+        fp = math::hash_combine(fp, math::fnv1a64("draft_packing.v1"));
+        fp = math::hash_combine(fp, static_cast<uint64_t>(heavy_fmt));
+        fp = math::hash_combine(fp, static_cast<uint64_t>(compact_q4_vocab_));
+        log::info("dflash2: projections=" + std::string(weights::name_of(heavy_fmt)) +
+                  " q4_rows=" + std::to_string(compact_q4_vocab_));
+    }
     if (exl3_strip_mode_) {
         fp = math::hash_combine(fp, math::fnv1a64("exl3_strips.v2"));
         fp = math::hash_combine(fp, static_cast<uint64_t>(total_strips_));
@@ -1673,7 +1718,8 @@ void DFlash2::init_shortlist(Stream stream) {
     CUDA_CHECK(cudaMemcpyAsync(shortlist_map_dev_, host_init.data(), map_elems * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
     if (shared_.unembed.format == weights::DenseFormat::q6_k && shared_.unembed.cols == 2048 &&
-        num_tiers_ > 1 && max_tokens_ >= 2 && max_tokens_ <= 8) {
+        num_tiers_ > 1 && max_tokens_ >= 2 && max_tokens_ <= 8 &&
+        env::flag("SEPPIA_DFLASH2_Q4_HEAD").value_or(true)) {
         const int target_vocab = tiers_[static_cast<std::size_t>(std::min(1, num_tiers_ - 2))].hot_offset;
         const std::size_t q4_bytes = q4_lm_head_bytes(target_vocab, shared_.unembed.cols);
         constexpr std::size_t k_q4_headroom_bytes = std::size_t{256} << 20;
