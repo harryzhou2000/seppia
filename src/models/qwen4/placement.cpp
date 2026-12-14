@@ -1,5 +1,7 @@
 #include "models/qwen4/placement.h"
 
+#include "core/parse.h"
+
 #include <algorithm>
 #include <limits>
 #include <numeric>
@@ -113,6 +115,39 @@ Plan plan(std::span<const std::size_t> expert_bytes, int experts, int min_slots,
         }
     }
     return p;
+}
+
+void redistribute(Plan& p, std::span<const std::size_t> expert_bytes, int min_slots,
+                  bool kv_grow, std::string_view offsets) {
+    if (offsets.empty()) return;
+    constexpr auto key = "SEPPIA_QWEN4_MOE_BIAS";
+    if (kv_grow || p.infeasible || p.slots.empty() || p.uniform_slots != 0 ||
+        p.slots.size() != expert_bytes.size() ||
+        p.slots.size() != static_cast<std::size_t>(p.cache_layers)) {
+        parse::fail(key, offsets, "requires --no-kv-grow and a cache in every layer");
+    }
+    const auto fields = parse::split(offsets);
+    if (fields.size() != p.slots.size()) {
+        parse::fail(key, offsets, "expected one signed slot adjustment per layer");
+    }
+    const int uniform = p.slots.front();
+    std::vector<int> slots(fields.size());
+    int64_t sum = 0;
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        if (p.slots[i] != uniform || expert_bytes[i] != expert_bytes.front()) {
+            parse::fail(key, offsets, "requires uniform slots and equal-sized experts");
+        }
+        const int delta = parse::number<int>(key, offsets, fields[i]);
+        const int64_t capacity = static_cast<int64_t>(uniform) + delta;
+        if (capacity < std::max(min_slots, 1) || capacity >= p.experts) {
+            parse::fail(key, offsets, "adjusted layer capacity outside cache limits");
+        }
+        slots[i] = static_cast<int>(capacity);
+        sum += delta;
+    }
+    if (sum != 0) parse::fail(key, offsets, "slot adjustments must sum to zero");
+    p.uniform_slots = uniform;
+    p.slots.swap(slots);
 }
 
 }  // namespace seppia::models::qwen4::moe_host

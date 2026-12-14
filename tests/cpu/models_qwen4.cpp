@@ -3,6 +3,7 @@
 #include "models/common/registry.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/mtp_window.h"
+#include "models/qwen4/placement.h"
 #include "models/qwen4/ple.h"
 #include "models/qwen4/tree_rank.h"
 #include "seppia/gpu.h"
@@ -28,6 +29,32 @@ namespace {
 
 using namespace seppia;
 namespace q4 = seppia::models::qwen4;
+
+void test_cache_distribution() {
+    namespace mh = q4::moe_host;
+    constexpr std::array<std::size_t, 4> sizes{256, 256, 256, 256};
+    const mh::Plan original = mh::plan(sizes, 256, 64, 0, 4 * 90, std::nullopt);
+    mh::Plan p = original;
+    mh::redistribute(p, sizes, 64, true, "");
+    SEPPIA_TEST_EQ(p.uniform_slots, 0);
+    SEPPIA_TEST_EQ(p.slots.front(), 90);
+    for (const char* bad : {"1,2", "1,2,3,4", "0,0,0,0,", "-27,27,0,0",
+                            "166,-60,-60,-46", "0,,0,0", "0,0,0,2147483647"}) {
+        SEPPIA_TEST_THROWS(mh::redistribute(p, sizes, 64, false, bad), std::invalid_argument);
+        SEPPIA_TEST_CHECK(p.slots == original.slots);
+    }
+    const char* valid = "32,-16,-16,0";
+    SEPPIA_TEST_THROWS(mh::redistribute(p, sizes, 64, true, valid), std::invalid_argument);
+    auto mixed = sizes;
+    mixed[2] += 256;
+    SEPPIA_TEST_THROWS(mh::redistribute(p, mixed, 64, false, valid), std::invalid_argument);
+    mh::redistribute(p, sizes, 64, false, valid);
+    SEPPIA_TEST_EQ(p.uniform_slots, 90);
+    SEPPIA_TEST_CHECK(p.slots == std::vector<int>({122, 74, 74, 90}));
+    SEPPIA_TEST_EQ(p.host_bytes, original.host_bytes);
+    SEPPIA_TEST_EQ(p.backed_bytes, original.backed_bytes);
+    SEPPIA_TEST_THROWS(mh::redistribute(p, sizes, 64, false, valid), std::invalid_argument);
+}
 
 void test_tree_rank() {
     const auto base = q4::TreeRank::greedy("");
@@ -755,5 +782,6 @@ int main() {
         test_memory_math_and_profiles();
         test_mtp_window();
         test_tree_rank();
+        test_cache_distribution();
     });
 }

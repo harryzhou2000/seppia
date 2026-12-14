@@ -2237,6 +2237,8 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
             }
         }
     }
+    moe_host::redistribute(p, layer_expert_bytes, min_slots, cfg.kv_grow,
+                           env::str("SEPPIA_QWEN4_MOE_BIAS"));
     return ResidencyPlan{std::move(p), min_slots, elastic_full};
 }
 
@@ -2337,12 +2339,34 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
         ++cached;
     }
     cuda::sync_setup(stream);
+    SEPPIA_CHECK(!plan.uniform_slots || cached == plan.cache_layers,
+                 "layer adjustments require a supported layout");
     if (cached == 0) return;
     if (frequency) log::info("qwen4: frequency-aware expert eviction enabled");
     w.moe_cache_max_slots = slots;
     w.moe_cache_live_slots = slots;
     w.moe_cache_floor_slots = std::min(residency.floor_slots, slots);
     char msg[224];
+    if (plan.uniform_slots > 0) {
+        std::size_t before = 0;
+        std::size_t after = 0;
+        for (const MoeCachePlane& plane : w.moe_cache_planes) {
+            before += math::align_up(static_cast<std::size_t>(plan.uniform_slots) * plane.stride_bytes,
+                                     plane.heap.granularity_bytes());
+            after += plane.heap.mapped_bytes();
+        }
+        SEPPIA_CHECK(after <= before, "adjusted expert weights require more mapped pages");
+        w.moe_cache_floor_slots = slots;
+        std::snprintf(msg, sizeof(msg),
+                      "qwen4: moe-cache mean=%d/%d layers=%d range=%d..%d "
+                      "(%.2f GiB VRAM), %.2f GiB pinned host",
+                      plan.uniform_slots, experts, cached, slots,
+                      *std::max_element(plan.slots.begin(), plan.slots.end()),
+                      static_cast<double>(vram) / k_gib_bytes,
+                      static_cast<double>(cuda::PinnedHost::total_pinned_bytes()) / k_gib_bytes);
+        log::info(msg);
+        return;
+    }
     std::snprintf(msg, sizeof(msg),
                   "qwen4: moe-cache %d/%d slots x %d layers (%.2f GiB VRAM), %.2f GiB pinned host",
                   slots, experts, cached, static_cast<double>(vram) / k_gib_bytes,
