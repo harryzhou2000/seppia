@@ -222,6 +222,7 @@ struct State {
     bool split_up = false;
     bool stage_down = false;
     bool prefill_pipeline = false;
+    bool gdn_single_stage = false;
     int required_prefill_chunk = 0;
     int max_ctx = 0;
     int mapped_ctx = 0;

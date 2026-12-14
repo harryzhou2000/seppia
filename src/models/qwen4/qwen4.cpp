@@ -265,6 +265,12 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         weights_->hash = math::hash_combine(weights_->hash, math::fnv1a64("q4k.branch_order.v1"));
         log::info("qwen4: branch-local Q4_K reduction enabled");
     }
+    state_->gdn_single_stage = env::flag("SEPPIA_QWEN4_GDN_SINGLE_STAGE").value_or(false);
+    if (state_->gdn_single_stage) {
+        weights_->hash =
+            math::hash_combine(weights_->hash, math::fnv1a64("qwen4.gdn_single_stage.v1"));
+        log::info("qwen4: single-stage GDN prefill enabled");
+    }
     state_->has_ple = weights_->has_ple_table && model_.ple_layer_idx >= 0 &&
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();

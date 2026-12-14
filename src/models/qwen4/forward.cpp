@@ -1045,7 +1045,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
     } else {
         auto g_buf = c.alloc<float>(tokens, shape.v_heads);
         auto beta_buf = c.alloc<float>(tokens, shape.v_heads);
-        const std::size_t wy_bytes = kernels::gdn::prefill_workspace_bytes(shape, tokens);
+        const std::size_t wy_bytes =
+            state_->gdn_single_stage ? 0 : kernels::gdn::prefill_workspace_bytes(shape, tokens);
         auto wy_buf =
             wy_bytes > 0 ? c.alloc<uint8_t>(1, static_cast<int>(wy_bytes)) : nn::Tensor<uint8_t>{};
         if (!c.is_measuring()) {
