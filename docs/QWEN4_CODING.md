@@ -1,16 +1,18 @@
 # Qwen4 IQ4 coding experiments on SM89
 
-This branch starts from [Seppia main 80587d0](https://github.com/sfumato-ai/seppia/commit/80587d00cd27459cfc9cb71cd83437133e5ad1a9). The experimental switches default to off. They do not change GGUFs, the OpenAI request format or the normal DFlash2 proposal distribution. Settings that change proposals or prompt numerics are listed separately.
+This branch includes [Seppia main `a6af8e6`](https://github.com/sfumato-ai/seppia/commit/a6af8e60ddd299731595009cd28ec717bf28f015). All experimental switches default to off. They require no GGUF conversion or API changes.
 
-[Measurements and limits](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-coding.md) · [Kernel profiles](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-coding-kernels.md) · [Reproduction](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-coding-reproduction.md)
+[RTX 4080 results](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-4080.md) · [Numerical checks](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-4080-numerics.md) · [Kernel profiles](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-coding-kernels.md) · [Reproduction](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-4080-reproduction.md)
 
-For one cached Django request, use plain DFlash2 with resident experts if they fit. On the modified 32 GiB RTX 4080, the first three switches below raised live decode from 352.8 to 358.5 tok/s at 32K and 384.4 to 391.0 tok/s at 64K. The 32K timing ranges overlap. With a software 16 GiB ceiling and growing KV, the combined settings reached 329.1 and 353.3 tok/s. These are medians at [`5667d3a`](https://github.com/harryzhou2000/seppia/commit/5667d3a80ce695b3bda644287503c928add8a24b) with 8,205 new input tokens, 4,096 generated tokens and the standard 2,048-row prefill cap. They reproduce upstream plain's replies and 154/164 greedy HumanEval. The [separate guarded FullTree path](https://github.com/harryzhou2000/seppia/tree/codex/qwen4-geforce) remains available at 157/164.
+For cached Django on the modified 32 GiB RTX 4080, use plain DFlash2 and keep experts resident if they fit. Under the 16 GiB software ceiling, prefer growing KV unless you need a full reservation at startup. The [previous comparison](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-coding.md) covers the original branch base and 512K runs. Guarded [FullTree](https://github.com/harryzhou2000/seppia/tree/codex/qwen4-geforce) remains a separate 157/164 option.
 
 ## What to run
 
 Use the Qwen4-35B-A3B Unsloth UD-IQ4_XS GGUF and both shards. Gate and up experts must be IQ4_XS and down experts Q4_K for the staging experiment. The GPU reads the IQ4_NL Engram table from pinned host RAM. The ordinary token embedding also uses GPU-accessible host memory. A separate CPU expert worker is unnecessary. Offloading every expert layer needs another 16.70 GiB of pinned host memory in this configuration.
 
-Start a fresh PowerShell session for each comparison, with the [benchmark repository](https://github.com/harryzhou2000/Qwen4-cpp) as the working directory. Set `$server` to the ordinary Release SM89 executable from this branch. The relative paths assume the benchmark repository's model layout and the five-layer DFlash2 directory. Sampling in the benchmark is greedy with no penalties. Seven proposed nodes and the anchor occupy eight target rows.
+Start a fresh PowerShell session for each comparison, with the [benchmark repository](https://github.com/harryzhou2000/Qwen4-cpp) as the working directory. Set `$server` to the ordinary Release SM89 executable from this branch. The relative paths assume the benchmark repository's model layout and the five-layer DFlash2 directory. HumanEval uses one nearly deterministic greedy pass with thinking off. The live coding benchmark also tests high thinking effort with temperature 1, top-k 20, top-p 0.95 and no penalties. Seven proposed nodes and the anchor occupy eight target rows.
+
+The [download script](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/scripts/download_model.py) accepts separate `iq4`, `dflash2` and `tokenizer` packs. Pass `--verify` to compare local files with the pinned revisions. Here `draft=int8` selects the loader policy. These dimensions also use group-32 INT4 for the draft attention output and MLP projections, plus a compact Q4 draft head. The target head remains Q6_K.
 
 ~~~powershell
 $server = 'C:/bench/seppia/build/sm89/seppia.exe'
@@ -21,6 +23,19 @@ $env:CUDA_DEVICE_ORDER = 'PCI_BUS_ID'
 $env:SEPPIA_PLE_PREFAULT = '1'
 $env:SEPPIA_KV_HOST_BUDGET = 'off'
 ~~~
+
+### Prefill controls for the accuracy and repeatability tests
+
+For the tested arithmetic, set these before either placement below. To compare with unmodified main, start with the common setup alone. Each variable is independent.
+
+~~~powershell
+$env:SEPPIA_QWEN4_GDN_SINGLE_STAGE = '1'
+$env:SEPPIA_QWEN4_ORDERED_SPARSE = '1'
+~~~
+
+* `GDN_SINGLE_STAGE` requests zero WY workspace and selects the existing one-stage Gated DeltaNet prefill. On this build, plain DFlash2 scored 153/164 on greedy HumanEval with the upstream scan and 154/164 with this change. The pass set gained two tasks and lost one. Repeat the suite before drawing conclusions about other configurations.
+* `ORDERED_SPARSE` routes sparse prefill through the existing single-query implementation. It leaves index selection, KV precision, dense attention and decode alone. Keeping the per-query reduction order fixed made our repeated FP8 attention inputs bitwise stable. It can cost first-token latency when neighboring queries select many of the same blocks. It does not guarantee deterministic generation.
+* Each arithmetic control contributes a separate version key to the parked cache fingerprint. Expect a cold start when changing either one. The three speed switches below reuse the checkpoint for the same arithmetic policy.
 
 ### Resident experts
 
@@ -65,15 +80,14 @@ The budget is a placement input. On the test board we also sampled total board m
 
 ### Prefill with host-backed experts
 
-For SM89 Qwen4-35B with FP8 KV and GPU access to the pinned n-gram table, add these variables **before starting the server**. The default Qwen4 batch cap is 2,048. A larger cap reduces the number of times an offloaded expert may have to cross PCIe during a long prefill.
+For SM89 Qwen4-35B with FP8 KV and GPU access to the pinned n-gram table, add these variables **before starting the server**. The measured SM89 profile picked 2,048 rows without an override. A larger cap reduces the number of times an offloaded expert may have to cross PCIe during a long prefill.
 
 ~~~powershell
-$env:SEPPIA_QWEN4_WIDE_PREFILL = '1'
-$env:SEPPIA_PREFILL_CHUNK = '8192'
+$env:SEPPIA_PREFILL_CHUNK = '4096'
 $env:SEPPIA_QWEN4_PREFILL_PIPELINE = '1'
 ~~~
 
-* The first two controls work together. Use 4,096 if memory is tight. The wider batches increase the measured scratch requirement, printed as `qwen4: wide prefill chunk=… scratch=…`. Changing the limit changes the checkpoint fingerprint. Larger batches may change numerical results even with greedy sampling. In this study 4,096 and 8,192 preserved the two plain DFlash2 streams. Unusual multiples of 128 such as 2,176, 4,224 and 8,320 changed the answers.
+* Main now supports `SEPPIA_PREFILL_CHUNK` directly. The capped comparison uses 4,096 rows on both builds. Check for a clamp in the startup log. The fork reports the extra workspace as `qwen4: wide prefill chunk=… scratch=…`. The earlier `SEPPIA_QWEN4_WIDE_PREFILL=1` experiment requires a specific larger chunk, rejects a clamp and adds a separate fingerprint. It is unnecessary for native chunk selection. Larger batches may change numerical results even with greedy sampling. In this study 4,096 and 8,192 preserved the two plain DFlash2 streams. Unusual multiples of 128 such as 2,176, 4,224 and 8,320 changed the answers.
 * `PREFILL_PIPELINE` works separately on cached IQ4_XS gate/up and Q4_K down weights. For at least 512 rows it alternates two buffers of up to 32 experts. The auxiliary stream stages a missing group while the main stream runs the cached group or the previous batch. Each direction uses a stream event. There is no new host wait inside the loop. The scratch allocator accounts for both buffers. Smaller batches retain the serial path.
 * A chat request may contain a checkpoint before the generation prompt. For the benchmark's 8,205 new tokens the server first processes 8,201 tokens and saves the checkpoint. A four-token prompt follows. Even a cap of 8,320 cannot combine those two segments.
 
@@ -89,6 +103,8 @@ $env:SEPPIA_QWEN4_PREFILL_PIPELINE = '1'
 * `SEPPIA_QWEN4_TREE_RANK=1.25,0.95,4` sets the greedy proposal temperature, depth decay and maximum width. These are the default values. The target sampler remains greedy. Changing the tree can change numerical results when verification batches differ.
 * [Hybrid controls](QWEN4_HYBRID.md) cover suffix drafting and branch-local arithmetic. `SEPPIA_DFLASH2_COPY=narrow` and `probe` are additional hybrid controls. Both fell below the 154/164 gate. Leave the copy policy unset for the main measurements.
 
+For clients that explicitly send a positive temperature with top-k 1, `SEPPIA_QWEN4_GREEDY_TOP1=1` is an independent workaround. It sends those requests through greedy selection in both ordinary and speculative decode. In the short Q6_K head test this restored the greedy answer. Leave it unset for the recorded performance and HumanEval configurations.
+
 ## Verification
 
 Use the build and test setup in [DEVELOPMENT.md](DEVELOPMENT.md). After building the test targets, run the following from the source root.
@@ -96,9 +112,22 @@ Use the build and test setup in [DEVELOPMENT.md](DEVELOPMENT.md). After building
 ~~~powershell
 python scripts/perf_lint.py --strict
 ctest --test-dir build/sm89 -L cpu --output-on-failure
-ctest --test-dir build/sm89 --output-on-failure -R '^(kernels_dense_gemv|kernels_moe_cache|kernels_moe_experts|kernels_head_sample|kernels_pruned_unembed|dflash2_kernels|nn_moe_prefill)$'
+ctest --test-dir build/sm89 --output-on-failure -R '^(models_logprob_capture_gpu|dflash2_kernels|kernels_head_sample|kernels_pruned_unembed|kernels_dense_gemv|kernels_moe_cache|kernels_moe_experts|nn_moe_prefill|kernels_pdl_graph|nn_primitives|kernels_gqa_qsa|kernels_gdn)$'
+foreach ($tool in 'memcheck', 'synccheck') {
+    compute-sanitizer --error-exitcode 9 --tool $tool --kernel-name kns=gqa_prefill_sparse_tc_kernel build/sm89/test_kernels_gqa_qsa.exe
+    if ($LASTEXITCODE) { throw "Failed $tool" }
+}
+$objects = Get-ChildItem 'build/sm89/CMakeFiles/seppia_kernels_*.dir/src/kernels/*/*.cu.obj' |
+    Where-Object { $_.Name -in 'gqa_prefill.cu.obj','gemv.cu.obj','s8tc.cu.obj','cache.cu.obj','down.cu.obj' } |
+    Select-Object -ExpandProperty FullName
+if ($objects.Count -ne 5) { throw 'Check the build directory and object names' }
+python scripts/check_spills.py --strict-hot --jobs 1 @objects
 ~~~
 
 The tests cover parameter validation, budget arithmetic, slot growth and shrinkage, duplicate routes, hit and miss partitioning and numerical parity. The staged tests poison inactive activations and check the output for all hits, no hits and mixed routes. The prefill test compares resident, serial and overlapped IQ4_XS/Q4_K output bits, including partial and empty groups. Serve with the controls unset to check default behavior. Use the benchmark's isolated forced-token executable only to measure matched continuations.
 
-On the Windows SM89 build of [`207135d`](https://github.com/harryzhou2000/seppia/commit/207135ddba83101967d364be9e6698c5b7a94ea4), strict performance lint, 37 CPU tests and the seven focused GPU tests above passed. Compute Sanitizer reported zero errors with `memcheck` and `synccheck` on `test_nn_moe_prefill`. With the experimental controls unset, both `5667d3a` and `207135d` reproduced the corresponding upstream plain and hybrid HumanEval digests and the two live Django replies with resident experts and fixed 536,576-position KV under the 16 GiB ceiling. Other models, multiple users, non-greedy sampling and unaffected GPU architectures were outside this performance study.
+At [`2a89d48`](https://github.com/harryzhou2000/seppia/commit/2a89d48ce2ab2daf35d0a2aedae8ecd4761fb7e2), strict performance lint, 38 CPU tests and the 12 GPU tests above passed on Windows with the CUDA 13.5 toolkit. Ordered sparse tests compare the raw BF16 result between an eager launch and two graph launches on poisoned output, then check against a separate decode path. The grouped path still runs by default. The compiled SM89 instructions in the attention prefill object matched main. The style scanner reports the same 37 flags in 22 files as the upstream snapshot.
+
+Compute Sanitizer reported zero errors in the selected sparse kernel under memcheck and synccheck. The five SM89 objects above contained 5,672 entries with zero reported stack bytes, local bytes or local load/store instructions. These checks cover the measured Windows build only.
+
+With all experiments disabled, the fork reproduced all 164 resident HumanEval responses from main. With the two prefill controls enabled, the three speed switches reproduced all 164 responses from the same binary without the speed switches. Long greedy outputs can vary on main itself. Compare the logged proposal rounds as well as the stream hashes. The 16 GiB limit is software-enforced on a larger physical board. Other architectures, toolkit versions and model families need their own verification.
