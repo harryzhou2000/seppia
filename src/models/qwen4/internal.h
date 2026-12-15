@@ -264,6 +264,7 @@ struct State {
     bool greedy_top1 = false;
     bool fixed_eight = false;
     bool hc_eight = false;
+    bool hc_four_warps = false;
     bool overlap_down = false;
     bool split_up = false;
     bool stage_down = false;

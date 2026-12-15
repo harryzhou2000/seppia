@@ -666,6 +666,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
         if (!c.is_measuring()) {
             kernels::dense::SiluQ8Spec spec{};
             spec.fixed_eight = state_->hc_eight;
+            spec.four_warps = state_->hc_four_warps;
             spec.silu_rows = hc_lowrank;
             spec.tail_rows = tail_rows;
             spec.pre_scale = 1.0f / static_cast<float>(hc_count);

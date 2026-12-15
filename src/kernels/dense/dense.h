@@ -91,6 +91,7 @@ struct SiluQ8Spec {
     int q8_in_slot = 0;
     int q8_out_slot = 1;
     bool fixed_eight = false;
+    bool four_warps = false;
 };
 static_assert(std::is_trivially_copyable_v<SiluQ8Spec>);
 static_assert(!std::is_polymorphic_v<SiluQ8Spec>);

@@ -2090,8 +2090,9 @@ void run_s8tc_bench(const GpuContext& ctx) {
     }
 }
 
-void test_s8tc_silu_graph(const GpuContext& ctx, const uint16_t* x, const weights::Dense& w,
-                          dense::SiluQ8Spec spec, int m, int sms) {
+std::vector<uint8_t> test_s8tc_silu_graph(const GpuContext& ctx, const uint16_t* x,
+                                          const weights::Dense& w, dense::SiluQ8Spec spec,
+                                          int m, int sms) {
     auto facts = ctx.facts;
     facts.sms = sms;
     const auto stream = ctx.stream.get();
@@ -2102,13 +2103,13 @@ void test_s8tc_silu_graph(const GpuContext& ctx, const uint16_t* x, const weight
     DeviceArray<float> tail(static_cast<std::size_t>(m) * spec.tail_rows);
     std::vector<uint8_t> expected;
     void* generic = nullptr;
-    const bool specialized = m == 8 && sms == 76;
+    const bool specialized = m == 8 && sms == 76 && spec.tail_rows == 4;
     for (bool fixed : {false, true}) {
         spec.fixed_eight = fixed;
         cuda::Graph graph;
         graph.capture(stream, [&] {
-            dense::gemv_silu_q8(x, m, w.cols, w, spec, true, nullptr, tail.get(), facts,
-                                ctx.paths, stream);
+            dense::gemv_silu_q8(x, m, w.cols, w, spec, true, nullptr,
+                                spec.tail_rows ? tail.get() : nullptr, facts, ctx.paths, stream);
             cudaStreamCaptureStatus status{};
             cudaGraph_t g = nullptr;
             CUDA_CHECK(cudaStreamGetCaptureInfo(stream, &status, nullptr, &g));
@@ -2121,27 +2122,33 @@ void test_s8tc_silu_graph(const GpuContext& ctx, const uint16_t* x, const weight
             CUDA_CHECK(cudaGraphKernelNodeGetParams(node, &params));
             if (!fixed) generic = params.func;
             SEPPIA_TEST_CHECK((generic != params.func) == (fixed && specialized));
-            if (specialized) {
-                SEPPIA_TEST_CHECK(params.gridDim.x == 9 && params.gridDim.y == 8);
-                SEPPIA_TEST_EQ(params.blockDim.x, 512u);
-            }
+            SEPPIA_TEST_EQ(params.gridDim.x, spec.tail_rows ? 9u : 8u);
+            SEPPIA_TEST_EQ(params.gridDim.y, sms == 76 ? 8u : (spec.tail_rows ? 14u : 16u));
+            SEPPIA_TEST_EQ(params.blockDim.x, spec.four_warps && m > 1 ? 256u : 512u);
         });
         graph.instantiate(stream);
         for (uint8_t poison : {uint8_t{0x55}, uint8_t{0xAA}}) {
-            CUDA_CHECK(cudaMemsetAsync(q8.qs, poison, values, stream));
-            CUDA_CHECK(cudaMemsetAsync(q8.ds, poison, scales, stream));
+            CUDA_CHECK(cudaMemsetAsync(q8.qs, poison, values + 1, stream));
+            CUDA_CHECK(cudaMemsetAsync(q8.ds, poison, scales + 1, stream));
             tail.poison(poison, stream);
             graph.launch(stream);
             ctx.sync();
-            std::vector<uint8_t> actual(values + scales + tail.bytes());
-            CUDA_CHECK(cudaMemcpy(actual.data(), q8.qs, values, cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(actual.data() + values, q8.ds, scales, cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(actual.data() + values + scales, tail.get(), tail.bytes(),
+            std::vector<uint8_t> actual(values + scales + tail.bytes() + 1);
+            CUDA_CHECK(cudaMemcpy(actual.data(), q8.qs, values + 1, cudaMemcpyDeviceToHost));
+            SEPPIA_TEST_EQ(actual[values], poison);
+            CUDA_CHECK(cudaMemcpy(actual.data() + values, q8.ds, scales + 1,
                                   cudaMemcpyDeviceToHost));
+            SEPPIA_TEST_EQ(actual[values + scales], poison);
+            if (tail.bytes()) {
+                CUDA_CHECK(cudaMemcpy(actual.data() + values + scales, tail.get(), tail.bytes(),
+                                      cudaMemcpyDeviceToHost));
+            }
+            actual.pop_back();
             if (expected.empty()) expected = actual;
             SEPPIA_TEST_CHECK(actual == expected);
         }
     }
+    return expected;
 }
 
 bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
@@ -2274,9 +2281,26 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
             std::vector<double> mr_d(mr.begin(), mr.end());
 
             if (m == 8) {
-                test_s8tc_silu_graph(ctx, dxn.get(), w_dn, sspec, m, 76);
-                test_s8tc_silu_graph(ctx, dxn.get(), w_dn, sspec, m - 1, 76);
-                test_s8tc_silu_graph(ctx, dxn.get(), w_dn, sspec, m, 128);
+                auto head = w_dn;
+                head.rows = silu_rows;
+                for (bool four : {false, true}) {
+                    auto layer_spec = sspec;
+                    layer_spec.four_warps = four;
+                    auto head_spec = layer_spec;
+                    head_spec.tail_rows = 0;
+                    for (int batch : {1, 2, 7, 8}) {
+                        const auto layer_out =
+                            test_s8tc_silu_graph(ctx, dxn.get(), w_dn, layer_spec, batch, 76);
+                        const auto head_out =
+                            test_s8tc_silu_graph(ctx, dxn.get(), head, head_spec, batch, 76);
+                        SEPPIA_TEST_EQ(head_out.size() + batch * tail_rows * sizeof(float),
+                                       layer_out.size());
+                        SEPPIA_TEST_CHECK(
+                            std::equal(head_out.begin(), head_out.end(), layer_out.begin()));
+                    }
+                    test_s8tc_silu_graph(ctx, dxn.get(), w_dn, layer_spec, m, 128);
+                    test_s8tc_silu_graph(ctx, dxn.get(), head, head_spec, m, 128);
+                }
                 auto facts = ctx.facts;
                 facts.sms = 76;
                 dense::gemv_silu_q8(dxn.get(), m, cols, w_dn, sspec, false, silu_s8.get(),
@@ -2315,15 +2339,17 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
                 }
             }
 
-            for (int test_sms : {82, 128, 188}) {
+            for (int test_sms : {76, 82, 128, 188}) {
                 gpu::Facts f_sms = ctx.facts;
                 f_sms.sms = test_sms;
+                auto schedule = sspec;
+                schedule.four_warps = test_sms == 76;
                 for (int rep = 0; rep < 2; ++rep) {
                     silu_s8.poison_nan(ctx.stream.get());
                     tail_s8.poison_nan(ctx.stream.get());
                     mix_s8.poison_nan(ctx.stream.get());
                     tap_s8.poison_nan(ctx.stream.get());
-                    dense::gemv_silu_q8(dxn.get(), m, cols, w_dn, sspec, false, silu_s8.get(),
+                    dense::gemv_silu_q8(dxn.get(), m, cols, w_dn, schedule, false, silu_s8.get(),
                                         tail_s8.get(), f_sms, ctx.paths, ctx.stream.get());
                     dense::gemv_gated_mix(silu_s8.get(), dxn.get(), m, 256, w_up, mspec, true,
                                           mix_s8.get(), f_sms, ctx.paths, ctx.stream.get());

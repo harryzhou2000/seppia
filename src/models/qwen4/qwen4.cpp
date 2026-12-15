@@ -224,6 +224,23 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         log::info("qwen4: fixed eight-row HC enabled");
     }
     weights_ = load_weights(cfg_, model_, stream_.get());
+    state_->hc_four_warps = env::flag("SEPPIA_QWEN4_HC_FOUR_WARPS").value_or(false);
+    if (state_->hc_four_warps) {
+        SEPPIA_CHECK(cfg_.facts.cc() == 89, "four-warp HC requires SM89");
+        const auto check_down = [](const weights::Dense& w) {
+            SEPPIA_CHECK(w.format == weights::DenseFormat::q8_0 &&
+                             w.layout == weights::DenseLayout::s8tc_16x32 && w.data != nullptr,
+                         "four-warp HC requires Q8_0 S8TC down projections");
+        };
+        check_down(weights_->hc_head.down);
+        for (const auto& layer : weights_->layers) {
+            check_down(layer.hc_attn.down_inject);
+            check_down(layer.hc_mlp.down_inject);
+        }
+        weights_->hash =
+            math::hash_combine(weights_->hash, math::fnv1a64("qwen4.hc_four_warps.v1"));
+        log::info("qwen4: four-warp HC reduction enabled");
+    }
     const auto overlap = env::str("SEPPIA_QWEN4_MOE_OVERLAP");
     state_->stage_down = overlap == "stage";
     state_->split_up = state_->stage_down || overlap == "split";
