@@ -1,6 +1,6 @@
 # Qwen4 IQ4 coding experiments on SM89
 
-This branch includes [Seppia main `a6af8e6`](https://github.com/sfumato-ai/seppia/commit/a6af8e60ddd299731595009cd28ec717bf28f015). All experimental switches default to off. They require no GGUF conversion or API changes.
+This branch includes [Seppia main `9123773`](https://github.com/sfumato-ai/seppia/commit/9123773462f7c851f601300179e1ef72cfe14e52) with pipelined Gated DeltaNet and sparse attention prefill. All experimental switches default to off. They require no GGUF conversion or API changes.
 
 [RTX 4080 results](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-4080.md) · [Numerical checks](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-4080-numerics.md) · [Kernel profiles](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-coding-kernels.md) · [Reproduction](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-4080-reproduction.md)
 
@@ -33,7 +33,7 @@ $env:SEPPIA_QWEN4_GDN_SINGLE_STAGE = '1'
 $env:SEPPIA_QWEN4_ORDERED_SPARSE = '1'
 ~~~
 
-* `GDN_SINGLE_STAGE` requests zero WY workspace and selects the existing one-stage Gated DeltaNet prefill. On this build, plain DFlash2 scored 153/164 on greedy HumanEval with the upstream scan and 154/164 with this change. The pass set gained two tasks and lost one. Repeat the suite before drawing conclusions about other configurations.
+* `GDN_SINGLE_STAGE` requests zero WY workspace and selects the existing one-stage Gated DeltaNet prefill. Stock plain DFlash2 scored 151/164 on greedy HumanEval at `9123773` and 153/164 on the previous `a6af8e6` build. Enabling both prefill controls scored 154/164 at both revisions. At `9123773` the fork gained four tasks and lost one. Repeat the suite before drawing conclusions about other configurations.
 * `ORDERED_SPARSE` routes sparse prefill through the existing single-query implementation. It leaves index selection, KV precision, dense attention and decode alone. Keeping the per-query reduction order fixed made our repeated FP8 attention inputs bitwise stable. It can cost first-token latency when neighboring queries select many of the same blocks. It does not guarantee deterministic generation.
 * Each arithmetic control contributes a separate version key to the parked cache fingerprint. Expect a cold start when changing either one. The three speed switches below reuse the checkpoint for the same arithmetic policy.
 
@@ -120,14 +120,15 @@ foreach ($tool in 'memcheck', 'synccheck') {
 $objects = Get-ChildItem 'build/sm89/CMakeFiles/seppia_kernels_*.dir/src/kernels/*/*.cu.obj' |
     Where-Object { $_.Name -in 'gqa_prefill.cu.obj','gemv.cu.obj','s8tc.cu.obj','cache.cu.obj','down.cu.obj' } |
     Select-Object -ExpandProperty FullName
-if ($objects.Count -ne 5) { throw 'Check the build directory and object names' }
+$objects += (Get-Item 'build/sm89/CMakeFiles/seppia_kernels_gdn.dir/src/kernels/gdn/prefill.cu.obj').FullName
+if ($objects.Count -ne 6) { throw 'Check the build directory and object names' }
 python scripts/check_spills.py --strict-hot --jobs 1 @objects
 ~~~
 
 The tests cover parameter validation, budget arithmetic, slot growth and shrinkage, duplicate routes, hit and miss partitioning and numerical parity. The staged tests poison inactive activations and check the output for all hits, no hits and mixed routes. The prefill test compares resident, serial and overlapped IQ4_XS/Q4_K output bits, including partial and empty groups. Serve with the controls unset to check default behavior. Use the benchmark's isolated forced-token executable only to measure matched continuations.
 
-At [`2a89d48`](https://github.com/harryzhou2000/seppia/commit/2a89d48ce2ab2daf35d0a2aedae8ecd4761fb7e2), strict performance lint, 38 CPU tests and the 12 GPU tests above passed on Windows with the CUDA 13.5 toolkit. Ordered sparse tests compare the raw BF16 result between an eager launch and two graph launches on poisoned output, then check against a separate decode path. The grouped path still runs by default. The compiled SM89 instructions in the attention prefill object matched main. The style scanner reports the same 37 flags in 22 files as the upstream snapshot.
+At [`4172a7a`](https://github.com/harryzhou2000/seppia/commit/4172a7a24c5a37a4be8f875bb993bb14155e5857), strict performance lint, 38 CPU tests and the 12 GPU tests above passed on Windows with the CUDA 13.5 toolkit. Ordered sparse tests compare the raw BF16 result between an eager launch and two graph launches on poisoned output, then check against a separate decode path. The grouped path still runs by default. All 73,616 SM89 instructions in 31 compiled attention prefill functions matched main. The strict style scanner still fails with the same 37 flags in 22 files as the upstream snapshot.
 
-Compute Sanitizer reported zero errors in the selected sparse kernel under memcheck and synccheck. The five SM89 objects above contained 5,672 entries with zero reported stack bytes, local bytes or local load/store instructions. These checks cover the measured Windows build only.
+Compute Sanitizer reported zero errors in the selected sparse kernel under memcheck and synccheck. The six SM89 objects above contained 5,690 entries on this branch and 5,669 on main, with zero reported stack bytes, local bytes or local load/store instructions. These checks cover the measured Windows build only.
 
 With all experiments disabled, the fork reproduced all 164 resident HumanEval responses from main. With the two prefill controls enabled, the three speed switches reproduced all 164 responses from the same binary without the speed switches. Long greedy outputs can vary on main itself. Compare the logged proposal rounds as well as the stream hashes. The 16 GiB limit is software-enforced on a larger physical board. Other architectures, toolkit versions and model families need their own verification.
