@@ -1788,7 +1788,7 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
                           int silu_rows, int tail_rows, float pre_scale, float tail_scale) {
     static_assert(WarpsPerTile == 4 || WarpsPerTile == 8);
     if constexpr (HcEight) {
-        static_assert(!IsM1 && WarpsPerTile == 4 && Fmt == weights::DenseFormat::q8_0);
+        static_assert(!IsM1 && WarpsPerTile == 8 && Fmt == weights::DenseFormat::q8_0);
         rows = 260;
         cols = 8192;
         active_m = 8;
@@ -1822,7 +1822,7 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
         const auto* tp = w_tiles + static_cast<std::size_t>(tile_idx) * n_blks * k_tb;
         pdl_wait();
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < n_blks / split_k / WarpsPerTile; ++i) {
             const int blk = blk_start + i * blk_stride;
             if (blk < blk1) {
                 const auto tile = fetch_raw_tile<Fmt, Evict>(
@@ -2439,7 +2439,7 @@ void launch_s8tc_silu_q8_cfg(const uint8_t* w_bytes, int rows, int cols, int m, 
     l2::dispatch_evict(use_l2, [&](auto ev_c) {
         constexpr auto k_ev = decltype(ev_c)::value;
         auto fn = s8tc_silu_q8_fused_kernel<Fmt, IsM1, WarpsPerTile, k_ev>;
-        if constexpr (!IsM1 && WarpsPerTile == 4 && Fmt == weights::DenseFormat::q8_0) {
+        if constexpr (!IsM1 && WarpsPerTile == 8 && Fmt == weights::DenseFormat::q8_0) {
             if (spec.fixed_eight && m == 8 && rows == 260 && cols == 8192 && grid.y == 8 &&
                 spec.silu_rows == 256 && spec.tail_rows == 4) {
                 fn = s8tc_silu_q8_fused_kernel<Fmt, IsM1, WarpsPerTile, k_ev, true>;
