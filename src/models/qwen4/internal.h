@@ -223,7 +223,7 @@ struct State {
     bool stage_down = false;
     bool prefill_pipeline = false;
     bool gdn_single_stage = false;
-    bool ordered_sparse = false;
+    kernels::attn::SparseSchedule sparse_schedule = kernels::attn::SparseSchedule::native;
     int required_prefill_chunk = 0;
     int max_ctx = 0;
     int mapped_ctx = 0;

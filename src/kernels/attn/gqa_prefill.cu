@@ -665,7 +665,83 @@ __device__ __forceinline__ void stage_grouped_seal_tile(
     }
 }
 
-template <class Tag, bool RotateQOut = Tag::k_is_seal>
+constexpr int k_union_bits = 12;
+constexpr int k_union_slots = 1 << k_union_bits;
+constexpr int k_bucket_offsets = (k_pf_nw + 1) * k_pf_nw;
+static_assert(k_pf_nw == 4 && k_bucket_offsets <= 32);
+static_assert(k_pf_nw * k_qsa_max_top_blocks < k_union_slots);
+static_assert(k_pf_nw * k_qsa_max_top_blocks * sizeof(uint32_t) <=
+              GqaSparseGroupedSmem<false>::k_ulist_bytes);
+static_assert((k_union_slots + k_bucket_offsets) * sizeof(uint32_t) <=
+              GqaSparseGroupedSmem<false>::k_buf_bytes);
+
+__device__ __forceinline__ int sparse_bucket(uint32_t val) {
+    const uint32_t mask = val & 0xFu;
+    return __popc(mask) >= 2 ? 0 : __ffs(mask);
+}
+
+__device__ __forceinline__ void insert_ordered_block(uint32_t* slots, uint32_t slot,
+                                                     uint32_t entry) {
+    uint32_t cur = atomicCAS(&slots[slot], 0xFFFFFFFFu, entry);
+    while (cur != 0xFFFFFFFFu) {
+        const uint32_t old_key = cur >> 4;
+        const uint32_t key = entry >> 4;
+        if (key <= old_key) {
+            const uint32_t next = key == old_key ? cur | entry : entry;
+            const uint32_t seen = atomicCAS(&slots[slot], cur, next);
+            if (seen != cur) {
+                cur = seen;
+                continue;
+            }
+            if (key == old_key) return;
+            entry = cur;
+        }
+        slot = (slot + 1u) & (k_union_slots - 1u);
+        cur = atomicCAS(&slots[slot], 0xFFFFFFFFu, entry);
+    }
+}
+
+__device__ __forceinline__ void scatter_ordered_blocks(uint32_t* slots, uint32_t* blocks,
+                                                       uint32_t* total) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    auto* const offsets = slots + k_union_slots;
+    if (warp == 0) {
+        const uint32_t n = lane < k_bucket_offsets ? offsets[lane] : 0u;
+        uint32_t sum = n;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t x = __shfl_up_sync(0xFFFFFFFFu, sum, off);
+            if (lane >= off) sum += x;
+        }
+        if (lane < k_bucket_offsets) offsets[lane] = sum - n;
+        if (lane == k_bucket_offsets - 1) *total = sum;
+    }
+    __syncthreads();
+
+#pragma unroll 1
+    for (int i = tid; i < k_union_slots; i += k_pf_nt) {
+        const uint32_t val = slots[i];
+        const int b = val == 0xFFFFFFFFu ? -1 : sparse_bucket(val);
+        const uint32_t peers = __match_any_sync(0xFFFFFFFFu, b);
+        if (b >= 0) {
+            const int leader = __ffs(peers) - 1;
+            uint32_t base = 0;
+            if (lane == leader) {
+                auto& cursor = offsets[b * k_pf_nw + warp];
+                base = cursor;
+                cursor += __popc(peers);
+            }
+            base = __shfl_sync(peers, base, leader);
+            const uint32_t pos = base + __popc(peers & ((1u << lane) - 1u));
+            blocks[pos] = val;
+        }
+        __syncwarp();
+    }
+}
+
+template <class Tag, bool RotateQOut = Tag::k_is_seal, bool Ordered = false>
 __global__ void __launch_bounds__(k_pf_nt, 3)
 gqa_prefill_sparse_grouped_tc_kernel(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate, int gate_head_stride,
@@ -678,6 +754,7 @@ gqa_prefill_sparse_grouped_tc_kernel(
     float scale_log2e, uint16_t* __restrict__ out, const int32_t* __restrict__ remapped_blocks,
     const int32_t* __restrict__ blk_to_slot, int kv_head_offset) {
     using S = GqaSparseGroupedSmem<Tag::k_is_seal>;
+    static_assert(!Ordered || Tag::k_kind == GqaKvKind::fp8);
     extern __shared__ __align__(128) char smc[];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -700,7 +777,7 @@ gqa_prefill_sparse_grouped_tc_kernel(
 
     auto* const htbl = reinterpret_cast<uint32_t*>(s_buf_base);
 #pragma unroll
-    for (int i = tid; i < 4096; i += k_pf_nt) htbl[i] = 0xFFFFFFFFu;
+    for (int i = tid; i < k_union_slots; i += k_pf_nt) htbl[i] = 0xFFFFFFFFu;
     if (tid < 11) s_bkt[tid] = 0u;
     __syncthreads();
 
@@ -715,15 +792,19 @@ gqa_prefill_sparse_grouped_tc_kernel(
             const int blk = row[b_ord];
             if (blk < 0) continue;
             const uint32_t tag = static_cast<uint32_t>(blk) << 4;
-            uint32_t slot = (static_cast<uint32_t>(blk) * 2654435761u) >> 20;
-            while (true) {
-                const uint32_t cur = atomicCAS(&htbl[slot], 0xFFFFFFFFu, tag | bit);
-                if (cur == 0xFFFFFFFFu) break;
-                if ((cur & ~0xFu) == tag) {
-                    atomicOr(&htbl[slot], bit);
-                    break;
+            uint32_t slot = (static_cast<uint32_t>(blk) * 2654435761u) >> (32 - k_union_bits);
+            if constexpr (Ordered) {
+                insert_ordered_block(htbl, slot, tag | bit);
+            } else {
+                while (true) {
+                    const uint32_t cur = atomicCAS(&htbl[slot], 0xFFFFFFFFu, tag | bit);
+                    if (cur == 0xFFFFFFFFu) break;
+                    if ((cur & ~0xFu) == tag) {
+                        atomicOr(&htbl[slot], bit);
+                        break;
+                    }
+                    slot = (slot + 1u) & (k_union_slots - 1u);
                 }
-                slot = (slot + 1u) & 4095u;
             }
         }
     }
@@ -731,11 +812,10 @@ gqa_prefill_sparse_grouped_tc_kernel(
 
     uint32_t c0 = 0u, c1 = 0u, c2 = 0u, c3 = 0u, c4 = 0u;
 #pragma unroll 4
-    for (int i = tid; i < 4096; i += k_pf_nt) {
+    for (int i = tid; i < k_union_slots; i += k_pf_nt) {
         const uint32_t val = htbl[i];
         if (val != 0xFFFFFFFFu) {
-            const uint32_t m = val & 0xFu;
-            const int b = (__popc(m) >= 2) ? 0 : __ffs(m);
+            const int b = sparse_bucket(val);
             c0 += (b == 0);
             c1 += (b == 1);
             c2 += (b == 2);
@@ -744,9 +824,14 @@ gqa_prefill_sparse_grouped_tc_kernel(
         }
     }
     auto reduce_add_bkt = [&](uint32_t c, int b) {
+        if constexpr (Ordered) {
+            const uint32_t n = __reduce_add_sync(0xFFFFFFFFu, c);
+            if (lane == 0) htbl[k_union_slots + b * k_pf_nw + warp] = n;
+        } else {
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) c += __shfl_xor_sync(0xFFFFFFFFu, c, off);
-        if (lane == 0 && c != 0u) atomicAdd(&s_bkt[b], c);
+            for (int off = 16; off > 0; off >>= 1) c += __shfl_xor_sync(0xFFFFFFFFu, c, off);
+            if (lane == 0 && c != 0u) atomicAdd(&s_bkt[b], c);
+        }
     };
     reduce_add_bkt(c0, 0);
     reduce_add_bkt(c1, 1);
@@ -755,26 +840,31 @@ gqa_prefill_sparse_grouped_tc_kernel(
     reduce_add_bkt(c4, 4);
     __syncthreads();
 
-    if (tid == 0) {
-        uint32_t acc = 0u;
+    int n_unique;
+    if constexpr (Ordered) {
+        scatter_ordered_blocks(htbl, u_list, &s_bkt[10]);
+        n_unique = static_cast<int>(s_bkt[10]);
+    } else {
+        if (tid == 0) {
+            uint32_t acc = 0u;
 #pragma unroll
-        for (int b = 0; b < 5; ++b) {
-            s_bkt[5 + b] = acc;
-            acc += s_bkt[b];
+            for (int b = 0; b < 5; ++b) {
+                s_bkt[5 + b] = acc;
+                acc += s_bkt[b];
+            }
+            s_bkt[10] = acc;
         }
-        s_bkt[10] = acc;
-    }
-    __syncthreads();
+        __syncthreads();
 
-    const int n_unique = static_cast<int>(s_bkt[10]);
+        n_unique = static_cast<int>(s_bkt[10]);
 #pragma unroll 4
-    for (int i = tid; i < 4096; i += k_pf_nt) {
-        const uint32_t val = htbl[i];
-        if (val != 0xFFFFFFFFu) {
-            const uint32_t m = val & 0xFu;
-            const int b = (__popc(m) >= 2) ? 0 : __ffs(m);
-            const uint32_t pos = atomicAdd(&s_bkt[5 + b], 1u);
-            if (pos < 2048u) u_list[pos] = val;
+        for (int i = tid; i < k_union_slots; i += k_pf_nt) {
+            const uint32_t val = htbl[i];
+            if (val != 0xFFFFFFFFu) {
+                const int b = sparse_bucket(val);
+                const uint32_t pos = atomicAdd(&s_bkt[5 + b], 1u);
+                if (pos < 2048u) u_list[pos] = val;
+            }
         }
     }
     __syncthreads();
@@ -1375,13 +1465,16 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
 }
 
 constexpr bool can_group_sparse(const GqaPrefill& args) noexcept {
-    return !args.ordered_sparse && args.compress_ratio >= 1 && args.compress_ratio <= 16 &&
+    return args.sparse_schedule != SparseSchedule::per_query &&
+           args.compress_ratio >= 1 && args.compress_ratio <= 16 &&
            (16 % args.compress_ratio) == 0 && args.top_blocks <= k_qsa_max_top_blocks;
 }
 
 static_assert(can_group_sparse(GqaPrefill{.top_blocks = 512, .compress_ratio = 4}));
-static_assert(!can_group_sparse(
-    GqaPrefill{.top_blocks = 512, .compress_ratio = 4, .ordered_sparse = true}));
+static_assert(!can_group_sparse(GqaPrefill{.top_blocks = 512, .compress_ratio = 4,
+                                          .sparse_schedule = SparseSchedule::per_query}));
+static_assert(can_group_sparse(GqaPrefill{.top_blocks = 512, .compress_ratio = 4,
+                                         .sparse_schedule = SparseSchedule::ordered_grouped}));
 
 template <class Tag, bool RotateQOut = Tag::k_is_seal>
 void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
@@ -1414,19 +1507,23 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
         if (can_group_sparse(args)) {
             constexpr std::size_t k_smem =
                 static_cast<std::size_t>(GqaSparseGroupedSmem<Tag::k_is_seal>::k_bytes);
-            set_dynamic_smem_once(gqa_prefill_sparse_grouped_tc_kernel<Tag, RotateQOut>, k_smem,
-                                  true);
+            auto kernel = gqa_prefill_sparse_grouped_tc_kernel<Tag, RotateQOut>;
+            if constexpr (Tag::k_kind == GqaKvKind::fp8) {
+                if (args.sparse_schedule == SparseSchedule::ordered_grouped) {
+                    kernel = gqa_prefill_sparse_grouped_tc_kernel<Tag, RotateQOut, true>;
+                }
+            }
+            set_dynamic_smem_once(kernel, k_smem, true);
             const dim3 grid(static_cast<unsigned>((sparse_tokens + 3) / 4),
                             static_cast<unsigned>(args.shape.kv_heads),
                             static_cast<unsigned>(q_groups));
-            gqa_prefill_sparse_grouped_tc_kernel<Tag, RotateQOut>
-                <<<grid, k_pf_nt, k_smem, stream>>>(
-                    static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate),
-                    gate_hs, gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink,
-                    args.v_sink, args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads,
-                    args.shape.kv_heads, dense_tokens, args.pos0, args.pos_dev, args.tokens, kv_len,
-                    args.selected_blocks, args.top_blocks, args.compress_ratio, scale_log2e,
-                    static_cast<uint16_t*>(args.out), nullptr, nullptr, 0);
+            kernel<<<grid, k_pf_nt, k_smem, stream>>>(
+                static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate),
+                gate_hs, gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink,
+                args.v_sink, args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads,
+                args.shape.kv_heads, dense_tokens, args.pos0, args.pos_dev, args.tokens, kv_len,
+                args.selected_blocks, args.top_blocks, args.compress_ratio, scale_log2e,
+                static_cast<uint16_t*>(args.out), nullptr, nullptr, 0);
             CUDA_CHECK(cudaGetLastError());
         } else {
             constexpr std::size_t k_smem =
@@ -1975,6 +2072,12 @@ void gqa_prefill(const GqaPrefill& args, Stream stream) {
     validate_gqa_shape(args.shape, "gqa_prefill: invalid shape");
     SEPPIA_CHECK(args.pos0 >= 0, "gqa_prefill: negative pos0");
     SEPPIA_CHECK(args.q != nullptr && args.out != nullptr, "gqa_prefill: null q/out");
+    if (args.sparse_schedule == SparseSchedule::ordered_grouped) {
+        SEPPIA_CHECK(args.format == kv::Format::fp8, "gqa_prefill: ordered groups require FP8 KV");
+        SEPPIA_CHECK(args.selected_blocks == nullptr ||
+                         (args.top_blocks > 0 && can_group_sparse(args)),
+                     "gqa_prefill: unsupported ordered group geometry");
+    }
     if (kv::is_sealed(args.format)) {
         SEPPIA_CHECK(args.k_sink != nullptr && args.v_sink != nullptr && args.k_win != nullptr &&
                          args.v_win != nullptr,

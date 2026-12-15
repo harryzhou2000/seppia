@@ -192,6 +192,14 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     }
 
     state_->kv_fmt = resolve_kv_format(cfg_.profile.precision.kv);
+    using kernels::attn::SparseSchedule;
+    constexpr auto k_sparse_env = "SEPPIA_QWEN4_ORDERED_SPARSE";
+    if (env::str(k_sparse_env) == "grouped") {
+        SEPPIA_CHECK(state_->kv_fmt == kv::Format::fp8, "ordered grouped prefill requires FP8 KV");
+        state_->sparse_schedule = SparseSchedule::ordered_grouped;
+    } else if (env::flag(k_sparse_env).value_or(false)) {
+        state_->sparse_schedule = SparseSchedule::per_query;
+    }
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
     state_->join_event = cuda::Event::create();
@@ -271,11 +279,14 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             math::hash_combine(weights_->hash, math::fnv1a64("qwen4.gdn_single_stage.v1"));
         log::info("qwen4: single-stage GDN prefill enabled");
     }
-    state_->ordered_sparse = env::flag("SEPPIA_QWEN4_ORDERED_SPARSE").value_or(false);
-    if (state_->ordered_sparse) {
+    if (state_->sparse_schedule == SparseSchedule::per_query) {
         weights_->hash =
             math::hash_combine(weights_->hash, math::fnv1a64("qwen4.ordered_sparse.v1"));
         log::info("qwen4: ordered sparse prefill enabled");
+    } else if (state_->sparse_schedule == SparseSchedule::ordered_grouped) {
+        weights_->hash =
+            math::hash_combine(weights_->hash, math::fnv1a64("qwen4.ordered_grouped.v1"));
+        log::info("qwen4: ordered grouped FP8 prefill enabled");
     }
     state_->has_ple = weights_->has_ple_table && model_.ple_layer_idx >= 0 &&
                       model_.ple_layer_idx < model_.num_layers &&
