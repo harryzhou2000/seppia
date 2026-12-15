@@ -663,6 +663,7 @@ void test_offload_schedule() {
     SEPPIA_TEST_CHECK(parse_schedule("") == Schedule::off);
     SEPPIA_TEST_CHECK(parse_schedule("off") == Schedule::off);
     SEPPIA_TEST_CHECK(parse_schedule("prefill") == Schedule::prefill);
+    SEPPIA_TEST_CHECK(parse_schedule("overlap") == Schedule::overlap);
     SEPPIA_TEST_THROWS(parse_schedule("unknown"), std::exception);
 }
 

@@ -14,7 +14,82 @@ namespace {
 
 using namespace seppia;
 using namespace seppia::test::l0;
+namespace moe = kernels::moe;
 namespace cache = kernels::moe::cache;
+
+void check_decode(GpuContext& gpu, const nn::MoE& mod, const nn::MoE& resident,
+                  const cache::Table& t, const uint16_t* x, int m) {
+    const auto stream = gpu.stream.get();
+    auto aux = cuda::OwnedStream::create(false);
+    auto start = cuda::Event::create();
+    auto done = cuda::Event::create();
+    const auto policy = nn::moe_policy(gpu.facts, gpu.paths);
+    const auto shape = mod.shape;
+    const int n = m * shape.top_k;
+    const auto wb = moe::workspace_bytes(policy, m, 0, shape);
+    DeviceArray<uint8_t> scratch(wb.scratch_bytes);
+    DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
+    const moe::Workspace ws{scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
+    DeviceArray<int32_t> idx(n), slot(n * 3);
+    DeviceArray<uint16_t> act(n * shape.inter);
+    DeviceArray<float> out(m * shape.hidden);
+    std::vector<float> weights(n);
+    for (int i = 0; i < n; ++i) weights[i] = static_cast<float>(i % 8 + 1) / 36.0f;
+    DeviceArray<float> wt(weights);
+    const nn::MoE::Transfer transfer{aux.get(), start, done};
+    auto down = [&](const int32_t* routes, const kernels::Expert& ex) {
+        moe::down(act.get(), m, routes, wt.get(), ex, nullptr, nullptr, out.get(), nullptr,
+                  ws, policy, stream, shape);
+    };
+    auto step = [&] {
+        auto c = nn::Ctx::over(scratch.get(), scratch.bytes(), stream);
+        mod.cached_up(c, {reinterpret_cast<const __nv_bfloat16*>(x), m, shape.hidden}, idx.get(),
+                      {slot.get(), 3 * m, shape.top_k},
+                      {reinterpret_cast<__nv_bfloat16*>(act.get()), n, shape.inter}, t, transfer);
+        down(slot.get(), mod.experts);
+    };
+    cuda::Graph graph;
+    for (int cut : {48, 23, 0, 7, 48}) {
+        std::vector<int32_t> route(n);
+        for (int i = 0; i < n; ++i) {
+            const int e = i % 48;
+            route[i] = e < cut ? e : t.slots + e;
+        }
+        idx.upload(route);
+        counters.zero(stream);
+        act.poison_nan(stream);
+        moe::up(x, m, idx.get(), resident.experts, act.get(), policy, stream, shape);
+        down(idx.get(), resident.experts);
+        gpu.sync();
+        const auto ref = out.download();
+        SEPPIA_TEST_CHECK(std::all_of(ref.begin(), ref.end(), [](float v) {
+            return std::isfinite(v);
+        }));
+        for (bool capture : {false, true}) {
+            cache::seed(t, stream);
+            act.poison_nan(stream);
+            out.poison_nan(stream);
+            scratch.poison_nan(stream);
+            if (!capture) {
+                step();
+            } else {
+                if (!graph.is_ready()) {
+                    graph.capture(stream, [&] { step(); });
+                    graph.instantiate(stream);
+                }
+                graph.launch(stream);
+            }
+            gpu.sync();
+            const auto got = out.download();
+            SEPPIA_TEST_CHECK(std::memcmp(ref.data(), got.data(), out.bytes()) == 0);
+            const auto counts = counters.download();
+            SEPPIA_TEST_CHECK(std::all_of(counts.begin(), counts.end(),
+                                           [](auto v) { return v == 0; }));
+        }
+    }
+    cache::seed(t, stream);
+    gpu.sync();
+}
 
 void compare_prefill(GpuContext& gpu, bool packed) {
     constexpr int tokens = 512;
@@ -100,6 +175,9 @@ void compare_prefill(GpuContext& gpu, bool packed) {
     auto resident = mod;
     resident.experts.w13 = all_up.get();
     resident.experts.w2 = all_down.get();
+    if (packed) {
+        for (int m : {1, 4, 8}) check_decode(gpu, mod, resident, t, in.get(), m);
+    }
     auto compute = [&](const nn::MoE::Transfer* pipe) {
         const auto bytes = pipe ? parallel.peak_bytes : serial.peak_bytes;
         auto c = nn::Ctx::over(arena.data(), bytes, stream);

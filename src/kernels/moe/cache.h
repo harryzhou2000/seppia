@@ -29,6 +29,11 @@ struct Stats {
     unsigned long long misses = 0;
 };
 
+struct Partition {
+    int32_t* hits = nullptr;
+    int32_t* misses = nullptr;
+};
+
 struct Table {
     int32_t* expert_slot = nullptr;
     int32_t* slot_expert = nullptr;
@@ -56,7 +61,8 @@ std::size_t bytes(int experts, int slots) noexcept;
 Table bind(void* base, int experts, int slots);
 void seed(const Table& t, cudaStream_t stream);
 void resize(Table& t, int live_slots, cudaStream_t stream);
-void remap(const Table& t, const int32_t* idx, int n, int32_t* out, cudaStream_t stream);
+void remap(const Table& t, const int32_t* idx, int n, int32_t* out, cudaStream_t stream,
+           Partition partition = {});
 void split_tiles(const Table& t, const RouteWork& work, TileDesc* hit_tiles, int32_t* hit_n,
                  TileDesc* miss_tiles, int32_t* miss_n, int32_t* miss_experts, int32_t* miss_exp_n,
                  cudaStream_t stream);

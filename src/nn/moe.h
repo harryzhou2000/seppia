@@ -65,6 +65,10 @@ struct MoE {
 
     kernels::moe::WorkspaceBytes workspace_bytes(int max_m, int max_prefill_tokens) const noexcept;
 
+    void cached_up(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
+                   Tensor<std::int32_t> slots, Tensor<__nv_bfloat16> act,
+                   const kernels::moe::cache::Table& cache, const Transfer& transfer) const;
+
     void decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx, const float* wts,
                 const float* conv_w, float* conv_state, float* out_f32,
                 float* conv_hist_f32 = nullptr, const std::uint8_t* tree_mask = nullptr,

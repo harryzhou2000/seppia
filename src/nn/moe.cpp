@@ -184,6 +184,45 @@ kernels::moe::WorkspaceBytes MoE::workspace_bytes(int max_m,
         max_prefill_tokens, shape);
 }
 
+void MoE::cached_up(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
+                    Tensor<std::int32_t> slots, Tensor<__nv_bfloat16> act,
+                    const kernels::moe::cache::Table& cache, const Transfer& transfer) const {
+    namespace mc = kernels::moe::cache;
+    const int n = x.rows * shape.top_k;
+    const bool split = x.rows > 1;
+    SEPPIA_CHECK(x.rows > 0 && x.rows <= kernels::moe::k_max_decode_m && x.cols == shape.hidden &&
+                     n <= 64 && slots.cols == shape.top_k && slots.rows >= x.rows * (split ? 3 : 1) &&
+                     act.rows == n && act.cols == shape.inter && cache.plane_count == 2 &&
+                     cache.planes[0].dst == experts.w13 && cache.planes[1].dst == experts.w2 &&
+                     experts.w13_layout == weights::ExpertLayout::s8tc_16x256 &&
+                     transfer.stream && transfer.stream != c.stream,
+                 "MoE::cached_up requires packed gate/up, two cache planes and a separate stream");
+    const auto policy = moe_policy(detail::resolve_facts(facts), detail::resolve_paths(paths));
+    mc::Partition routes{};
+    if (split) routes = {slots.data + n, slots.data + 2 * n};
+    mc::remap(cache, idx, n, slots.data, c.stream, routes);
+    auto begin = [&] {
+        transfer.consumed.record(c.stream);
+        transfer.consumed.wait(transfer.stream);
+    };
+    auto up = [&](const std::int32_t* selected) {
+        kernels::moe::up(reinterpret_cast<const std::uint16_t*>(x.data), x.rows, selected,
+                         experts, reinterpret_cast<std::uint16_t*>(act.data), policy,
+                         transfer.stream, shape);
+    };
+    auto plane = cache;
+    plane.plane_count = 1;
+    if (split) begin();
+    mc::fill(plane, policy.sms, c.stream);
+    if (split) up(routes.hits);
+    begin();
+    plane.planes[0] = cache.planes[1];
+    mc::fill(plane, policy.sms, c.stream);
+    up(split ? routes.misses : slots.data);
+    transfer.ready.record(transfer.stream);
+    transfer.ready.wait(c.stream);
+}
+
 void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx, const float* wts,
                  const float* conv_w, float* conv_state, float* out_f32, float* conv_hist_f32,
                  const std::uint8_t* tree_mask, const kernels::moe::Workspace& ws) const {

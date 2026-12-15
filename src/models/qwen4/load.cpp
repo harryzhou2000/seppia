@@ -2499,6 +2499,7 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
         return;
     }
     if (w.schedule != moe_host::Schedule::off) log::info("qwen4: pipelined expert prefill");
+    if (w.schedule >= moe_host::Schedule::overlap) log::info("qwen4: overlapping expert decode");
     w.moe_cache_max_slots = slots;
     w.moe_cache_live_slots = slots;
     w.moe_cache_floor_slots = std::min(residency.floor_slots, slots);

@@ -62,7 +62,8 @@ std::vector<std::size_t> select_backed(std::span<const std::size_t> expert_bytes
 Schedule parse_schedule(std::string_view value) {
     if (value.empty() || value == "off") return Schedule::off;
     if (value == "prefill") return Schedule::prefill;
-    parse::fail("SEPPIA_QWEN4_OFFLOAD", value, "expected off or prefill");
+    if (value == "overlap") return Schedule::overlap;
+    parse::fail("SEPPIA_QWEN4_OFFLOAD", value, "expected off, prefill or overlap");
 }
 
 Plan plan(std::span<const std::size_t> expert_bytes, int experts, int min_slots,

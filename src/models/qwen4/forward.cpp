@@ -1541,9 +1541,16 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     nn::Tensor<__nv_bfloat16> up_act{};
     nn::Tensor<float> moe_acc{};
     const kernels::moe::cache::Table& cache = lw.moe.cache;
+    const bool overlap = weights_->schedule >= moe_host::Schedule::overlap && cache.active() &&
+                         state_->aux_stream;
+    const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
+                      &cfg_.profile.precision.paths, shape};
+    const nn::MoE::Transfer transfer{state_->aux_stream.get(), state_->fork_event,
+                                     state_->join_event};
     if (!is_prefill) {
         top_idx = c.alloc<int32_t>(tokens, shape.top_k);
-        slot_idx = cache.is_backed() ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
+        const int rows = overlap && tokens > 1 ? tokens * 3 : tokens;
+        slot_idx = cache.is_backed() ? c.alloc<int32_t>(rows, shape.top_k) : top_idx;
         top_wts = c.alloc<float>(tokens, shape.top_k);
         up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
         moe_acc = c.alloc<float>(tokens, hidden);
@@ -1625,7 +1632,18 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             }
             if (fork_shared) state_->fork_event.record(main_stream);
             kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
-            if (cache.active()) {
+            auto submit_shared = [&] {
+                if (fork_shared) {
+                    state_->fork_event.wait(state_->aux_stream.get());
+                    c.stream = state_->aux_stream.get();
+                }
+                run_shared();
+                c.stream = main_stream;
+            };
+            if (overlap) {
+                submit_shared();
+                moe.cached_up(c, x, top_idx.data, slot_idx, up_act, cache, transfer);
+            } else if (cache.active()) {
                 kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
                                            slot_idx.data, c.stream);
                 kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
@@ -1642,23 +1660,22 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     exl3_ws.bytes, mpol, c.stream, shape);
             } else {
                 auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
-                kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol, c.stream,
-                                 shape);
+                if (!overlap) {
+                    kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol,
+                                     c.stream, shape);
+                }
 
                 kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                             state_->moe_counters, state_->moe_counter_bytes};
                 kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
                                    nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
             }
-            if (fork_shared) {
-                state_->fork_event.wait(state_->aux_stream.get());
-                c.stream = state_->aux_stream.get();
-            }
-            run_shared();
-            if (fork_shared) {
-                state_->join_event.record(state_->aux_stream.get());
-                c.stream = main_stream;
-                state_->join_event.wait(main_stream);
+            if (!overlap) {
+                submit_shared();
+                if (fork_shared) {
+                    state_->join_event.record(state_->aux_stream.get());
+                    state_->join_event.wait(main_stream);
+                }
             }
             const bool emit_q8 = want_next_hc_q8 && next_norm_w != nullptr &&
                                  hc_norm_out.data != nullptr;
@@ -1686,10 +1703,6 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     run_shared();
 
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
-    const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
-                      &cfg_.profile.precision.paths, shape};
-    const nn::MoE::Transfer transfer{state_->aux_stream.get(), state_->fork_event,
-                                     state_->join_event};
     const bool pipeline = weights_->schedule >= moe_host::Schedule::prefill && tokens >= 512 &&
                           cache.is_backed() && state_->aux_stream;
     moe.prefill(c, x, nullptr, moe_bf16, {}, cache.is_backed() ? &cache : nullptr, true,
