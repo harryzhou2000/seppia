@@ -63,7 +63,8 @@ Schedule parse_schedule(std::string_view value) {
     if (value.empty() || value == "off") return Schedule::off;
     if (value == "prefill") return Schedule::prefill;
     if (value == "overlap") return Schedule::overlap;
-    parse::fail("SEPPIA_QWEN4_OFFLOAD", value, "expected off, prefill or overlap");
+    if (value == "frequency") return Schedule::frequency;
+    parse::fail("SEPPIA_QWEN4_OFFLOAD", value, "expected off, prefill, overlap or frequency");
 }
 
 Plan plan(std::span<const std::size_t> expert_bytes, int experts, int min_slots,

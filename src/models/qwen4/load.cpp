@@ -2429,8 +2429,9 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
     for (std::size_t i = 0; i < src.size(); ++i) {
         if (src[i] != nullptr && (total[i] == 0 || total[i] % e != 0)) return 0;
     }
-    std::size_t vram = cache::bytes(experts, slots);
-    cache::Table t = cache::bind(w.heap.alloc(vram, 256), experts, slots);
+    const bool frequency = w.schedule >= moe_host::Schedule::frequency;
+    std::size_t vram = cache::bytes(experts, slots, frequency);
+    cache::Table t = cache::bind(w.heap.alloc(vram, 256), experts, slots, frequency);
     std::array<void*, cache::k_max_planes> dst{};
     std::size_t layer_slot_bytes = 0;
     const int floor_clamped = std::min(floor_slots, slots);
@@ -2500,6 +2501,7 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
     }
     if (w.schedule != moe_host::Schedule::off) log::info("qwen4: pipelined expert prefill");
     if (w.schedule >= moe_host::Schedule::overlap) log::info("qwen4: overlapping expert decode");
+    if (w.schedule >= moe_host::Schedule::frequency) log::info("qwen4: decayed expert frequency");
     w.moe_cache_max_slots = slots;
     w.moe_cache_live_slots = slots;
     w.moe_cache_floor_slots = std::min(residency.floor_slots, slots);

@@ -111,6 +111,7 @@ __global__ void seed_kernel(Table t) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < t.experts) {
         t.expert_slot[tid] = tid < t.slots ? tid : -1;
+        if (t.frequency) t.frequency[tid] = 0;
     }
     if (tid < t.slots) {
         t.slot_expert[tid] = tid;
@@ -142,17 +143,30 @@ __global__ void resize_kernel(Table t, int new_live) {
     if (tid == 0) t.ctl[3] = static_cast<uint32_t>(new_live);
 }
 
-template <bool Split>
+__device__ __forceinline__ uint32_t decay(uint32_t f) {
+    return f - ((f + 127u) >> 7);
+}
+
+__device__ __forceinline__ uint64_t frequency_key(const Table& t, int slot, uint32_t clock) {
+    const int e = t.slot_expert[slot];
+    if (e < 0) return static_cast<uint64_t>(slot);
+    const uint32_t age = min(clock - t.slot_stamp[slot], 65535u);
+    const uint32_t priority = ((decay(t.frequency[e]) + 32u) << 16) / (age + 8u);
+    return (static_cast<uint64_t>(priority) << 32) |
+           (static_cast<uint64_t>(65535u - age) << 16) | static_cast<uint32_t>(slot);
+}
+
+template <bool Frequency, bool Split = false>
 __global__ void __launch_bounds__(k_max_experts)
 remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restrict__ out_idx,
-             Partition partition) {
+             Partition partition = {}) {
     __shared__ RemapSmem sh;
     const int tid = static_cast<int>(threadIdx.x);
     const int stride = static_cast<int>(blockDim.x);
     const uint32_t clock = t.ctl[0] + 1u;
 
     static_assert(1 + k_max_experts / 32 <= 33);
-    if (!Split && n <= 64 && n <= stride) {
+    if (!Frequency && !Split && n <= 64 && n <= stride) {
         const int lane = tid & 31;
         const int warp = tid >> 5;
         if (tid == 0) sh.warp_base[0] = 0;
@@ -208,18 +222,22 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     const int route = (Split && tid < n) ? idx[tid] : 0;
     const bool cached = Split && tid < n && t.expert_slot[route] >= 0;
     const int live = static_cast<int>(t.ctl[3]);
-    if constexpr (Split) {
+    if constexpr (Frequency || Split) {
         if (tid < (t.experts + 31) / 32) sh.requested[tid] = 0;
     } else {
         if (tid < t.experts) sh.state[tid] = 0;
     }
     if (tid < live) {
-        const uint64_t stamp =
-            t.slot_expert[tid] < 0 ? 0ULL : (static_cast<uint64_t>(t.slot_stamp[tid]) + 1ULL);
-        sh.key[tid] = (stamp << 32) | static_cast<uint32_t>(tid);
+        if constexpr (Frequency) {
+            sh.key[tid] = frequency_key(t, tid, clock);
+        } else {
+            const uint64_t stamp =
+                t.slot_expert[tid] < 0 ? 0ULL : (static_cast<uint64_t>(t.slot_stamp[tid]) + 1ULL);
+            sh.key[tid] = (stamp << 32) | static_cast<uint32_t>(tid);
+        }
     }
     __syncthreads();
-    if constexpr (Split) {
+    if constexpr (Frequency || Split) {
         for (int i = tid; i < n; i += stride) {
             const int id = idx[i];
             atomicOr(&sh.requested[id >> 5], 1u << (id & 31));
@@ -234,8 +252,9 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     int slot = -1;
     if (e < t.experts) {
         slot = t.expert_slot[e];
-        if constexpr (Split) {
+        if constexpr (Frequency || Split) {
             want = (sh.requested[e >> 5] & (1u << (e & 31))) != 0;
+            if constexpr (Frequency) t.frequency[e] = decay(t.frequency[e]) + (want ? 64u : 0u);
         } else {
             want = sh.state[e] != 0;
         }
@@ -448,16 +467,16 @@ void validate(const Table& t) {
 
 }  // namespace
 
-std::size_t bytes(int experts, int slots) noexcept {
+std::size_t bytes(int experts, int slots, bool frequency) noexcept {
     const auto e = static_cast<std::size_t>(experts);
     const auto s = static_cast<std::size_t>(slots);
-    return math::align_up(e * sizeof(int32_t), k_align_bytes) +
+    return math::align_up(e * sizeof(int32_t), k_align_bytes) * (frequency ? 2 : 1) +
            math::align_up(s * sizeof(int32_t), k_align_bytes) * 4 +
            math::align_up(k_ctl_words * sizeof(uint32_t), k_align_bytes) +
            math::align_up(sizeof(Stats), k_align_bytes);
 }
 
-Table bind(void* base, int experts, int slots) {
+Table bind(void* base, int experts, int slots, bool frequency) {
     SEPPIA_CHECK(base != nullptr, "moe::cache::bind: null base");
     auto* p = static_cast<std::byte*>(base);
     std::size_t off = 0;
@@ -472,6 +491,7 @@ Table bind(void* base, int experts, int slots) {
     t.expert_slot = static_cast<int32_t*>(take(e * sizeof(int32_t)));
     t.slot_expert = static_cast<int32_t*>(take(s * sizeof(int32_t)));
     t.slot_stamp = static_cast<uint32_t*>(take(s * sizeof(uint32_t)));
+    if (frequency) t.frequency = static_cast<uint32_t*>(take(e * sizeof(uint32_t)));
     t.job_slot = static_cast<int32_t*>(take(s * sizeof(int32_t)));
     t.job_expert = static_cast<int32_t*>(take(s * sizeof(int32_t)));
     t.ctl = static_cast<uint32_t*>(take(k_ctl_words * sizeof(uint32_t)));
@@ -521,9 +541,15 @@ void remap(const Table& t, const int32_t* idx, int n, int32_t* out, cudaStream_t
         const int threads = block_threads(t.experts);
         SEPPIA_CHECK(n <= threads && partition.hits && partition.misses,
                      "moe::cache::remap: invalid partition");
-        remap_kernel<true><<<1, threads, 0, stream>>>(t, idx, n, out, partition);
+        if (t.frequency) {
+            remap_kernel<true, true><<<1, threads, 0, stream>>>(t, idx, n, out, partition);
+        } else {
+            remap_kernel<false, true><<<1, threads, 0, stream>>>(t, idx, n, out, partition);
+        }
+    } else if (t.frequency) {
+        remap_kernel<true><<<1, block_threads(t.experts), 0, stream>>>(t, idx, n, out);
     } else {
-        remap_kernel<false><<<1, block_threads(t.experts), 0, stream>>>(t, idx, n, out, {});
+        remap_kernel<false><<<1, block_threads(t.experts), 0, stream>>>(t, idx, n, out);
     }
     CUDA_CHECK(cudaGetLastError());
 }

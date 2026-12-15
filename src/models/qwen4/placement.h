@@ -10,7 +10,7 @@
 
 namespace seppia::models::qwen4::moe_host {
 
-enum class Schedule : std::uint8_t { off, prefill, overlap };
+enum class Schedule : std::uint8_t { off, prefill, overlap, frequency };
 
 Schedule parse_schedule(std::string_view value);
 
