@@ -30,7 +30,9 @@ struct SlabEvicted {
 
 class Slab {
   public:
-    explicit Slab(std::size_t budget_bytes, std::size_t align_bytes = 256);
+    static constexpr std::size_t k_default_align_bytes = 256;
+    explicit Slab(std::size_t budget_bytes, std::size_t align_bytes = k_default_align_bytes,
+                  std::size_t min_slot_bytes = 0);
 
     std::optional<SlabAllocation> alloc(Entry& entry, std::size_t payload_bytes,
                                         std::vector<SlabEvicted>* evicted_out = nullptr,
@@ -62,12 +64,13 @@ class Slab {
         std::shared_ptr<const Meta> meta;
     };
 
-    std::size_t align_size(std::size_t bytes) const noexcept;
+    std::size_t slot_limit() const noexcept { return budget_bytes_ & ~(align_bytes_ - 1); }
     std::optional<std::size_t> find_gap(std::size_t need_bytes) const;
     SlabEvicted erase_at(std::size_t index, bool superseded);
 
     std::size_t budget_bytes_ = 0;
-    std::size_t align_bytes_ = 256;
+    std::size_t align_bytes_;
+    std::size_t min_slot_bytes_;
     std::size_t used_bytes_ = 0;
     uint64_t next_id_ = 1;
     uint64_t clock_ = 0;

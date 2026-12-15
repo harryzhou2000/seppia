@@ -1,9 +1,12 @@
 #include "seppia/tier.h"
 
 #include "core/cuda_check.h"
+#include "core/log.h"
 #include "core/memory.h"
-#include "core/stream.h"
+#include "core/os.h"
+#include "core/parse.h"
 #include "core/perf.h"
+#include "core/stream.h"
 #include "tier/internal.h"
 #include "tier/slab.h"
 
@@ -15,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -28,11 +32,21 @@ constexpr bool is_spill_id(uint64_t id) noexcept { return (id & k_spill_id_bit) 
 constexpr uint64_t wrap_spill_id(uint64_t id) noexcept { return id | k_spill_id_bit; }
 constexpr uint64_t unwrap_spill_id(uint64_t id) noexcept { return id & ~k_spill_id_bit; }
 
+std::size_t host_min_slot_bytes(std::size_t budget_bytes) {
+    constexpr const char* key = "SEPPIA_KV_HOST_MIN_SLOT_MIB";
+    const std::string value = env::str(key);
+    if (value.empty()) return 0;
+    const auto mib = parse::number<std::size_t>(key, value, value);
+    if (mib > (budget_bytes >> 20)) parse::fail(key, value, "exceeds pinned host budget");
+    if (mib) log::info("tier: host slot minimum " + std::to_string(mib) + " MiB");
+    return mib << 20;
+}
+
 class HostRam final : public Store {
   public:
     HostRam(cuda::PinnedHost pinned, std::unique_ptr<Store> spill_tier)
         : pinned_(std::move(pinned)),
-          slab_(pinned_.bytes()),
+          slab_(pinned_.bytes(), Slab::k_default_align_bytes, host_min_slot_bytes(pinned_.bytes())),
           spill_tier_(std::move(spill_tier)) {}
 
     ~HostRam() noexcept override {

@@ -34,6 +34,8 @@ int main() {
         namespace fs = std::filesystem;
         using namespace seppia;
 
+        constexpr const char* k_min_slot = "SEPPIA_KV_HOST_MIN_SLOT_MIB";
+        test::ScopedEnv unset_slot(k_min_slot, nullptr);
         test::TempDir tmp("seppia_test_tier_disk_pinned");
         const fs::path& dir = tmp.path();
 
@@ -91,8 +93,10 @@ int main() {
         };
 
         {
+            test::ScopedEnv ignored(k_min_slot, "invalid");
             tier::Settings disk_only{};
             disk_only.host_mode = tier::HostMode::disabled;
+            SEPPIA_TEST_CHECK(!tier::make(disk_only, fp, k_total_bytes));
             disk_only.disk_dir = dir;
             disk_only.disk_budget_bytes = std::size_t{64} << 20;
 
@@ -113,6 +117,7 @@ int main() {
         }
 
         {
+            test::ScopedEnv slot(k_min_slot, "4");
             tier::Settings host_and_disk{};
             host_and_disk.host_mode = tier::HostMode::fixed_bytes;
             host_and_disk.host_budget_bytes = std::size_t{4} << 20;
@@ -135,17 +140,55 @@ int main() {
             SEPPIA_TEST_CHECK(store->restore(first->id, dst_spans, stream.get()));
             SEPPIA_TEST_EQ(test::perf_note_count("tier_disk_pageable_h2d"), std::size_t{0});
             SEPPIA_TEST_EQ(store->stats().host->slots_used, 1);
+            SEPPIA_TEST_EQ(store->stats().host->used_bytes, host_and_disk.host_budget_bytes);
             verify_dst();
 
             const auto second = store->find_prefix(prompt, 4);
             SEPPIA_TEST_CHECK(second.has_value());
             SEPPIA_TEST_CHECK(second->resident == tier::Location::host_ram);
+            SEPPIA_TEST_EQ(store->meta(second->id)->payload_bytes, k_total_bytes);
 
             dev_dst_c.zero_async(stream.get());
             dev_dst_s.zero_async(stream.get());
             SEPPIA_TEST_CHECK(store->restore(second->id, dst_spans, stream.get()));
             SEPPIA_TEST_EQ(test::perf_note_count("tier_disk_pageable_h2d"), std::size_t{0});
             verify_dst();
+
+            const auto other =
+                store->park(tier::Entry{{21, 22, 23}, {}, {}, false}, src_spans, stream.get());
+            SEPPIA_TEST_CHECK(other && !store->meta(second->id));
+            const auto spilled = store->find_prefix(prompt, 4);
+            SEPPIA_TEST_CHECK(spilled && spilled->resident == tier::Location::disk);
+            SEPPIA_TEST_EQ(store->meta(spilled->id)->payload_bytes, k_total_bytes);
+            dev_dst_c.zero_async(stream.get());
+            dev_dst_s.zero_async(stream.get());
+            SEPPIA_TEST_CHECK(store->restore(spilled->id, dst_spans, stream.get()));
+            verify_dst();
+            const std::vector<int32_t> other_prompt = {21, 22, 23, 24};
+            const auto displaced = store->find_prefix(other_prompt, 3);
+            SEPPIA_TEST_CHECK(displaced && displaced->resident == tier::Location::disk);
+            SEPPIA_TEST_EQ(store->meta(displaced->id)->payload_bytes, k_total_bytes);
+            SEPPIA_TEST_EQ(store->stats().host->used_bytes, host_and_disk.host_budget_bytes);
+            SEPPIA_TEST_EQ(test::perf_note_count("tier_lru_evict"), std::size_t{2});
+        }
+
+        {
+            tier::Settings fixed{};
+            fixed.host_mode = tier::HostMode::fixed_bytes;
+            fixed.host_budget_bytes = std::size_t{4} << 20;
+            const auto before = cuda::PinnedHost::total_pinned_bytes();
+            for (const char* value : {"-1", "1.5", "junk", "5", "18446744073709551616"}) {
+                test::ScopedEnv slot(k_min_slot, value);
+                SEPPIA_TEST_THROWS((void)tier::make(fixed, fp, k_total_bytes), std::invalid_argument);
+                SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), before);
+            }
+            test::ScopedEnv slot(k_min_slot, "0");
+            auto store = tier::make(fixed, fp, k_total_bytes);
+            SEPPIA_TEST_CHECK(store && store->park(tier::Entry{{1}, {}, {}, false}, src_spans,
+                                                   stream.get()));
+            SEPPIA_TEST_EQ(store->stats().host->used_bytes, k_total_bytes);
+            store.reset();
+            SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), before);
         }
 
         {
