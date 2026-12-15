@@ -375,6 +375,7 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_MTP_SUFFIX` | — | `1` (on) | Integer (`0`/`1`); wrap `--drafter mtp` with suffix-hybrid drafting (`1` = enabled, `0` = pure MTP) |
 | `SEPPIA_HYBRID_STOP_D1` | — | `1` (on) | Integer (`0`/`1`); enable depth-1 MTP confirmation before suffix override in Qwen4 hybrid MTP drafter |
 | `SEPPIA_TREE_SPEC` | — | `0` (off) | Boolean; opt into tree-speculative drafting mode in `DSpark` |
+| `SEPPIA_QWEN4_OFFLOAD` | — | `off` | Opt in to `prefill` to pipeline host expert copies for cached layers at 512 rows or more. |
 | `SEPPIA_PLE_PREFAULT` | — | Auto *(RAM headroom)* | Boolean; force-enable (`1`) or disable (`0`) background mmap prefaulting of Qwen4's PLE n-gram table |
 | `SEPPIA_PLE_PRETOUCH` | — | `1` (on) | Boolean; enable (`1`) or disable (`0`) asynchronous host page pretouching for mmap PLE lookups |
 | `SEPPIA_VISION_RESIDENT` | — | `0` (off) | Boolean; force Qwen4 vision tower weights to stay VRAM-resident instead of streaming on demand |

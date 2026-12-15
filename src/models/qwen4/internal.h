@@ -17,6 +17,7 @@
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
+#include "models/qwen4/placement.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/vision.h"
 #include "nn/ctx.h"
@@ -190,6 +191,7 @@ struct Weights {
     cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
     std::vector<cuda::PinnedHost> moe_pinned;
+    moe_host::Schedule schedule = moe_host::Schedule::off;
     std::vector<MoeCachePlane> moe_cache_planes;
     int moe_cache_max_slots = 0;
     int moe_cache_live_slots = 0;

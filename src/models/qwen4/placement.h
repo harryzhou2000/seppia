@@ -5,9 +5,14 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace seppia::models::qwen4::moe_host {
+
+enum class Schedule : std::uint8_t { off, prefill };
+
+Schedule parse_schedule(std::string_view value);
 
 struct Plan {
     std::vector<int> slots;

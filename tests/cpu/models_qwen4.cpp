@@ -4,6 +4,7 @@
 #include "models/qwen4/arch.h"
 #include "models/qwen4/mtp_window.h"
 #include "models/qwen4/ple.h"
+#include "models/qwen4/placement.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
 #include "gguf_writer.h"
@@ -657,6 +658,14 @@ void test_ple_direct_cache_dedup_collision_and_concurrency() {
     }
 }
 
+void test_offload_schedule() {
+    using namespace q4::moe_host;
+    SEPPIA_TEST_CHECK(parse_schedule("") == Schedule::off);
+    SEPPIA_TEST_CHECK(parse_schedule("off") == Schedule::off);
+    SEPPIA_TEST_CHECK(parse_schedule("prefill") == Schedule::prefill);
+    SEPPIA_TEST_THROWS(parse_schedule("unknown"), std::exception);
+}
+
 void test_mtp_window() {
     using q4::MtpWindow;
     MtpWindow w{32768, 0};
@@ -904,6 +913,7 @@ int main() {
         test_ple_direct_cache_dedup_collision_and_concurrency();
         test_ple_fp8_sharded_and_planes();
         test_memory_math_and_profiles();
+        test_offload_schedule();
         test_mtp_window();
     });
 }

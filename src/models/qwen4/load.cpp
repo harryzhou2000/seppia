@@ -2491,7 +2491,14 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
         ++cached;
     }
     cuda::sync_setup(stream);
-    if (cached == 0) return;
+    if (cached == 0) {
+        if (w.schedule != moe_host::Schedule::off) {
+            perf::state().note("moe_offload", "no cached layers, using original schedule");
+            w.schedule = moe_host::Schedule::off;
+        }
+        return;
+    }
+    if (w.schedule != moe_host::Schedule::off) log::info("qwen4: pipelined expert prefill");
     w.moe_cache_max_slots = slots;
     w.moe_cache_live_slots = slots;
     w.moe_cache_floor_slots = std::min(residency.floor_slots, slots);
@@ -2518,6 +2525,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     cuda::Uploader uploader;
 
     auto w = std::make_unique<Weights>();
+    w->schedule = moe_host::parse_schedule(env::str("SEPPIA_QWEN4_OFFLOAD"));
 
     weights::DenseFormat dense_fmt = cfg.profile.precision.dense;
     if (dense_fmt == weights::DenseFormat::fp8 && !cfg.facts.has_fp8) {
@@ -3024,6 +3032,20 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                       ld.mixed_gate_up_layers(),
                       static_cast<double>(ld.mixed_gate_up_bytes()) / k_gib_bytes);
         log::info(msg);
+    }
+    if (w->schedule != moe_host::Schedule::off) {
+        const bool packed = std::all_of(w->layers.begin(), w->layers.end(), [](const auto& layer) {
+            const auto& ex = layer.moe.experts;
+            return ex.w13_format == weights::ExpertFormat::iq4_xs &&
+                   ex.w2_format == weights::ExpertFormat::q4_k &&
+                   ex.w13_layout == weights::ExpertLayout::s8tc_16x256 &&
+                   ex.w2_layout == weights::ExpertLayout::s8tc_16x256;
+        });
+        const kernels::moe::Shape shape{hidden, moe_inter, experts, model.top_k};
+        if (!packed || !shape.matches(2048, 512, 256)) {
+            perf::state().note("moe_offload", "unsupported expert layout, using original schedule");
+            w->schedule = moe_host::Schedule::off;
+        }
     }
     build_caches(*w, residency, experts, stream);
     w->heap.trim();

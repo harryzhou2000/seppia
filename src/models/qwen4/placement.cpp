@@ -1,5 +1,7 @@
 #include "models/qwen4/placement.h"
 
+#include "core/parse.h"
+
 #include <algorithm>
 #include <limits>
 #include <numeric>
@@ -56,6 +58,12 @@ std::vector<std::size_t> select_backed(std::span<const std::size_t> expert_bytes
 }
 
 }  // namespace
+
+Schedule parse_schedule(std::string_view value) {
+    if (value.empty() || value == "off") return Schedule::off;
+    if (value == "prefill") return Schedule::prefill;
+    parse::fail("SEPPIA_QWEN4_OFFLOAD", value, "expected off or prefill");
+}
 
 Plan plan(std::span<const std::size_t> expert_bytes, int experts, int min_slots,
           std::size_t resident_bytes, std::size_t budget_bytes,
