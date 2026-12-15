@@ -19,6 +19,33 @@ $env:SEPPIA_KV_HOST_BUDGET = 'off'
 
 This is the resident reference on a modified 32 GiB RTX 4080. The n-gram table remains in pinned host memory. Host parking is disabled. The context limit leaves room for a 524,310-token prefix, 8,205 fresh tokens and 4,053 generated tokens with eight positions left over. The measured extensions use shorter prefixes and a 4,096-token allowance.
 
+## Measured settings
+
+The [RTX 4080 comparison](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-4080-packed.md) uses the [measured implementation](https://github.com/harryzhou2000/seppia/commit/d717334e7f50fa70a7faf5e9e254408e2bec55d8). Both the resident and growing-KV selections reproduced all 164 upstream greedy HumanEval responses, with 153 passes. This is a single run per setting with speculation enabled. The [benchmark instructions](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-4080-reproduction.md#packed-expert-comparison) cover replay and live sampling.
+
+Start in a fresh PowerShell session with the baseline variables above. For resident experts, set these three switches before starting the server. This is the `speed` row.
+
+~~~powershell
+$env:SEPPIA_QWEN4_FIXED_EIGHT = '1'
+$env:SEPPIA_QWEN4_HC_EIGHT = '1'
+$env:SEPPIA_QWEN4_TREE_IO = 'direct'
+& $server @common --ctx 536576 --vram-budget auto
+~~~
+
+For the constrained growing-KV `spipe` row, keep the three switches and add the following. The 40 offsets come from [the original route cost table](https://github.com/harryzhou2000/Qwen4-cpp/blob/main/docs/benchmarks/coding/fork-coding-costs.csv). They are specific to this model and were measured on coding input. They can be omitted to test uniform slots on a different workload.
+
+~~~powershell
+$env:SEPPIA_PREFILL_CHUNK = '4096'
+$env:SEPPIA_QWEN4_MOE_ELASTIC = '1'
+$env:SEPPIA_QWEN4_MOE_FREQUENCY = '1'
+$env:SEPPIA_QWEN4_MOE_BIAS = '64,16,32,0,16,0,-16,-16,0,0,-16,-16,0,0,48,-16,-16,0,48,-16,-16,0,0,0,-16,-16,16,-16,0,-16,0,-16,-16,-16,0,0,-16,-16,16,16'
+$env:SEPPIA_QWEN4_MOE_OVERLAP = 'split'
+$env:SEPPIA_QWEN4_PREFILL_PIPELINE = '1'
+& $server @common --ctx 536576 --vram-budget 14848mb
+~~~
+
+For fixed KV, unset `SEPPIA_QWEN4_MOE_ELASTIC` and add `--no-kv-grow`. Check host memory and Windows commit headroom as well as VRAM. These constrained runs pin 16.70 GiB of packed experts plus 10.73 GiB for n-grams in host memory. The 16 GiB ceiling was checked by sampling total board use on a 32 GiB card. Check the observed peak on your own system.
+
 ## Controls
 
 Prefix each name in the table with `SEPPIA_QWEN4_`. Restart the server between configurations.
