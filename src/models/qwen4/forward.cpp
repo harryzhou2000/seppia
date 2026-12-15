@@ -455,7 +455,8 @@ void Qwen4Runtime::run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
     if (q8_ready && kernels::dense::can_prepare_q8_1(w, x.rows)) {
         if (c.is_measuring()) return;
         kernels::dense::gemv_bf16_prepared(x.data, x.rows, w.cols, w, out.data, cfg_.facts,
-                                           cfg_.profile.precision.paths, c.stream, q8_slot);
+                                           cfg_.profile.precision.paths, c.stream, q8_slot,
+                                           state_->fixed_eight);
         return;
     }
     run_linear_bf16(c, w, x, out, prefill_act);
@@ -681,6 +682,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
         if (!want_lo_q8) lo = c.alloc<__nv_bfloat16>(tokens, hc_lowrank);
         if (!c.is_measuring()) {
             kernels::dense::SiluQ8Spec spec{};
+            spec.fixed_eight = state_->hc_eight;
+            spec.four_warps = state_->hc_four_warps;
             spec.silu_rows = hc_lowrank;
             spec.tail_rows = tail_rows;
             spec.pre_scale = 1.0f / static_cast<float>(hc_count);
@@ -728,6 +731,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
     if (use_fused_up) {
         if (!c.is_measuring()) {
             kernels::dense::GatedMixSpec spec{};
+            spec.fixed_eight = state_->hc_eight;
             spec.groups = hc_count;
             spec.group_dim = hidden;
             spec.q8_in_slot = lo_q8_slot;
@@ -1033,7 +1037,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
     } else {
         auto g_buf = c.alloc<float>(tokens, shape.v_heads);
         auto beta_buf = c.alloc<float>(tokens, shape.v_heads);
-        const std::size_t wy_bytes = kernels::gdn::prefill_workspace_bytes(shape, tokens);
+        const std::size_t wy_bytes =
+            state_->gdn_single_stage ? 0 : kernels::gdn::prefill_workspace_bytes(shape, tokens);
         auto wy_buf =
             wy_bytes > 0 ? c.alloc<uint8_t>(1, static_cast<int>(wy_bytes)) : nn::Tensor<uint8_t>{};
         if (!c.is_measuring()) {
@@ -1500,6 +1505,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             pre.pos_dev = pos_dev;
             pre.kv_len = pos_dev ? 0 : (pos0 + tokens);
             pre.selected_blocks = use_sparse ? sel_blocks.data : nullptr;
+            pre.sparse_schedule = state_->sparse_schedule;
             pre.top_blocks = use_sparse ? top_blocks : 0;
             pre.compress_ratio = idx_ratio;
             pre.budget_tokens = idx_budget;
@@ -1509,7 +1515,15 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         }
     }
 
-    run_linear_bf16(c, lw.qsa.o, attn_out, out);
+    const auto& proj = lw.qsa.o;
+    const bool fixed_out = state_->fixed_eight && tokens == 8 &&
+                           proj.layout == weights::DenseLayout::s8tc_16x32 &&
+                           proj.format == weights::DenseFormat::q8_0 &&
+                           kernels::dense::can_prepare_q8_1(proj, tokens);
+    if (fixed_out && !c.is_measuring()) {
+        kernels::dense::prepare_q8_1(attn_out.data, tokens, proj.cols, false, c.stream);
+    }
+    run_linear_bf16_prepared(c, proj, attn_out, out, fixed_out);
     return out;
 }
 
@@ -1541,12 +1555,17 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     nn::Tensor<__nv_bfloat16> up_act{};
     nn::Tensor<float> moe_acc{};
     const kernels::moe::cache::Table& cache = lw.moe.cache;
+    const bool split_up = state_->split_up && cache.is_backed() && tokens > 1;
+    const bool stage_down = state_->stage_down && split_up && tokens == 8;
+    kernels::moe::CachedDown staged{};
     if (!is_prefill) {
         top_idx = c.alloc<int32_t>(tokens, shape.top_k);
-        slot_idx = cache.is_backed() ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
+        slot_idx = cache.is_backed() ? c.alloc<int32_t>(tokens * (split_up ? 3 : 1), shape.top_k)
+                                     : top_idx;
         top_wts = c.alloc<float>(tokens, shape.top_k);
         up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
         moe_acc = c.alloc<float>(tokens, hidden);
+        if (stage_down) staged.terms = c.alloc<float>(tokens * shape.top_k, hidden).data;
     }
     auto run_shared = [&]() {
         auto sh_sc = c.scope();
@@ -1623,42 +1642,86 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 rcall.extra_row_w_bf16 = lw.moe.shared_gate_inp.data;
                 rcall.extra_row_out_bf16 = shared_gate.data;
             }
+            const bool overlap_down = state_->overlap_down && cache.active();
+            const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
+            auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
+            const kernels::moe::LaunchPolicy mpol =
+                nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
+            kernels::moe::cache::Partition routes{};
+            const kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
+                                              state_->moe_counters, state_->moe_counter_bytes};
+            auto submit_shared = [&]() {
+                if (fork_shared) {
+                    state_->fork_event.wait(state_->aux_stream.get());
+                    c.stream = state_->aux_stream.get();
+                }
+                run_shared();
+                c.stream = main_stream;
+            };
+            auto join_aux = [&]() {
+                state_->join_event.record(state_->aux_stream.get());
+                state_->join_event.wait(main_stream);
+            };
+            auto advance_aux = [&]() {
+                state_->fork_event.record(main_stream);
+                state_->fork_event.wait(state_->aux_stream.get());
+            };
             if (fork_shared) state_->fork_event.record(main_stream);
             kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
             if (cache.active()) {
-                kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
-                                           slot_idx.data, c.stream);
-                kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
+                const int n = tokens * shape.top_k;
+                if (split_up) routes = {slot_idx.data + n, slot_idx.data + 2 * n};
+                kernels::moe::cache::remap(cache, top_idx.data, n, slot_idx.data, c.stream, routes);
+                if (overlap_down) {
+                    auto plane = cache;
+                    plane.plane_count = 1;
+                    submit_shared();
+                    if (split_up) advance_aux();
+                    kernels::moe::cache::fill(plane, cfg_.facts.sms, main_stream);
+                    if (split_up) {
+                        kernels::moe::up(x_u16, tokens, routes.hits, lw.moe.experts, act_u16,
+                                         mpol, state_->aux_stream.get(), shape);
+                        if (stage_down) {
+                            staged.hits = routes.hits;
+                            kernels::moe::down_cached(kernels::moe::CachePass::stage, act_u16,
+                                                      tokens, slot_idx.data, top_wts.data,
+                                                      lw.moe.experts, staged, moe_acc.data, mws, mpol,
+                                                      state_->aux_stream.get(), shape);
+                        }
+                    }
+                    advance_aux();
+                    plane.planes[0] = cache.planes[1];
+                    kernels::moe::cache::fill(plane, cfg_.facts.sms, main_stream);
+                } else {
+                    kernels::moe::cache::fill(cache, cfg_.facts.sms, main_stream);
+                }
             }
 
             const int32_t* const exec_idx = cache.active() ? slot_idx.data : top_idx.data;
-            const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
             const float* exl3_slots_f32 = nullptr;
-            const kernels::moe::LaunchPolicy mpol =
-                nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
             if (use_exl3_v2) {
                 exl3_slots_f32 = kernels::moe::exl3_up_down_slots(
                     x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, exl3_ws.data,
                     exl3_ws.bytes, mpol, c.stream, shape);
             } else {
-                auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
-                kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol, c.stream,
-                                 shape);
+                const auto up_stream = overlap_down ? state_->aux_stream.get() : main_stream;
+                kernels::moe::up(x_u16, tokens, routes.misses ? routes.misses : exec_idx,
+                                 lw.moe.experts, act_u16, mpol, up_stream, shape);
+                if (overlap_down) join_aux();
 
-                kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
-                                            state_->moe_counters, state_->moe_counter_bytes};
-                kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
-                                   nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
+                if (staged.hits) {
+                    kernels::moe::down_cached(kernels::moe::CachePass::merge, act_u16, tokens,
+                                              exec_idx, top_wts.data, lw.moe.experts, staged,
+                                              moe_acc.data, mws, mpol, c.stream, shape);
+                } else {
+                    kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts,
+                                       nullptr, nullptr, moe_acc.data, nullptr, mws, mpol,
+                                       c.stream, shape);
+                }
             }
-            if (fork_shared) {
-                state_->fork_event.wait(state_->aux_stream.get());
-                c.stream = state_->aux_stream.get();
-            }
-            run_shared();
-            if (fork_shared) {
-                state_->join_event.record(state_->aux_stream.get());
-                c.stream = main_stream;
-                state_->join_event.wait(main_stream);
+            if (!overlap_down) {
+                submit_shared();
+                if (fork_shared) join_aux();
             }
             const bool emit_q8 = want_next_hc_q8 && next_norm_w != nullptr &&
                                  hc_norm_out.data != nullptr;
@@ -1688,7 +1751,10 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
     const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
                       &cfg_.profile.precision.paths, shape};
-    moe.prefill(c, x, nullptr, moe_bf16, {}, cache.is_backed() ? &cache : nullptr, true);
+    const nn::MoE::PrefillStream transfer{state_->aux_stream.get(), state_->fork_event,
+                                         state_->join_event};
+    moe.prefill(c, x, nullptr, moe_bf16, {}, cache.is_backed() ? &cache : nullptr, true,
+                state_->prefill_pipeline && tokens >= 512 ? &transfer : nullptr);
 
     if (!c.is_measuring()) {
         kernels_q4::hc_post_combine(hc_state.data, nullptr, moe_bf16.data, shared_out.data,
@@ -1930,7 +1996,9 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
             state_->ple_ready_event.wait(stream_.get());
         }
     } else if (ple_uva) {
-        upload_ple_prev_from_history();
+        upload_ple_prev_from_history(head_mode == HeadMode::pruned_argmax
+                                         ? state_->tree_io.input
+                                         : nullptr);
     }
 
     const bool use_graph = allow_graph && graphs_enabled_;
@@ -1979,12 +2047,17 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
     return state_->dev_logits;
 }
 
-void Qwen4Runtime::upload_ple_prev_from_history() {
+void Qwen4Runtime::upload_ple_prev_from_history(TreeInput* packet) {
     const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
     if (n_prev <= 0) return;
-    const int slot = state_->ple_prev_ring_slot;
-    state_->ple_prev_ring_slot = (slot + 1) & 63;
-    int32_t* host_prev = state_->host_ple_prev_ring + static_cast<std::size_t>(slot) * k_max_ple_ngram;
+    int32_t* host_prev = nullptr;
+    if (packet != nullptr) {
+        host_prev = packet->prev;
+    } else {
+        const int slot = state_->ple_prev_ring_slot;
+        state_->ple_prev_ring_slot = (slot + 1) & 63;
+        host_prev = state_->host_ple_prev_ring + static_cast<std::size_t>(slot) * k_max_ple_ngram;
+    }
     const int hist_len = static_cast<int>(state_->token_history.size());
     for (int i = 0; i < n_prev; ++i) {
         const int h_idx = hist_len - (n_prev - i);
@@ -1992,9 +2065,14 @@ void Qwen4Runtime::upload_ple_prev_from_history() {
                            ? state_->token_history[static_cast<std::size_t>(h_idx)]
                            : -1;
     }
-    CUDA_CHECK(cudaMemcpyAsync(state_->dev_ple_prev, host_prev,
-                               static_cast<std::size_t>(n_prev) * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream_.get()));
+    if (packet != nullptr) {
+        CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, packet, sizeof(TreeInput),
+                                   cudaMemcpyHostToDevice, stream_.get()));
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(state_->dev_ple_prev, host_prev,
+                                   static_cast<std::size_t>(n_prev) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream_.get()));
+    }
 }
 
 void Qwen4Runtime::stage_ple_from_history(std::span<const int32_t> tokens) {

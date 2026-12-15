@@ -762,15 +762,76 @@ void check_sparse_prefill_vs_decode(const GpuContext& gpu, kv::Format fmt, int t
     }
     gpu.sync();
 
-    const auto got_pre = bf16_download(d_out_pre);
     const auto got_dec = bf16_download(d_out_dec);
     const std::vector<double> ref_dec(got_dec.begin(), got_dec.end());
-    const double rel = rel_l2(got_pre, ref_dec);
-    const double cos = cosine(got_pre, ref_dec);
-    std::printf("  %s_%s ctx=%d pos0=%d: pre_vs_dec rel=%.5f cos=%.6f\n", label,
-                std::string(kv::name_of(fmt)).c_str(), total_ctx, pos0, rel, cos);
-    SEPPIA_TEST_CHECK(rel < 1e-2);
-    SEPPIA_TEST_CHECK(cos > 0.9999);
+    const auto check = [&] {
+        const auto got_pre = bf16_download(d_out_pre);
+        const double rel = rel_l2(got_pre, ref_dec);
+        const double cos = cosine(got_pre, ref_dec);
+        std::printf("  %s_%s ctx=%d pos0=%d schedule=%d: pre_vs_dec rel=%.5f cos=%.6f\n", label,
+                    std::string(kv::name_of(fmt)).c_str(), total_ctx, pos0,
+                    static_cast<int>(pre.sparse_schedule), rel, cos);
+        SEPPIA_TEST_CHECK(rel < 1e-2);
+        SEPPIA_TEST_CHECK(cos > 0.9999);
+        if (pre.sparse_schedule == attn::SparseSchedule::ordered_grouped) {
+            constexpr int k_width = k_hq * k_d;
+            for (int off = 0; off < tokens * k_width; off += k_width) {
+                const auto a = got_pre.begin() + off;
+                const auto b = ref_dec.begin() + off;
+                const std::vector<float> got(a, a + k_width);
+                const std::vector<double> ref(b, b + k_width);
+                SEPPIA_TEST_CHECK(rel_l2(got, ref) < 1e-2 && cosine(got, ref) > 0.9999);
+            }
+        }
+    };
+    check();
+    const auto launch = [&] { attn::gqa_prefill(pre, gpu.stream.get()); };
+    pre.sparse_schedule = attn::SparseSchedule::per_query;
+    verify_graph_capture_parity(gpu.stream.get(), launch, d_out_pre, [] {});
+    check();
+    pre.sparse_schedule = attn::SparseSchedule::ordered_grouped;
+    if (fmt != kv::Format::fp8) {
+        SEPPIA_TEST_THROWS(launch(), std::runtime_error);
+        return;
+    }
+    auto invalid = pre;
+    invalid.top_blocks = attn::k_qsa_max_top_blocks + 1;
+    invalid.budget_tokens = invalid.top_blocks * k_qsa_r;
+    SEPPIA_TEST_THROWS(attn::gqa_prefill(invalid, gpu.stream.get()), std::runtime_error);
+    verify_graph_capture_parity(gpu.stream.get(), launch, d_out_pre, [] {});
+    check();
+    const auto ordered = d_out_pre.download();
+    auto reversed = sel_blocks;
+    for (auto it = reversed.begin(); it != reversed.end(); it += top_blocks) {
+        std::reverse(it, it + top_blocks);
+    }
+    d_sel.upload(reversed);
+    d_out_pre.poison_nan(gpu.stream.get());
+    launch();
+    gpu.sync();
+    SEPPIA_TEST_CHECK(ordered == d_out_pre.download());
+}
+
+void test_sparse_collisions(const GpuContext& gpu) {
+    constexpr int k_pos = 32768;
+    constexpr int k_blocks = attn::k_qsa_max_top_blocks;
+    constexpr int32_t k_collisions[4][5] = {
+        {0, 987, 1597, 2584, 6765}, {0, 5168, 5778, 6765, 4181},
+        {987, 1597, 2584, 4181, 5168}, {2584, 5778, 4181, 5168, 6765},
+    };
+    Rng rng(313);
+    for (const int tokens : {13, 14, 15}) {
+        std::vector<int32_t> selected(tokens * k_blocks);
+        for (int i = 0; i < tokens; ++i) {
+            const auto start = selected.begin() + i * k_blocks;
+            std::copy_n(k_collisions[i % 4], 5, start);
+            std::iota(start + 5, start + k_blocks - 1, 32);
+            start[k_blocks - 1] = 600 + i;
+            std::sort(start, start + k_blocks);
+        }
+        check_sparse_prefill_vs_decode(gpu, kv::Format::fp8, k_pos + tokens, k_pos,
+                                       k_blocks * k_qsa_r, selected, "gqa_collision", rng);
+    }
 }
 
 void test_gqa_seal_long_sparse_unpack(const GpuContext& gpu, kv::Format fmt, int total_ctx,
@@ -2246,6 +2307,10 @@ int main(int argc, char** argv) {
             run_benchmarks(gpu);
             return;
         }
+        if (argc > 1 && std::strcmp(argv[1], "--collisions") == 0) {
+            test_sparse_collisions(gpu);
+            return;
+        }
 
         std::printf("L0 kernels_gqa_qsa (head_dim=%d q=%d kv=%d)\n", k_d, k_hq, k_hkv);
 
@@ -2324,8 +2389,10 @@ int main(int argc, char** argv) {
         test_gqa_seal_long_sparse_unpack(gpu, kv::Format::seal4, 17000, 307);
         test_gqa_sparse_prod_budget(gpu, kv::Format::bf16, 8448, 8192, true, 308);
         test_gqa_sparse_prod_budget(gpu, kv::Format::fp8, 8448, 8192, true, 309);
+        test_gqa_sparse_prod_budget(gpu, kv::Format::fp8, 8205, 8192, false, 312);
         test_gqa_sparse_prod_budget(gpu, kv::Format::bf16, 2176, 1920, false, 310);
         test_gqa_sparse_prod_budget(gpu, kv::Format::fp8, 2176, 1920, false, 311);
+        test_sparse_collisions(gpu);
 
         test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal2, 401);
         test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal3, 402);

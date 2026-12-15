@@ -502,12 +502,13 @@ SpecStats Qwen4Runtime::run_spec_decode(
         (state_->kv_fmt == kv::Format::fp8 || state_->kv_fmt == kv::Format::bf16 ||
          kv::is_sealed(state_->kv_fmt)) &&
         !modifier.is_active() && (supports_fast_greedy || supports_fast_topk);
-    const float tree_temp = (sampler.params.temperature <= 0.0f) ? 1.25f : 1.60f;
+    const TreeRank rank = (sampler.params.temperature <= 0.0f) ? state_->greedy_tree
+                                                               : TreeRank{1.60f, 0.95f, 4};
     const TreeModeGuard tree_guard{drafter};
     bool tree_mode_enabled = false;
     auto sync_tree_mode = [&](bool want) noexcept {
         if (want == tree_mode_enabled) return;
-        drafter.set_tree_mode(want, want ? tree_temp : 0.0f, 0.95f, 4);
+        drafter.set_tree_mode(want, want ? rank.temperature : 0.0f, rank.decay, rank.width);
         tree_mode_enabled = want;
     };
     sync_tree_mode(supports_tree_verify && !(constraint != nullptr && constraint->is_active()));
@@ -591,29 +592,38 @@ SpecStats Qwen4Runtime::run_spec_decode(
             state_->host_pos_pinned[0] = static_cast<int64_t>(round_pos);
             state_->host_pos_pinned[1] = static_cast<int64_t>(round_pos) + state_->rope_pos_delta;
             state_->cur_pos = round_pos;
-            CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, state_->host_pos_pinned,
-                                       2 * sizeof(int64_t), cudaMemcpyHostToDevice, stream_.get()));
+            const auto& io = state_->tree_io;
+            const bool direct = io.accept != nullptr;
+            auto* accept = direct ? io.accept : state_->dev_accept;
+            auto* emitted = direct ? io.emitted : state_->dev_emitted;
+            if (!use_fast_greedy || io.input == nullptr) {
+                CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, state_->host_pos_pinned,
+                                           2 * sizeof(int64_t), cudaMemcpyHostToDevice,
+                                           stream_.get()));
+            }
 
             if (use_fast_greedy) {
                 (void)run_decode_impl(k_max_decode_m, true, true, HeadMode::pruned_argmax, 0,
                                       tree_spec_dev);
                 kernels::head::verify_accept_tree_greedy(
-                    state_->dev_argmax, tree_spec_dev, state_->dev_accept, state_->dev_tree_commit,
-                    state_->dev_emitted, stream_.get());
+                    state_->dev_argmax, tree_spec_dev, accept, state_->dev_tree_commit,
+                    emitted, stream_.get());
             } else {
                 (void)run_decode_impl(k_max_decode_m, true, true, HeadMode::pruned_topk,
                                       sampler.params.top_k, tree_spec_dev);
                 kernels::head::verify_accept_tree_topk(
                     state_->dev_topk_ids, state_->dev_topk_vals, sampler.params.top_k,
-                    tree_spec_dev, sampler.params, rng.seed, rng.counter, state_->dev_accept,
-                    state_->dev_tree_commit, state_->dev_emitted, stream_.get());
+                    tree_spec_dev, sampler.params, rng.seed, rng.counter, accept,
+                    state_->dev_tree_commit, emitted, stream_.get());
             }
-            CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
-                                       sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
-                                       stream_.get()));
-            CUDA_CHECK(cudaMemcpyAsync(state_->host_emitted_pinned, state_->dev_emitted,
-                                       static_cast<std::size_t>(k_max_decode_m) * sizeof(int32_t),
-                                       cudaMemcpyDeviceToHost, stream_.get()));
+            if (!direct) {
+                CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
+                                           sizeof(kernels::head::AcceptResult),
+                                           cudaMemcpyDeviceToHost, stream_.get()));
+                CUDA_CHECK(cudaMemcpyAsync(state_->host_emitted_pinned, state_->dev_emitted,
+                                           static_cast<std::size_t>(k_max_decode_m) * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, stream_.get()));
+            }
             cuda::sync_download(stream_.get());
 
             accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_max_decode_m - 1);

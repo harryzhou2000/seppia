@@ -251,6 +251,18 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           float* conv_hist_f32, const Workspace& ws, const LaunchPolicy& policy,
           cudaStream_t stream, const Shape& shape = {});
 
+enum class CachePass : uint8_t { full, stage, merge };
+
+struct CachedDown {
+    const int32_t* hits;
+    float* terms;
+};
+
+void down_cached(CachePass pass, const uint16_t* act_bf16, int m, const int32_t* idx,
+                 const float* wts, const Expert& expert, const CachedDown& cached, float* out_f32,
+                 const Workspace& ws, const LaunchPolicy& policy, cudaStream_t stream,
+                 const Shape& shape);
+
 void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,

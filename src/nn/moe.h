@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/stream.h"
 #include "kernels/blas/blas.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
@@ -47,6 +48,12 @@ constexpr kernels::moe::Shape moe_shape(const ModelConfig& cfg,
 }
 
 struct MoE {
+    struct PrefillStream {
+        cudaStream_t stream;
+        cuda::Event& consumed;
+        cuda::Event& ready;
+    };
+
     weights::Expert experts{};
     const __nv_bfloat16* router_w = nullptr;
     const float* router_bias = nullptr;
@@ -66,14 +73,15 @@ struct MoE {
     void prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                  Tensor<__nv_bfloat16> out, const kernels::moe::Workspace& ws = {},
                  const kernels::moe::cache::Table* cache = nullptr,
-                 bool softmax_topk = false) const;
+                 bool softmax_topk = false, const PrefillStream* transfer = nullptr) const;
 
     Tensor<__nv_bfloat16> prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                                   const kernels::moe::Workspace& ws = {},
                                   const kernels::moe::cache::Table* cache = nullptr,
-                                  bool softmax_topk = false) const {
+                                  bool softmax_topk = false,
+                                  const PrefillStream* transfer = nullptr) const {
         auto out = c.alloc<__nv_bfloat16>(x.rows, x.cols);
-        prefill(c, x, router_logits, out, ws, cache, softmax_topk);
+        prefill(c, x, router_logits, out, ws, cache, softmax_topk, transfer);
         return out;
     }
 };

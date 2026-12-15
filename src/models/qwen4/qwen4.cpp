@@ -5,6 +5,7 @@
 #include "core/cuda_check.h"
 #include "core/check.h"
 #include "core/log.h"
+#include "core/os.h"
 #include "core/bump.h"
 #include "core/math.h"
 #include "models/common/weight_helpers.h"
@@ -16,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -143,23 +145,24 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
     target_slots = std::clamp(target_slots, moe_cache_floor_slots, moe_cache_max_slots);
     if (target_slots == moe_cache_live_slots) return false;
 
-    auto any_active = [&]() noexcept {
-        for (const LayerWeights& lw : layers) {
-            if (lw.moe.cache.active()) return true;
+    bool changed_path = false;
+    auto resize_layers = [&]() {
+        const int drop = moe_cache_max_slots - target_slots;
+        for (LayerWeights& lw : layers) {
+            auto& cache = lw.moe.cache;
+            if (!cache.is_backed()) continue;
+            const int live = bounded_growth ? cache.slots - drop : target_slots;
+            const bool active = cache.active();
+            kernels::moe::cache::resize(cache, live, stream);
+            changed_path |= active != cache.active();
         }
-        return false;
     };
-    const bool was_active = any_active();
 
     if (target_slots < moe_cache_live_slots) {
-        for (LayerWeights& lw : layers) {
-            if (lw.moe.cache.is_backed()) {
-                kernels::moe::cache::resize(lw.moe.cache, target_slots, stream);
-            }
-        }
+        resize_layers();
         cuda::sync_setup(stream);
         for (MoeCachePlane& mp : moe_cache_planes) {
-            mp.heap.shrink(static_cast<std::size_t>(target_slots) * mp.stride_bytes);
+            mp.heap.shrink(mp.bytes_for(target_slots));
         }
         moe_cache_live_slots = target_slots;
     } else {
@@ -167,24 +170,19 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
         try {
             for (; grown < moe_cache_planes.size(); ++grown) {
                 MoeCachePlane& mp = moe_cache_planes[grown];
-                mp.heap.grow(static_cast<std::size_t>(target_slots) * mp.stride_bytes,
-                             mp.chunk_bytes);
+                mp.heap.grow(mp.bytes_for(target_slots), mp.chunk_bytes);
             }
         } catch (...) {
             for (std::size_t i = 0; i < grown; ++i) {
                 MoeCachePlane& mp = moe_cache_planes[i];
-                mp.heap.shrink(static_cast<std::size_t>(moe_cache_live_slots) * mp.stride_bytes);
+                mp.heap.shrink(mp.bytes_for(moe_cache_live_slots));
             }
             return false;
         }
-        for (LayerWeights& lw : layers) {
-            if (lw.moe.cache.is_backed()) {
-                kernels::moe::cache::resize(lw.moe.cache, target_slots, stream);
-            }
-        }
+        resize_layers();
         moe_cache_live_slots = target_slots;
     }
-    return was_active != any_active();
+    return changed_path;
 }
 
 void register_family() { register_factory(ArchFamily::qwen4, &make_runtime); }
@@ -236,6 +234,14 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     }
 
     state_->kv_fmt = resolve_kv_format(cfg_.profile.precision.kv);
+    using kernels::attn::SparseSchedule;
+    constexpr auto k_sparse_env = "SEPPIA_QWEN4_ORDERED_SPARSE";
+    if (env::str(k_sparse_env) == "grouped") {
+        SEPPIA_CHECK(state_->kv_fmt == kv::Format::fp8, "ordered grouped prefill requires FP8 KV");
+        state_->sparse_schedule = SparseSchedule::ordered_grouped;
+    } else if (env::flag(k_sparse_env).value_or(false)) {
+        state_->sparse_schedule = SparseSchedule::per_query;
+    }
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
     state_->join_event = cuda::Event::create();
@@ -245,7 +251,95 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     verify_widths_ = {1, 2, 3, 4, 5, 6, 7, 8};
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
+    const auto rank = env::str("SEPPIA_QWEN4_TREE_RANK");
+    state_->greedy_tree = TreeRank::greedy(rank);
+    state_->fixed_eight = env::flag("SEPPIA_QWEN4_FIXED_EIGHT").value_or(false);
+    if (state_->fixed_eight) {
+        SEPPIA_CHECK(cfg_.facts.cc() == 89, "fixed eight-row S8TC requires SM89");
+        log::info("qwen4: fixed eight-row S8TC enabled");
+    }
+    state_->hc_eight = env::flag("SEPPIA_QWEN4_HC_EIGHT").value_or(false);
+    if (state_->hc_eight) {
+        SEPPIA_CHECK(cfg_.facts.cc() == 89, "fixed eight-row HC requires SM89");
+        log::info("qwen4: fixed eight-row HC enabled");
+    }
     weights_ = load_weights(cfg_, model_, stream_.get());
+    state_->hc_four_warps = env::flag("SEPPIA_QWEN4_HC_FOUR_WARPS").value_or(false);
+    if (state_->hc_four_warps) {
+        SEPPIA_CHECK(cfg_.facts.cc() == 89, "four-warp HC requires SM89");
+        const auto check_down = [](const weights::Dense& w) {
+            SEPPIA_CHECK(w.format == weights::DenseFormat::q8_0 &&
+                             w.layout == weights::DenseLayout::s8tc_16x32 && w.data != nullptr,
+                         "four-warp HC requires Q8_0 S8TC down projections");
+        };
+        check_down(weights_->hc_head.down);
+        for (const auto& layer : weights_->layers) {
+            check_down(layer.hc_attn.down_inject);
+            check_down(layer.hc_mlp.down_inject);
+        }
+        weights_->hash =
+            math::hash_combine(weights_->hash, math::fnv1a64("qwen4.hc_four_warps.v1"));
+        log::info("qwen4: four-warp HC reduction enabled");
+    }
+    const auto overlap = env::str("SEPPIA_QWEN4_MOE_OVERLAP");
+    state_->stage_down = overlap == "stage";
+    state_->split_up = state_->stage_down || overlap == "split";
+    state_->overlap_down = state_->split_up || env::flag("SEPPIA_QWEN4_MOE_OVERLAP").value_or(false);
+    state_->prefill_pipeline = env::flag("SEPPIA_QWEN4_PREFILL_PIPELINE").value_or(false);
+    if (state_->overlap_down || state_->prefill_pipeline) {
+        SEPPIA_CHECK(weights_->moe_cache_max_slots > 0 && state_->aux_stream,
+                     "overlap requires an expert cache and an auxiliary stream");
+        const auto shape = nn::moe_shape(model_);
+        for (const auto& layer : weights_->layers) {
+            const auto& cache = layer.moe.cache;
+            if (!cache.is_backed()) continue;
+            if (state_->split_up || state_->prefill_pipeline) {
+                SEPPIA_CHECK(shape.hidden == 2048 && shape.inter == 512 && shape.experts == 256 &&
+                                 shape.top_k == 8 && cfg_.facts.cc() == 89 &&
+                                 layer.moe.experts.w13_format == weights::ExpertFormat::iq4_xs &&
+                                 layer.moe.experts.w13_layout == weights::ExpertLayout::s8tc_16x256,
+                             "expert overlap requires SM89 and packed Qwen4-35B IQ4_XS gate/up weights");
+            }
+            if (state_->stage_down || state_->prefill_pipeline) {
+                SEPPIA_CHECK(layer.moe.experts.w2_format == weights::ExpertFormat::q4_k &&
+                                 layer.moe.experts.w2_layout == weights::ExpertLayout::s8tc_16x256,
+                             "expert staging requires packed Q4_K expert down weights");
+            }
+            SEPPIA_CHECK(cache.plane_count == 2 &&
+                             cache.planes[0].dst == layer.moe.experts.w13 &&
+                             cache.planes[1].dst == layer.moe.experts.w2,
+                         "overlap expects separate gate/up and down planes without side tensors");
+        }
+        if (state_->split_up || state_->prefill_pipeline) {
+            log::info("qwen4: packed expert transfers s8tc_16x256");
+        }
+        if (state_->prefill_pipeline) log::info("qwen4: pipelining prefill expert transfers");
+        if (state_->overlap_down) log::info("qwen4: overlapping down-weight transfers with expert up");
+        if (state_->split_up) log::info("qwen4: partitioning cached and incoming expert routes");
+        if (state_->stage_down) log::info("qwen4: staging cached expert contributions (S8TC)");
+    }
+    if (!rank.empty()) {
+        weights_->hash = math::hash_combine(weights_->hash, math::fnv1a64("qwen4.tree_rank.v1"));
+        weights_->hash = math::hash_combine(weights_->hash, math::fnv1a64(rank));
+        log::info("qwen4: greedy tree rank=" + rank);
+    }
+    SEPPIA_CHECK(!env::flag("SEPPIA_QWEN4_BRANCH_ORDER").value_or(false),
+                 "branch-order reduction is incompatible with packed MoE weights");
+    state_->gdn_single_stage = env::flag("SEPPIA_QWEN4_GDN_SINGLE_STAGE").value_or(false);
+    if (state_->gdn_single_stage) {
+        weights_->hash =
+            math::hash_combine(weights_->hash, math::fnv1a64("qwen4.gdn_single_stage.v1"));
+        log::info("qwen4: single-stage GDN prefill enabled");
+    }
+    if (state_->sparse_schedule == SparseSchedule::per_query) {
+        weights_->hash =
+            math::hash_combine(weights_->hash, math::fnv1a64("qwen4.ordered_sparse.v1"));
+        log::info("qwen4: ordered sparse prefill enabled");
+    } else if (state_->sparse_schedule == SparseSchedule::ordered_grouped) {
+        weights_->hash =
+            math::hash_combine(weights_->hash, math::fnv1a64("qwen4.ordered_grouped.v1"));
+        log::info("qwen4: ordered grouped FP8 prefill enabled");
+    }
     state_->has_ple = weights_->has_ple_table && model_.ple_layer_idx >= 0 &&
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();
@@ -337,6 +431,13 @@ void Qwen4Runtime::bind_drafter(draft::Drafter* drafter) {
 }
 
 void Qwen4Runtime::allocate_state(int ctx_tokens) {
+    const auto tree_io = env::str("SEPPIA_QWEN4_TREE_IO");
+    const bool packed = tree_io == "packed";
+    SEPPIA_CHECK(tree_io.empty() || tree_io == "direct" || packed,
+                 "invalid SEPPIA_QWEN4_TREE_IO (expected direct or packed)");
+    SEPPIA_CHECK(!packed || (state_->has_ple && weights_->ple_uva_dev_ptr != nullptr &&
+                             weights_->ple_table.params().ngram_size > 1),
+                 "packed tree input requires GPU-accessible PLE history");
     SEPPIA_CHECK(ctx_tokens >= 16, "qwen4: ctx_tokens must be >= 16");
     state_->max_ctx = ctx_tokens;
     const int ratio =
@@ -422,17 +523,15 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
     }
     state_->kv_grow_active = cfg_.kv_grow && has_vmm && ctx_tokens > k_kv_grow_init_tokens;
     state_->init_mapped_ctx = state_->kv_grow_active ? k_kv_grow_init_tokens : ctx_tokens;
+    state_->cache_budget = {};
     state_->mapped_ctx = 0;
     set_kv_mapped_tokens(state_->init_mapped_ctx);
+    if (weights_->bounded_growth) {
+        state_->cache_budget.limit = mapped_cache_bytes();
+        report_cache_budget();
+    }
     if (state_->kv_grow_active) {
-        std::size_t mapped_bytes = 0;
-        for (int f = 0; f < state_->num_full; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            mapped_bytes += state_->kv_k_heaps[fi].mapped_bytes() +
-                            state_->kv_v_heaps[fi].mapped_bytes() +
-                            state_->kv_aux_heaps[fi].mapped_bytes() +
-                            state_->qsa_pool_heaps[fi].mapped_bytes();
-        }
+        const std::size_t mapped_bytes = mapped_kv_bytes();
         const std::size_t full_bytes =
             static_cast<std::size_t>(state_->num_full) * (max_b.k + max_b.v + max_b.aux + max_b.pool);
         char msg[160];
@@ -660,9 +759,11 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
 
         Bump b = Bump::measure();
         const std::size_t o_tok = model::bump_offset(b, k_max_decode_m * sizeof(int32_t), k_align_bytes);
-        const std::size_t o_pos = model::bump_offset(b, 2 * sizeof(int64_t), k_align_bytes);
+        const std::size_t o_pos = model::bump_offset(
+            b, packed ? sizeof(TreeInput) : 2 * sizeof(int64_t), k_align_bytes);
         const std::size_t o_ple_prev =
-            model::bump_offset(b, k_max_ple_ngram * sizeof(int32_t), k_align_bytes);
+            packed ? o_pos + offsetof(TreeInput, prev)
+                   : model::bump_offset(b, k_max_ple_ngram * sizeof(int32_t), k_align_bytes);
         const std::size_t o_emb =
             model::bump_offset(b, static_cast<std::size_t>(k_max_decode_m) * model_.hidden * 2, k_align_bytes);
         const std::size_t o_hc =
@@ -779,11 +880,14 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             perf::state().note("unpinned_host", "qwen4: decode IO buffer fell back to pageable");
         }
         state_->io_pinned = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(io_bytes);
+        constexpr std::size_t k_accept_offset = 192;
+        constexpr std::size_t k_emitted_offset = 384;
         std::byte* p = state_->io_pinned.data();
         state_->host_tokens_pinned = reinterpret_cast<int32_t*>(p);
         state_->host_pos_pinned = reinterpret_cast<int64_t*>(p + 64);
         state_->host_out_token_pinned = reinterpret_cast<int32_t*>(p + 128);
-        state_->host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(p + 192);
+        state_->host_accept_pinned =
+            reinterpret_cast<kernels::head::AcceptResult*>(p + k_accept_offset);
         state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
         constexpr std::size_t k_wide_slot_bytes =
             static_cast<std::size_t>(draft::k_suffix_wide_max_tokens + 1) * sizeof(int32_t);
@@ -795,7 +899,22 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         static_assert(k_wide_args_off + sizeof(WideCommitArgs) <= k_ple_prev_ring_off);
         static_assert(k_ple_prev_ring_off + k_ple_prev_ring_bytes <= 4096);
         state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
-        state_->host_emitted_pinned = reinterpret_cast<int32_t*>(p + 384);
+        state_->host_emitted_pinned = reinterpret_cast<int32_t*>(p + k_emitted_offset);
+        state_->tree_io = {};
+        if (!tree_io.empty()) {
+            auto* mapped = static_cast<std::byte*>(state_->io_pinned.device_ptr());
+            SEPPIA_CHECK(mapped != nullptr, "direct tree results require mapped pinned memory");
+            auto& io = state_->tree_io;
+            io.accept = reinterpret_cast<kernels::head::AcceptResult*>(mapped + k_accept_offset);
+            io.emitted = reinterpret_cast<int32_t*>(mapped + k_emitted_offset);
+            if (packed) {
+                static_assert(sizeof(TreeInput) <= 64);
+                io.input = reinterpret_cast<TreeInput*>(p + 64);
+                *io.input = {};
+                state_->host_pos_pinned = io.input->pos;
+            }
+            log::info("qwen4: tree I/O=" + tree_io);
+        }
         state_->host_commit_count_pinned = reinterpret_cast<int32_t*>(p + 448);
         state_->host_wide_tokens_pinned[0] = reinterpret_cast<int32_t*>(p + 512);
         state_->host_wide_tokens_pinned[1] = reinterpret_cast<int32_t*>(p + 512 + k_wide_slot_bytes);
@@ -980,6 +1099,12 @@ void Qwen4Runtime::allocate_scratch() {
         }
     }
     state_->prefill_scratch.resize(std::max(peak_prefill, std::size_t{4096}));
+    if (chunk_cap > 2048) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "qwen4: wide prefill chunk=%d scratch=%zu",
+                      chunk_cap, state_->prefill_scratch.capacity_bytes());
+        log::info(msg);
+    }
     populate_wide_commit_descs();
 }
 
@@ -1007,6 +1132,32 @@ void Qwen4Runtime::populate_wide_commit_descs() {
             stream_.get()));
         cuda::sync_setup(stream_.get());
     }
+}
+
+std::size_t Qwen4Runtime::mapped_kv_bytes() const noexcept {
+    std::size_t bytes = 0;
+    for (int f = 0; f < state_->num_full; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
+        bytes += state_->kv_k_heaps[fi].mapped_bytes() + state_->kv_v_heaps[fi].mapped_bytes() +
+                 state_->kv_aux_heaps[fi].mapped_bytes() + state_->qsa_pool_heaps[fi].mapped_bytes();
+    }
+    return bytes;
+}
+
+std::size_t Qwen4Runtime::mapped_cache_bytes() const noexcept {
+    std::size_t bytes = mapped_kv_bytes();
+    for (const auto& mp : weights_->moe_cache_planes) bytes += mp.heap.mapped_bytes();
+    return bytes;
+}
+
+void Qwen4Runtime::report_cache_budget() const {
+    const auto bytes = mapped_cache_bytes();
+    SEPPIA_CHECK(bytes <= state_->cache_budget.limit, "KV and expert page budget exceeded");
+    char msg[160];
+    std::snprintf(msg, sizeof(msg), "qwen4: elastic ctx=%d slots=%d kv=%zu mapped=%zu limit=%zu",
+                  state_->mapped_ctx, weights_->moe_cache_live_slots, mapped_kv_bytes(), bytes,
+                  state_->cache_budget.limit);
+    log::info(msg);
 }
 
 void Qwen4Runtime::ensure_kv_capacity(int needed_tokens) {
@@ -1043,6 +1194,27 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
                       heap_grow_delta(state_->qsa_pool_heaps[fi], b.pool);
         if (b.aux > 0) need_bytes += heap_grow_delta(state_->kv_aux_heaps[fi], b.aux);
     }
+    auto reclaim = [&](int slots) {
+        const bool changed = weights_->set_moe_cache_slots(slots, stream_.get());
+        SEPPIA_CHECK(weights_->moe_cache_live_slots == slots, "cannot reclaim expert pages");
+        if (changed || state_->cache_budget.limit) {
+            clear_all_graphs();
+        } else {
+            wide_graphs_.clear();
+        }
+    };
+    if (!is_initial && state_->cache_budget.limit && need_bytes > 0) {
+        for (;;) {
+            const auto mapped = mapped_cache_bytes();
+            if (need_bytes <= state_->cache_budget.room(mapped)) break;
+            const int live = weights_->moe_cache_live_slots;
+            const int next = state_->cache_budget.fit(live, weights_->moe_cache_floor_slots,
+                                                      weights_->moe_cache_slot_bytes, mapped,
+                                                      need_bytes);
+            SEPPIA_CHECK(next < live, "KV growth cannot fit at the minimum expert cache size");
+            reclaim(next);
+        }
+    }
     if (!is_initial && need_bytes > 0 && weights_->moe_cache_slot_bytes > 0 &&
         weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
         std::size_t free_bytes = 0;
@@ -1055,9 +1227,7 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
                 1, static_cast<int>(math::ceil_div(deficit, weights_->moe_cache_slot_bytes)));
             const int next_slots = std::max(weights_->moe_cache_floor_slots,
                                             weights_->moe_cache_live_slots - drop);
-            if (weights_->set_moe_cache_slots(next_slots, stream_.get())) {
-                clear_all_graphs();
-            }
+            reclaim(next_slots);
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         }
     }
@@ -1075,6 +1245,7 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
                       stream_.get());
     }
     state_->mapped_ctx = target_tokens;
+    if (state_->cache_budget.limit) report_cache_budget();
     if (!is_initial && weights_->moe_cache_live_slots != prev_slots) {
         char msg[160];
         std::snprintf(msg, sizeof(msg),
@@ -1100,19 +1271,22 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
 
     if (weights_->moe_cache_slot_bytes == 0 ||
         weights_->moe_cache_live_slots >= weights_->moe_cache_max_slots) {
+        if (state_->cache_budget.limit) report_cache_budget();
         return;
     }
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    const std::size_t avail =
+    std::size_t avail =
         free_bytes > k_kv_grow_headroom_bytes ? free_bytes - k_kv_grow_headroom_bytes : 0;
+    if (state_->cache_budget.limit) {
+        avail = std::min(avail, state_->cache_budget.room(mapped_cache_bytes()));
+    }
     int next_slots = weights_->moe_cache_max_slots;
     while (next_slots > weights_->moe_cache_live_slots) {
         std::size_t regrow_bytes = 0;
         for (const MoeCachePlane& mp : weights_->moe_cache_planes) {
-            regrow_bytes +=
-                heap_grow_delta(mp.heap, static_cast<std::size_t>(next_slots) * mp.stride_bytes);
+            regrow_bytes += heap_grow_delta(mp.heap, mp.bytes_for(next_slots));
         }
         if (regrow_bytes <= avail) break;
         --next_slots;
@@ -1127,6 +1301,7 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
                       model_.experts);
         log::info(msg);
     }
+    if (state_->cache_budget.limit) report_cache_budget();
 }
 
 bool Qwen4Runtime::can_use_pruned_unembed() const noexcept {

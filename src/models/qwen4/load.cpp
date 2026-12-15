@@ -2144,6 +2144,7 @@ struct ResidencyPlan {
     moe_host::Plan plan{};
     int floor_slots = 0;
     bool elastic_full = false;
+    bool bounded_growth = false;
 };
 
 ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
@@ -2357,7 +2358,15 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
             }
         }
     }
-    return ResidencyPlan{std::move(p), min_slots, elastic_full};
+    const bool bounded = env::flag("SEPPIA_QWEN4_MOE_ELASTIC").value_or(false);
+    if (bounded) {
+        SEPPIA_CHECK(cfg.kv_grow && cuda::vmm_supported() && cfg.vram_budget_bytes > 0 &&
+                         !cfg.moe_host_bytes && p.cache_layers == num_layers,
+                     "bounded growth requires VMM, growing KV and a budget caching every layer");
+    }
+    moe_host::redistribute(p, layer_expert_bytes, min_slots, cfg.kv_grow && !bounded,
+                           env::str("SEPPIA_QWEN4_MOE_BIAS"));
+    return ResidencyPlan{std::move(p), min_slots, elastic_full, bounded};
 }
 
 std::size_t pinned_bytes(const std::vector<cuda::PinnedHost>& pool, const void* dev) noexcept {
@@ -2409,7 +2418,7 @@ void repack_moe_s8tc_weights(Weights& w, int experts, int inter, int hidden, Str
 constexpr std::size_t k_vmm_plane_min_bytes = std::size_t{2} << 20;
 
 std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, int floor_slots,
-                        Stream stream) {
+                        bool frequency, Stream stream) {
     namespace cache = kernels::moe::cache;
     weights::Expert& ex = lw.moe.experts;
     if (ex.w13_format == weights::ExpertFormat::exl3 ||
@@ -2431,8 +2440,8 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
     for (std::size_t i = 0; i < src.size(); ++i) {
         if (src[i] != nullptr && (total[i] == 0 || total[i] % e != 0)) return 0;
     }
-    std::size_t vram = cache::bytes(experts, slots);
-    cache::Table t = cache::bind(w.heap.alloc(vram, 256), experts, slots);
+    std::size_t vram = cache::bytes(experts, slots, frequency);
+    cache::Table t = cache::bind(w.heap.alloc(vram, 256), experts, slots, frequency);
     std::array<void*, cache::k_max_planes> dst{};
     std::size_t layer_slot_bytes = 0;
     const int floor_clamped = std::min(floor_slots, slots);
@@ -2475,15 +2484,29 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
 
 void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Stream stream) {
     const moe_host::Plan& plan = residency.plan;
+    const bool frequency = env::flag("SEPPIA_QWEN4_MOE_FREQUENCY").value_or(false);
     std::size_t vram = 0;
     int cached = 0;
     int slots = 0;
+    w.bounded_growth = residency.bounded_growth;
     w.moe_cache_planes.reserve(w.layers.size() * 2);
     for (std::size_t il = 0; il < w.layers.size(); ++il) {
         if (!plan.is_cached(static_cast<int>(il)) && !residency.elastic_full) continue;
         const int layer_slots = residency.elastic_full ? experts : plan.slots[il];
+        const auto first = w.moe_cache_planes.size();
         const std::size_t b =
-            cache_layer(w, w.layers[il], experts, layer_slots, residency.floor_slots, stream);
+            cache_layer(w, w.layers[il], experts, layer_slots, residency.floor_slots, frequency,
+                        stream);
+        if (w.bounded_growth) {
+            const auto n = static_cast<std::size_t>(w.layers[il].moe.cache.plane_count);
+            SEPPIA_CHECK(n && first + n == w.moe_cache_planes.size(),
+                         "bounded growth requires VMM-backed expert planes");
+            if (plan.uniform_slots) {
+                for (auto i = first; i < first + n; ++i) {
+                    w.moe_cache_planes[i].bias = layer_slots - plan.uniform_slots;
+                }
+            }
+        }
         if (b == 0) {
             perf::state().note("moe_cache", "unsupported expert layout: layer stays zero-copy");
             continue;
@@ -2493,11 +2516,39 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
         ++cached;
     }
     cuda::sync_setup(stream);
+    SEPPIA_CHECK(!plan.uniform_slots || cached == plan.cache_layers,
+                 "layer adjustments require a supported layout");
     if (cached == 0) return;
+    if (frequency) log::info("qwen4: frequency-aware expert eviction enabled");
     w.moe_cache_max_slots = slots;
     w.moe_cache_live_slots = slots;
     w.moe_cache_floor_slots = std::min(residency.floor_slots, slots);
     char msg[224];
+    if (plan.uniform_slots > 0) {
+        std::size_t before = 0;
+        std::size_t after = 0;
+        for (const MoeCachePlane& plane : w.moe_cache_planes) {
+            before += math::align_up(static_cast<std::size_t>(plan.uniform_slots) * plane.stride_bytes,
+                                     plane.heap.granularity_bytes());
+            after += plane.heap.mapped_bytes();
+        }
+        SEPPIA_CHECK(after <= before, "adjusted expert weights require more mapped pages");
+        if (w.bounded_growth) {
+            w.moe_cache_max_slots = w.moe_cache_live_slots = plan.uniform_slots;
+            w.moe_cache_floor_slots += plan.uniform_slots - slots;
+        } else {
+            w.moe_cache_floor_slots = slots;
+        }
+        std::snprintf(msg, sizeof(msg),
+                      "qwen4: moe-cache mean=%d/%d layers=%d range=%d..%d "
+                      "(%.2f GiB VRAM), %.2f GiB pinned host",
+                      plan.uniform_slots, experts, cached, slots,
+                      *std::max_element(plan.slots.begin(), plan.slots.end()),
+                      static_cast<double>(vram) / k_gib_bytes,
+                      static_cast<double>(cuda::PinnedHost::total_pinned_bytes()) / k_gib_bytes);
+        log::info(msg);
+        return;
+    }
     std::snprintf(msg, sizeof(msg),
                   "qwen4: moe-cache %d/%d slots x %d layers (%.2f GiB VRAM), %.2f GiB pinned host",
                   slots, experts, cached, static_cast<double>(vram) / k_gib_bytes,

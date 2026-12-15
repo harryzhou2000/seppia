@@ -16,8 +16,10 @@
 #include "models/common/model.h"
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/arch.h"
+#include "models/qwen4/placement.h"
 #include "models/qwen4/ple.h"
 #include "models/qwen4/kernels.h"
+#include "models/qwen4/tree_rank.h"
 #include "models/qwen4/vision.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -63,6 +65,11 @@ struct MoeCachePlane {
     cuda::Heap heap;
     std::size_t stride_bytes = 0;
     std::size_t chunk_bytes = 0;
+    int bias = 0;
+
+    std::size_t bytes_for(int slots) const noexcept {
+        return static_cast<std::size_t>(slots + bias) * stride_bytes;
+    }
 };
 
 struct HcWeights {
@@ -195,6 +202,7 @@ struct Weights {
     int moe_cache_live_slots = 0;
     int moe_cache_floor_slots = 0;
     std::size_t moe_cache_slot_bytes = 0;
+    bool bounded_growth = false;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 
@@ -261,8 +269,29 @@ static_assert(sizeof(WideCommitArgs) == 16);
 static_assert(std::is_trivially_copyable_v<WideCommitArgs>);
 static_assert(!std::is_polymorphic_v<WideCommitArgs>);
 
+struct TreeInput {
+    int64_t pos[2];
+    int32_t prev[k_max_ple_ngram];
+};
+
+struct TreeIO {
+    TreeInput* input = nullptr;
+    kernels::head::AcceptResult* accept = nullptr;
+    int32_t* emitted = nullptr;
+};
+
 struct State {
     kv::Format kv_fmt = kv::Format::fp8;
+    TreeRank greedy_tree{};
+    bool fixed_eight = false;
+    bool hc_eight = false;
+    bool hc_four_warps = false;
+    bool overlap_down = false;
+    bool split_up = false;
+    bool stage_down = false;
+    bool prefill_pipeline = false;
+    bool gdn_single_stage = false;
+    kernels::attn::SparseSchedule sparse_schedule = kernels::attn::SparseSchedule::native;
     int max_ctx = 0;
     int mapped_ctx = 0;
     int init_mapped_ctx = 0;
@@ -271,6 +300,7 @@ struct State {
     int num_gdn = 0;
     bool has_ple = false;
     bool kv_grow_active = false;
+    moe_host::CacheBudget cache_budget{};
 
     cuda::Arena kv_fixed_arena;
     std::array<cuda::Heap, kv::k_max_full_visits> kv_k_heaps;
@@ -402,6 +432,7 @@ struct State {
     } ple_pretouch;
 
     cuda::PinnedHost io_pinned;
+    TreeIO tree_io{};
     int32_t* host_tokens_pinned = nullptr;
     int64_t* host_pos_pinned = nullptr;
     int32_t* host_ple_prev_ring = nullptr;
@@ -555,12 +586,15 @@ class Qwen4Runtime final : public ModelRuntime {
     bool can_use_pruned_unembed() const noexcept;
     void init_pruned_unembed();
     void ensure_kv_capacity(int needed_tokens);
+    std::size_t mapped_kv_bytes() const noexcept;
+    std::size_t mapped_cache_bytes() const noexcept;
+    void report_cache_budget() const;
     void set_kv_mapped_tokens(int target_tokens);
     void grow_kv_mapped(int target_tokens);
     void shrink_kv_mapped(int target_tokens);
     void stage_ple_async(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens);
     void stage_ple_from_history(std::span<const int32_t> tokens);
-    void upload_ple_prev_from_history();
+    void upload_ple_prev_from_history(TreeInput* packet = nullptr);
     void pretouch_ple_async(std::span<const int32_t> tokens,
                             std::span<const int32_t> prev_tokens);
     void stage_embed_if_host(std::span<const int32_t> tokens);

@@ -250,6 +250,8 @@ static_assert(!std::is_polymorphic_v<GqaSealWinCopy>);
 void gqa_backup_seal_win(const GqaSealWinCopy& args, Stream stream);
 void gqa_restore_seal_win(const GqaSealWinCopy& args, Stream stream);
 
+enum class SparseSchedule : uint8_t { native, per_query, ordered_grouped };
+
 struct GqaPrefill {
     const void* q = nullptr;
     const void* gate = nullptr;
@@ -276,6 +278,7 @@ struct GqaPrefill {
     GqaShape shape{};
     void* scratch = nullptr;
     std::size_t scratch_bytes = 0;
+    SparseSchedule sparse_schedule = SparseSchedule::native;
 };
 static_assert(std::is_trivially_copyable_v<GqaPrefill>);
 static_assert(!std::is_polymorphic_v<GqaPrefill>);

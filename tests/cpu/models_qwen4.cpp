@@ -3,7 +3,9 @@
 #include "models/common/registry.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/mtp_window.h"
+#include "models/qwen4/placement.h"
 #include "models/qwen4/ple.h"
+#include "models/qwen4/tree_rank.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
 #include "gguf_writer.h"
@@ -27,6 +29,63 @@ namespace {
 
 using namespace seppia;
 namespace q4 = seppia::models::qwen4;
+
+void test_cache_distribution() {
+    namespace mh = q4::moe_host;
+    constexpr std::array<std::size_t, 4> sizes{256, 256, 256, 256};
+    const mh::Plan original = mh::plan(sizes, 256, 64, 0, 4 * 90, std::nullopt);
+    mh::Plan p = original;
+    mh::redistribute(p, sizes, 64, true, "");
+    SEPPIA_TEST_EQ(p.uniform_slots, 0);
+    SEPPIA_TEST_EQ(p.slots.front(), 90);
+    for (const char* bad : {"1,2", "1,2,3,4", "0,0,0,0,", "-27,27,0,0",
+                            "166,-60,-60,-46", "0,,0,0", "0,0,0,2147483647"}) {
+        SEPPIA_TEST_THROWS(mh::redistribute(p, sizes, 64, false, bad), std::invalid_argument);
+        SEPPIA_TEST_CHECK(p.slots == original.slots);
+    }
+    const char* valid = "32,-16,-16,0";
+    SEPPIA_TEST_THROWS(mh::redistribute(p, sizes, 64, true, valid), std::invalid_argument);
+    auto mixed = sizes;
+    mixed[2] += 256;
+    SEPPIA_TEST_THROWS(mh::redistribute(p, mixed, 64, false, valid), std::invalid_argument);
+    mh::redistribute(p, sizes, 64, false, valid);
+    SEPPIA_TEST_EQ(p.uniform_slots, 90);
+    SEPPIA_TEST_CHECK(p.slots == std::vector<int>({122, 74, 74, 90}));
+    SEPPIA_TEST_EQ(p.host_bytes, original.host_bytes);
+    SEPPIA_TEST_EQ(p.backed_bytes, original.backed_bytes);
+    SEPPIA_TEST_THROWS(mh::redistribute(p, sizes, 64, false, valid), std::invalid_argument);
+}
+
+void test_cache_budget() {
+    using q4::moe_host::CacheBudget;
+    constexpr CacheBudget unlimited{};
+    constexpr CacheBudget budget{1000};
+    SEPPIA_TEST_EQ(unlimited.fit(100, 80, 8, 1000, 720), 100);
+    SEPPIA_TEST_EQ(budget.room(1001), std::size_t{0});
+    SEPPIA_TEST_EQ(budget.room(900), std::size_t{100});
+    SEPPIA_TEST_EQ(budget.fit(100, 80, 8, 900, 100), 100);
+    SEPPIA_TEST_EQ(budget.fit(100, 80, 8, 900, 101), 99);
+    SEPPIA_TEST_EQ(budget.fit(100, 80, 8, 900, 116), 98);
+    SEPPIA_TEST_EQ(budget.fit(98, 80, 8, 892, 116), 97);
+    SEPPIA_TEST_EQ(budget.fit(100, 80, 8, 900, 720), 80);
+    SEPPIA_TEST_EQ(budget.fit(80, 80, 8, 1000, 1), 80);
+    SEPPIA_TEST_EQ(budget.fit(100, 80, 0, 1000, 1), 100);
+}
+
+void test_tree_rank() {
+    const auto base = q4::TreeRank::greedy("");
+    SEPPIA_TEST_EQ(base.temperature, 1.25f);
+    SEPPIA_TEST_EQ(base.decay, 0.95f);
+    SEPPIA_TEST_EQ(base.width, 4);
+    const auto rank = q4::TreeRank::greedy("0.75,1.05,2");
+    SEPPIA_TEST_EQ(rank.temperature, 0.75f);
+    SEPPIA_TEST_EQ(rank.decay, 1.05f);
+    SEPPIA_TEST_EQ(rank.width, 2);
+    for (const char* bad : {"1", "1,1,3,", "nan,1,4", "1,inf,3", "1,,4", "0,1,4",
+                            "1,0,4", "1,1.51,4", "1,1,1", "1,1,8", "1,1,3x"}) {
+        SEPPIA_TEST_THROWS(q4::TreeRank::greedy(bad), std::invalid_argument);
+    }
+}
 
 void write_synthetic_qwen4_gguf(const std::filesystem::path& path) {
     test::GgufWriter w;
@@ -905,5 +964,8 @@ int main() {
         test_ple_fp8_sharded_and_planes();
         test_memory_math_and_profiles();
         test_mtp_window();
+        test_tree_rank();
+        test_cache_distribution();
+        test_cache_budget();
     });
 }

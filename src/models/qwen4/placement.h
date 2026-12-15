@@ -5,6 +5,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace seppia::models::qwen4::moe_host {
@@ -18,6 +19,7 @@ struct Plan {
     int host_layers = 0;
     int cache_layers = 0;
     bool infeasible = false;
+    int uniform_slots = 0;
 
     int slots_of(int layer) const noexcept {
         return layer >= 0 && static_cast<std::size_t>(layer) < slots.size()
@@ -29,6 +31,18 @@ struct Plan {
         const int s = slots_of(layer);
         return s > 0 && s < experts;
     }
+};
+
+struct CacheBudget {
+    std::size_t limit = 0;
+
+    std::size_t room(std::size_t mapped) const noexcept {
+        if (limit == 0) return std::numeric_limits<std::size_t>::max();
+        return mapped < limit ? limit - mapped : 0;
+    }
+
+    int fit(int live, int floor, std::size_t slot_bytes, std::size_t mapped,
+            std::size_t growth) const noexcept;
 };
 
 inline constexpr std::size_t k_runtime_reserve_bytes = std::size_t{768} << 20;
@@ -45,5 +59,8 @@ Plan plan(std::span<const std::size_t> expert_bytes, int experts, int min_slots,
           std::size_t resident_bytes, std::size_t budget_bytes,
           std::optional<std::size_t> host_request_bytes,
           std::size_t max_host_pin_bytes = std::numeric_limits<std::size_t>::max());
+
+void redistribute(Plan& p, std::span<const std::size_t> expert_bytes, int min_slots,
+                  bool kv_grow, std::string_view offsets);
 
 }  // namespace seppia::models::qwen4::moe_host

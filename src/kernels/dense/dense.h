@@ -90,6 +90,8 @@ struct SiluQ8Spec {
     float tail_scale = 2.0f;
     int q8_in_slot = 0;
     int q8_out_slot = 1;
+    bool fixed_eight = false;
+    bool four_warps = false;
 };
 static_assert(std::is_trivially_copyable_v<SiluQ8Spec>);
 static_assert(!std::is_polymorphic_v<SiluQ8Spec>);
@@ -105,7 +107,7 @@ void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream st
 
 void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
                         void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
-                        Stream stream, int q8_slot = 0);
+                        Stream stream, int q8_slot = 0, bool fixed_eight = false);
 
 bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows) noexcept;
 
@@ -122,6 +124,7 @@ struct GatedMixSpec {
     void* tap_out = nullptr;
     std::size_t tap_row_elems = 0;
     std::size_t tap_col_offset = 0;
+    bool fixed_eight = false;
 };
 static_assert(std::is_trivially_copyable_v<GatedMixSpec>);
 static_assert(!std::is_polymorphic_v<GatedMixSpec>);

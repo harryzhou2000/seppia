@@ -61,15 +61,21 @@ __device__ __forceinline__ void quantize_block32_q8(const uint16_t* __restrict__
     if (t == 0) *dst_ds = ds;
 }
 
+template <CachePass Pass>
 __global__ void __launch_bounds__(128)
 quantize_q8_mma_u4_rt_kernel(const uint16_t* __restrict__ act, int nslots, int inter,
-                             uint32_t* __restrict__ qs, float2* __restrict__ ds) {
+                             uint32_t* __restrict__ qs, float2* __restrict__ ds,
+                             const int32_t* __restrict__ hits) {
     const int blks_per_slot = inter >> 5;
     const int tid = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
     const int blk = tid >> 2;
     const int t = tid & 3;
     if (blk >= nslots * blks_per_slot) return;
     pdl_wait();
+    if constexpr (Pass != CachePass::full) {
+        const bool hit = pdl_load_dep_i32(hits + blk / blks_per_slot) >= 0;
+        if (hit != (Pass == CachePass::stage)) return;
+    }
     const uint32_t gmask = 0xFu << ((static_cast<int>(threadIdx.x) & 31) & ~3);
     quantize_block32_q8(act + static_cast<std::size_t>(blk) * 32u, t, gmask,
                         qs + static_cast<std::size_t>(blk) * 8u, ds + blk);
@@ -512,7 +518,8 @@ moe_up_s8tc_multi_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
     pdl_trigger();
 }
 
-template <ExpertFormat k_fmt, bool k_m1, bool Tree, bool SplitU, l2::Evict E>
+template <ExpertFormat k_fmt, bool k_m1, bool Tree, bool SplitU, l2::Evict E,
+          CachePass Pass = CachePass::full>
 __global__ void __launch_bounds__(256, 2)
 moe_down_s8tc_kernel(const uint16_t* __restrict__ act_bf16, const uint32_t* __restrict__ q8_qs,
                      const float2* __restrict__ q8_ds, const int32_t* __restrict__ idx,
@@ -520,7 +527,8 @@ moe_down_s8tc_kernel(const uint16_t* __restrict__ act_bf16, const uint32_t* __re
                      int hidden, int inter, int top_k, const float* __restrict__ conv_w,
                      float* __restrict__ conv_state, float* __restrict__ out,
                      float* __restrict__ conv_hist, const uint8_t* __restrict__ tree_mask,
-                     float* __restrict__ split_partial, uint32_t* __restrict__ split_counters) {
+                     float* __restrict__ split_partial, uint32_t* __restrict__ split_counters,
+                     CachedDown cached) {
     constexpr int k_warps = 8;
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
 
@@ -635,6 +643,20 @@ moe_down_s8tc_kernel(const uint16_t* __restrict__ act_bf16, const uint32_t* __re
             const int sl_g = static_cast<int>(uslot[u][gid]);
             const int sl_c0 = static_cast<int>(uslot[u][col0]);
             const int sl_c1 = static_cast<int>(uslot[u][col1]);
+            if constexpr (Pass == CachePass::merge) {
+                const int first = __ffsll(static_cast<long long>(umask[u])) - 1;
+                if (pdl_load_dep_i32(cached.hits + first) >= 0) {
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int sl = j == 0 ? sl_c0 : sl_c1;
+                        if (sl < 0) continue;
+                        const auto* term = cached.terms + sl * hidden + tile * 16 + gid;
+                        out_r0[j] = __fadd_rn(out_r0[j], pdl_load_dep_f32(term));
+                        out_r1[j] = __fadd_rn(out_r1[j], pdl_load_dep_f32(term + 8));
+                    }
+                    continue;
+                }
+            }
 
             auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
                 if (sl_g >= 0) {
@@ -659,16 +681,25 @@ moe_down_s8tc_kernel(const uint16_t* __restrict__ act_bf16, const uint32_t* __re
                 w + (static_cast<std::size_t>(uexp[u]) * exp_strips + tile) * strip_bytes;
             float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             s8tc_mma_strip<k_fmt, false, E>(w_e, 0, 1, n_sb, lane, gid, pol, load_b, load_ds, acc);
-            if (sl_c0 >= 0) {
-                const float w0 = swts[sl_c0];
-                out_r0[0] = __fadd_rn(out_r0[0], __fmul_rn(w0, round_bf16(acc[0])));
-                out_r1[0] = __fadd_rn(out_r1[0], __fmul_rn(w0, round_bf16(acc[2])));
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int sl = j == 0 ? sl_c0 : sl_c1;
+                if (sl < 0) continue;
+                const float r0 = __fmul_rn(swts[sl], round_bf16(acc[j]));
+                const float r1 = __fmul_rn(swts[sl], round_bf16(acc[j + 2]));
+                if constexpr (Pass == CachePass::stage) {
+                    auto* term = cached.terms + sl * hidden + tile * 16 + gid;
+                    term[0] = r0;
+                    term[8] = r1;
+                } else {
+                    out_r0[j] = __fadd_rn(out_r0[j], r0);
+                    out_r1[j] = __fadd_rn(out_r1[j], r1);
+                }
             }
-            if (sl_c1 >= 0) {
-                const float w1 = swts[sl_c1];
-                out_r0[1] = __fadd_rn(out_r0[1], __fmul_rn(w1, round_bf16(acc[1])));
-                out_r1[1] = __fadd_rn(out_r1[1], __fmul_rn(w1, round_bf16(acc[3])));
-            }
+        }
+        if constexpr (Pass == CachePass::stage) {
+            pdl_trigger();
+            return;
         }
         wred[warp][col0][gid] = out_r0[0];
         wred[warp][col1][gid] = out_r0[1];
@@ -729,12 +760,12 @@ void launch_up_s8tc_fmt(const uint16_t* x_bf16, int m, const int32_t* idx, const
         split, m <= 4, softcap, evict_first);
 }
 
-template <ExpertFormat k_fmt>
+template <ExpertFormat k_fmt, CachePass Pass = CachePass::full>
 void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                           const uint8_t* w, const float* conv_w, float* conv_state, float* out_f32,
                           float* conv_hist_f32, const uint8_t* active_tree_mask,
                           const Workspace& ws, const LaunchPolicy& policy, bool use_tree,
-                          const Shape& shape, cudaStream_t stream) {
+                          const Shape& shape, cudaStream_t stream, CachedDown cached = {}) {
     const int n_tiles = down_tiles(shape.hidden);
     const int nslots = m * shape.top_k;
     const std::size_t split_u_bytes = decode_split_u_bytes(shape.hidden);
@@ -763,8 +794,15 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
                      "moe::down(s8tc): insufficient workspace scratch for Q8 activation quant");
         q8_qs = static_cast<uint32_t*>(ws.scratch);
         q8_ds = reinterpret_cast<float2*>(static_cast<uint8_t*>(ws.scratch) + qs_bytes);
-        detail::launch_quantize_q8_mma_u4(act_bf16, nslots, shape.inter, q8_qs, q8_ds, policy.pdl,
-                                          stream);
+        if constexpr (Pass == CachePass::full) {
+            detail::launch_quantize_q8_mma_u4(act_bf16, nslots, shape.inter, q8_qs, q8_ds,
+                                              policy.pdl, stream);
+        } else {
+            const unsigned blocks = static_cast<unsigned>((total_blks + 31u) / 32u);
+            CUDA_CHECK(pdl_launch(quantize_q8_mma_u4_rt_kernel<Pass>, dim3(blocks), dim3(128), 0,
+                                  stream, policy.pdl, act_bf16, nslots, shape.inter, q8_qs, q8_ds,
+                                  cached.hits));
+        }
         const bool want_split_u = (n_tiles < eff_sms * 2);
         split_u = want_split_u && has_cnt && (ws.scratch_bytes >= q8_total + split_u_bytes);
         split_p = split_u ? reinterpret_cast<float*>(static_cast<uint8_t*>(ws.scratch) + q8_total)
@@ -778,17 +816,18 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
             constexpr bool k_sp_v = std::decay_t<decltype(split_c)>::value;
             constexpr l2::Evict k_evict =
                 std::decay_t<decltype(evict_c)>::value ? l2::Evict::first : l2::Evict::none;
-            if constexpr (k_m1_v && k_tree_v) {
+            if constexpr ((k_m1_v && k_tree_v) ||
+                          (Pass != CachePass::full && (k_m1_v || k_tree_v))) {
                 SEPPIA_UNREACHABLE();
             } else {
                 constexpr auto k_fn =
-                    moe_down_s8tc_kernel<k_fmt, k_m1_v, k_tree_v, k_sp_v, k_evict>;
+                    moe_down_s8tc_kernel<k_fmt, k_m1_v, k_tree_v, k_sp_v, k_evict, Pass>;
                 if (dyn_smem > 0) set_dynamic_smem_once(k_fn, dyn_smem, true);
                 CUDA_CHECK(pdl_launch(
                     k_fn, dim3(static_cast<unsigned>(n_tiles), k_sp_v ? 2u : 1u), dim3(256),
                     dyn_smem, stream, policy.pdl, act_bf16, q8_qs, q8_ds, idx, wts, w, m,
                     shape.hidden, shape.inter, shape.top_k, conv_w, conv_state, out_f32,
-                    conv_hist_f32, active_tree_mask, split_p, ws.counters));
+                    conv_hist_f32, active_tree_mask, split_p, ws.counters, cached));
             }
         },
         m == 1, use_tree, split_u, policy.l2_evict_first);
@@ -802,8 +841,8 @@ void launch_quantize_q8_mma_u4(const uint16_t* act, int nslots, int inter, uint3
                                float2* q8_ds, bool enable_pdl, cudaStream_t stream) {
     const std::size_t total_blks = static_cast<std::size_t>(nslots) * (inter >> 5);
     const unsigned qgrid = static_cast<unsigned>((total_blks + 31u) / 32u);
-    CUDA_CHECK(pdl_launch(quantize_q8_mma_u4_rt_kernel, dim3(qgrid), dim3(128), 0, stream,
-                          enable_pdl, act, nslots, inter, q8_qs, q8_ds));
+    CUDA_CHECK(pdl_launch(quantize_q8_mma_u4_rt_kernel<CachePass::full>, dim3(qgrid), dim3(128),
+                          0, stream, enable_pdl, act, nslots, inter, q8_qs, q8_ds, nullptr));
 }
 
 void up_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
@@ -850,4 +889,26 @@ void down_s8tc(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
 }
 
 }  // namespace detail
+
+void down_cached(CachePass pass, const uint16_t* act_bf16, int m, const int32_t* idx,
+                 const float* wts, const Expert& expert, const CachedDown& cached, float* out_f32,
+                 const Workspace& ws, const LaunchPolicy& policy, cudaStream_t stream,
+                 const Shape& shape) {
+    SEPPIA_CHECK(policy.cc == 89 && m == 8 && shape.matches(2048, 512, 256) &&
+                     expert.w2_format == ExpertFormat::q4_k &&
+                     expert.w2_layout == ExpertLayout::s8tc_16x256 && expert.w2 != nullptr &&
+                     cached.hits != nullptr && cached.terms != nullptr && pass != CachePass::full,
+                 "moe::down_cached requires SM89, packed Q4_K and an eight-row partition");
+    const auto* w = static_cast<const uint8_t*>(expert.w2);
+    for_bools(
+        [&](auto stage) {
+            constexpr auto k_pass =
+                std::decay_t<decltype(stage)>::value ? CachePass::stage : CachePass::merge;
+            launch_down_s8tc_fmt<ExpertFormat::q4_k, k_pass>(
+                act_bf16, m, k_pass == CachePass::stage ? cached.hits : idx, wts, w, nullptr,
+                nullptr, out_f32, nullptr, nullptr, ws, policy, false, shape, stream, cached);
+        },
+        pass == CachePass::stage);
+}
+
 }  // namespace seppia::kernels::moe
