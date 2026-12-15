@@ -9,17 +9,14 @@
 
 namespace seppia::tier {
 
-Slab::Slab(std::size_t budget_bytes, std::size_t align_bytes)
-    : budget_bytes_(budget_bytes), align_bytes_(align_bytes) {
+Slab::Slab(std::size_t budget_bytes, std::size_t align_bytes, std::size_t min_slot_bytes)
+    : budget_bytes_(budget_bytes), align_bytes_(align_bytes), min_slot_bytes_(min_slot_bytes) {
     if (!math::is_pow2(align_bytes)) {
         throw std::invalid_argument("tier::Slab: alignment must be a power of two");
     }
-}
-
-std::size_t Slab::align_size(std::size_t bytes) const noexcept {
-    if (bytes == 0) return 0;
-    if (bytes > std::size_t(-1) - (align_bytes_ - 1)) return std::size_t(-1);
-    return math::align_up(bytes, align_bytes_);
+    if (min_slot_bytes > slot_limit()) {
+        throw std::invalid_argument("tier::Slab: minimum slot exceeds aligned budget");
+    }
 }
 
 std::optional<std::size_t> Slab::find_gap(std::size_t need_bytes) const {
@@ -59,8 +56,9 @@ SlabEvicted Slab::erase_at(std::size_t index, bool superseded) {
 std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_bytes,
                                           std::vector<SlabEvicted>* evicted_out,
                                           uint64_t protected_id) {
-    const std::size_t need_bytes = align_size(payload_bytes);
-    if (need_bytes > budget_bytes_) return std::nullopt;
+    if (payload_bytes > slot_limit()) return std::nullopt;
+    const std::size_t need_bytes =
+        payload_bytes == 0 ? 0 : math::align_up(std::max(payload_bytes, min_slot_bytes_), align_bytes_);
     if (protected_id != 0) {
         for (const Slot& s : slots_) {
             if (s.id == protected_id) {

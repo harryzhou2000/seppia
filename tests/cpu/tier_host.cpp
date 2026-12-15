@@ -4,10 +4,12 @@
 #include "tier/slab.h"
 #include "test_support.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -16,6 +18,81 @@ namespace {
 
 seppia::tier::Entry make_entry(std::initializer_list<int32_t> toks) {
     return seppia::tier::Entry{std::vector<int32_t>(toks), {}};
+}
+
+void test_min_slot() {
+    using namespace seppia::tier;
+
+    SEPPIA_TEST_THROWS((void)Slab(1537, 256, 1537), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)Slab(1536, 0, 512), std::invalid_argument);
+    Slab slab(1536, 256, 512);
+    const auto zero = slab.alloc(make_entry({0}), 0);
+    const auto first = slab.alloc(make_entry({1}), 1);
+    const auto middle = slab.alloc(make_entry({2}), 512);
+    const auto last = slab.alloc(make_entry({3}), 256);
+    SEPPIA_TEST_CHECK(zero && first && middle && last);
+    SEPPIA_TEST_EQ(zero->aligned_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(first->aligned_bytes, std::size_t{512});
+    SEPPIA_TEST_EQ(first->meta->payload_bytes, std::size_t{1});
+    SEPPIA_TEST_EQ(middle->aligned_bytes, std::size_t{512});
+    SEPPIA_TEST_EQ(slab.usage().used_bytes, std::size_t{1536});
+    std::vector<SlabEvicted> evicted;
+    Entry extension = make_entry({1, 4});
+    SEPPIA_TEST_CHECK(!slab.alloc(extension, 513, &evicted, middle->id));
+    SEPPIA_TEST_CHECK(!slab.alloc(extension, std::numeric_limits<std::size_t>::max(), &evicted));
+    SEPPIA_TEST_CHECK(evicted.empty() && slab.meta(first->id) == first->meta);
+    SEPPIA_TEST_EQ(extension.tokens.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(slab.usage().slots_used, 4);
+    SEPPIA_TEST_CHECK(slab.free(middle->id));
+    const auto grown = slab.alloc(extension, 513, &evicted, last->id);
+    SEPPIA_TEST_CHECK(grown && grown->aligned_bytes == 768 && grown->payload_bytes == 513);
+    SEPPIA_TEST_CHECK(evicted.size() == 1 && evicted[0].superseded);
+    SEPPIA_TEST_CHECK(evicted[0].aligned_bytes == 512 && evicted[0].payload_bytes == 1);
+    SEPPIA_TEST_EQ(slab.usage().used_bytes, std::size_t{1280});
+    slab.clear();
+    SEPPIA_TEST_EQ(slab.usage().used_bytes, std::size_t{0});
+}
+
+void test_growing_prefixes(std::size_t slot_bytes, const std::string& expected) {
+    using namespace seppia::tier;
+
+    constexpr std::size_t k_prime = 769908992;
+    constexpr std::size_t k_extended = 856553472;
+    constexpr std::array<int32_t, 8> k_order = {5, 6, 3, 1, 0, 4, 7, 2};
+    Slab slab(std::size_t{7168} << 20, Slab::k_default_align_bytes, slot_bytes);
+    for (int32_t i = 0; i < 8; ++i) {
+        const auto parked = slab.alloc(make_entry({i}), k_prime);
+        SEPPIA_TEST_CHECK(parked && parked->meta->payload_bytes == k_prime);
+    }
+    auto extend = [&](int32_t previous, uint64_t protected_id) {
+        std::vector<SlabEvicted> evicted;
+        const auto next = slab.alloc(make_entry({previous, 9}), k_extended, &evicted, protected_id);
+        SEPPIA_TEST_CHECK(next && next->meta->payload_bytes == k_extended);
+        if (slot_bytes) {
+            SEPPIA_TEST_CHECK(evicted.size() == 1 && evicted[0].superseded);
+            SEPPIA_TEST_EQ(evicted[0].payload_bytes, k_prime);
+            SEPPIA_TEST_EQ(next->offset_bytes, evicted[0].offset_bytes);
+            SEPPIA_TEST_EQ(next->aligned_bytes, slot_bytes);
+            SEPPIA_TEST_EQ(slab.usage().slots_used, 8);
+            SEPPIA_TEST_EQ(slab.usage().used_bytes, 8 * slot_bytes);
+        }
+    };
+    std::string hits;
+    int32_t previous = -1;
+    for (const auto client : k_order) {
+        const std::array<int32_t, 2> prompt = {client, 9};
+        const auto match = slab.find_prefix(prompt, 1);
+        if (previous >= 0) extend(previous, match ? match->id : 0);
+        hits += match ? '1' : '0';
+        if (match) {
+            const auto restored = slab.lookup(match->id);
+            SEPPIA_TEST_CHECK(restored && restored->payload_bytes == k_prime);
+            slab.touch(match->id);
+        }
+        previous = client;
+    }
+    extend(previous, 0);
+    SEPPIA_TEST_EQ(hits, expected);
 }
 
 void test_auto_host_budget_and_retry() {
@@ -261,6 +338,10 @@ int main() {
     SEPPIA_TEST_CHECK(slab.usage().used_bytes == 0);
 
     test_auto_host_budget_and_retry();
+    test_min_slot();
+    test_growing_prefixes(0, "11110100");
+    test_growing_prefixes(std::size_t{832} << 20, "11111111");
+    test_growing_prefixes(std::size_t{896} << 20, "11111111");
 
     });
 }
