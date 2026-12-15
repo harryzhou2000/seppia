@@ -91,6 +91,28 @@ struct Fixture {
     }
 };
 
+void test_reserved_slots() {
+    Fixture fx(true);
+    auto& t = fx.t;
+    t.live_slots = t.min_occupied_slots = 2;
+    CUDA_CHECK(cudaMemsetAsync(fx.pool_w.data(), 0, k_slots * k_stride, fx.ctx.stream.get()));
+    cache::seed(t, fx.ctx.stream.get());
+    fx.ctx.sync();
+    auto slots = fx.expert_slot();
+    SEPPIA_TEST_EQ(slots[2], -1);
+    SEPPIA_TEST_EQ(slots[3], -1);
+    std::vector<uint8_t> tail(2 * k_stride);
+    CUDA_CHECK(cudaMemcpy(tail.data(), static_cast<const uint8_t*>(fx.pool_w.data()) + 2 * k_stride,
+                          tail.size(), cudaMemcpyDeviceToHost));
+    for (auto b : tail) SEPPIA_TEST_EQ(b, 0);
+    cache::resize(t, k_slots, fx.ctx.stream.get());
+    const auto out = fx.remap({0, 1, 10, 11});
+    for (int i = 0; i < k_slots; ++i) {
+        fx.expect_slot_holds(out[static_cast<std::size_t>(i)], i < 2 ? i : i + 8);
+    }
+    SEPPIA_TEST_EQ(t.min_occupied_slots, 2);
+}
+
 void test_seed_and_hits(Fixture& fx) {
     for (int s = 0; s < k_slots; ++s) fx.expect_slot_holds(s, s);
     const std::vector<int32_t> out = fx.remap({3, 0, 1, 3});
@@ -365,6 +387,7 @@ int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_moe_cache", [] {
         Fixture fx;
+        test_reserved_slots();
         test_seed_and_hits(fx);
         test_lru_eviction(fx);
         test_active_set_pinning(fx);

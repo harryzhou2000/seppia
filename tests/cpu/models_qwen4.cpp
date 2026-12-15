@@ -658,6 +658,37 @@ void test_ple_direct_cache_dedup_collision_and_concurrency() {
     }
 }
 
+void test_layer_budget() {
+    using namespace q4::moe_host;
+    const CacheBudget b{8, 4, 2, 3, 2, 4};
+    std::vector<int32_t> demand(16, 1);
+    const auto limit = 2 * b.bytes(4);
+    SEPPIA_TEST_EQ(limit, std::size_t{40});
+    SEPPIA_TEST_CHECK(b.distribute(demand, limit) == (std::vector<int>{4, 4}));
+    SEPPIA_TEST_CHECK(b.distribute({}, limit).empty());
+    SEPPIA_TEST_CHECK(b.distribute(std::span(demand).first(7), limit).empty());
+    SEPPIA_TEST_CHECK(b.distribute(demand, 2 * b.bytes(2) - 1).empty());
+    auto invalid = b;
+    invalid.page = 0;
+    SEPPIA_TEST_CHECK(invalid.distribute(demand, limit).empty());
+    invalid = b;
+    invalid.radius = 4;
+    SEPPIA_TEST_CHECK(invalid.distribute(demand, limit).empty());
+
+    demand = {0, 0, 0, 0, 0, 0, 0, 48, 6, 6, 6, 6, 6, 6, 6, 6};
+    const auto skewed = b.distribute(demand, limit);
+    SEPPIA_TEST_EQ(skewed.size(), std::size_t{2});
+    SEPPIA_TEST_CHECK(skewed[0] < skewed[1] && skewed[1] == 5);
+    SEPPIA_TEST_CHECK(b.bytes(skewed[0]) + b.bytes(skewed[1]) <= limit);
+    const auto tight = b.distribute(demand, limit - 1);
+    SEPPIA_TEST_CHECK(b.bytes(tight[0]) + b.bytes(tight[1]) < limit);
+    for (int cap : {2, 4, 6}) {
+        SEPPIA_TEST_EQ(layer_slots(2, 2, 4, cap), 2);
+        SEPPIA_TEST_EQ(layer_slots(4, 2, 4, cap), cap);
+        SEPPIA_TEST_CHECK(layer_slots(3, 2, 4, cap) <= cap);
+    }
+}
+
 void test_offload_schedule() {
     using namespace q4::moe_host;
     SEPPIA_TEST_CHECK(parse_schedule("") == Schedule::off);
@@ -665,6 +696,7 @@ void test_offload_schedule() {
     SEPPIA_TEST_CHECK(parse_schedule("prefill") == Schedule::prefill);
     SEPPIA_TEST_CHECK(parse_schedule("overlap") == Schedule::overlap);
     SEPPIA_TEST_CHECK(parse_schedule("frequency") == Schedule::frequency);
+    SEPPIA_TEST_CHECK(parse_schedule("adaptive") == Schedule::adaptive);
     SEPPIA_TEST_THROWS(parse_schedule("unknown"), std::exception);
 }
 
@@ -916,6 +948,7 @@ int main() {
         test_ple_fp8_sharded_and_planes();
         test_memory_math_and_profiles();
         test_offload_schedule();
+        test_layer_budget();
         test_mtp_window();
     });
 }

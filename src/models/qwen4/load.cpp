@@ -2407,7 +2407,7 @@ void repack_moe_s8tc_weights(Weights& w, int experts, int inter, int hidden, Str
 constexpr std::size_t k_vmm_plane_min_bytes = std::size_t{2} << 20;
 
 std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, int floor_slots,
-                        Stream stream) {
+                        int radius, Stream stream) {
     namespace cache = kernels::moe::cache;
     weights::Expert& ex = lw.moe.experts;
     if (ex.w13_format == weights::ExpertFormat::exl3 ||
@@ -2430,8 +2430,10 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
         if (src[i] != nullptr && (total[i] == 0 || total[i] % e != 0)) return 0;
     }
     const bool frequency = w.schedule >= moe_host::Schedule::frequency;
-    std::size_t vram = cache::bytes(experts, slots, frequency);
-    cache::Table t = cache::bind(w.heap.alloc(vram, 256), experts, slots, frequency);
+    const int capacity = slots + radius;
+    std::size_t vram = cache::bytes(experts, capacity, frequency);
+    cache::Table t = cache::bind(w.heap.alloc(vram, 256), experts, capacity, frequency);
+    t.live_slots = t.min_occupied_slots = slots;
     std::array<void*, cache::k_max_planes> dst{};
     std::size_t layer_slot_bytes = 0;
     const int floor_clamped = std::min(floor_slots, slots);
@@ -2441,13 +2443,17 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
         const std::size_t pool = static_cast<std::size_t>(slots) * stride;
         if (cuda::vmm_supported() && pool >= k_vmm_plane_min_bytes) {
             MoeCachePlane mp{};
+            mp.layer = static_cast<std::size_t>(lw.idx);
             mp.stride_bytes = stride;
-            mp.heap.reserve(pool);
+            mp.heap.reserve(static_cast<std::size_t>(capacity) * stride);
             const std::size_t gran = mp.heap.granularity_bytes();
             mp.chunk_bytes = gran * 2;
             const std::size_t floor_bytes =
                 math::align_up(static_cast<std::size_t>(floor_clamped) * stride, gran);
             mp.heap.grow(floor_bytes);
+            if (radius > 0) {
+                mp.heap.grow(static_cast<std::size_t>(slots - radius) * stride, mp.chunk_bytes);
+            }
             mp.heap.grow(pool, mp.chunk_bytes);
             dst[i] = mp.heap.base();
             vram += mp.heap.mapped_bytes();
@@ -2477,12 +2483,23 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
     std::size_t vram = 0;
     int cached = 0;
     int slots = 0;
+    int radius = 0;
+    if (w.schedule == moe_host::Schedule::adaptive && !residency.elastic_full &&
+        !plan.slots.empty() && plan.cache_layers == static_cast<int>(w.layers.size()) &&
+        cuda::vmm_supported()) {
+        const int uniform = plan.slots.front();
+        if (std::all_of(plan.slots.begin(), plan.slots.end(), [uniform](int n) {
+                return n == uniform;
+            })) {
+            radius = std::min({16, uniform - residency.floor_slots, experts - 1 - uniform});
+        }
+    }
     w.moe_cache_planes.reserve(w.layers.size() * 2);
     for (std::size_t il = 0; il < w.layers.size(); ++il) {
         if (!plan.is_cached(static_cast<int>(il)) && !residency.elastic_full) continue;
         const int layer_slots = residency.elastic_full ? experts : plan.slots[il];
-        const std::size_t b =
-            cache_layer(w, w.layers[il], experts, layer_slots, residency.floor_slots, stream);
+        const std::size_t b = cache_layer(w, w.layers[il], experts, layer_slots,
+                                          residency.floor_slots, radius, stream);
         if (b == 0) {
             perf::state().note("moe_cache", "unsupported expert layout: layer stays zero-copy");
             continue;
@@ -2502,6 +2519,24 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
     if (w.schedule != moe_host::Schedule::off) log::info("qwen4: pipelined expert prefill");
     if (w.schedule >= moe_host::Schedule::overlap) log::info("qwen4: overlapping expert decode");
     if (w.schedule >= moe_host::Schedule::frequency) log::info("qwen4: decayed expert frequency");
+    if (w.schedule == moe_host::Schedule::adaptive) {
+        const auto& planes = w.moe_cache_planes;
+        bool eligible = radius > 0 && planes.size() == w.layers.size() * 2;
+        for (std::size_t i = 0; eligible && i < planes.size(); ++i) {
+            const auto& mp = planes[i];
+            eligible = mp.layer == i / 2 && !mp.heap.is_fallback() &&
+                       mp.stride_bytes == planes[i % 2].stride_bytes &&
+                       mp.heap.granularity_bytes() == planes[0].heap.granularity_bytes() &&
+                       w.layers[mp.layer].moe.cache.plane_count == 2;
+        }
+        if (eligible) {
+            const auto bytes = w.layers.size() * static_cast<std::size_t>(experts) * sizeof(int32_t);
+            w.moe_cache_counts = static_cast<int32_t*>(w.heap.alloc(bytes, 256));
+        } else {
+            log::info("qwen4: adaptive cache needs uniform partial VMM caches, using frequency");
+            w.schedule = moe_host::Schedule::frequency;
+        }
+    }
     w.moe_cache_max_slots = slots;
     w.moe_cache_live_slots = slots;
     w.moe_cache_floor_slots = std::min(residency.floor_slots, slots);

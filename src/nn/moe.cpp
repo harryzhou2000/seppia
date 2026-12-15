@@ -1,5 +1,6 @@
 #include "nn/moe.h"
 
+#include "core/cuda_check.h"
 #include "core/math.h"
 #include "kernels/dense/dense.h"
 #include "nn/nn_internal.h"
@@ -331,6 +332,11 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
         work = kernels::moe::bind_route_work(route_ws, tokens, shape);
         kernels::moe::topk(logits, router_bias, tokens, idx.data, wts.data, work.counts, c.stream,
                            shape, softmax_topk);
+        if (transfer && transfer->counts) {
+            CUDA_CHECK(cudaMemcpyAsync(transfer->counts, work.counts,
+                                       static_cast<std::size_t>(shape.experts) * sizeof(int32_t),
+                                       cudaMemcpyDeviceToDevice, c.stream));
+        }
         kernels::moe::route(idx.data, tokens, work, c.stream);
     }
 

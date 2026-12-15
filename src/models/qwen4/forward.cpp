@@ -1545,8 +1545,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                          state_->aux_stream;
     const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
                       &cfg_.profile.precision.paths, shape};
-    const nn::MoE::Transfer transfer{state_->aux_stream.get(), state_->fork_event,
-                                     state_->join_event};
+    nn::MoE::Transfer transfer{state_->aux_stream.get(), state_->fork_event, state_->join_event};
     if (!is_prefill) {
         top_idx = c.alloc<int32_t>(tokens, shape.top_k);
         const int rows = overlap && tokens > 1 ? tokens * 3 : tokens;
@@ -1703,8 +1702,12 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     run_shared();
 
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
-    const bool pipeline = weights_->schedule >= moe_host::Schedule::prefill && tokens >= 512 &&
-                          cache.is_backed() && state_->aux_stream;
+    const bool pipeline = weights_->schedule >= moe_host::Schedule::prefill &&
+                          tokens >= moe_host::k_pipeline_min_rows && cache.is_backed() &&
+                          state_->aux_stream;
+    if (pipeline && weights_->moe_cache_counts) {
+        transfer.counts = weights_->moe_cache_counts + lw.idx * shape.experts;
+    }
     moe.prefill(c, x, nullptr, moe_bf16, {}, cache.is_backed() ? &cache : nullptr, true,
                 pipeline ? &transfer : nullptr);
 
@@ -2674,6 +2677,12 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
             bool dummy_q8 = false;
             (void)run_hc_mix(c, weights_->hc_head, hc_state, {}, nullptr, false, false, taps.data,
                              num_taps_, last_slot, dummy_q8);
+        }
+
+        if (weights_->moe_cache_counts && n >= moe_host::k_pipeline_min_rows &&
+            state_->aux_stream) {
+            clear_all_graphs();
+            weights_->calibrate_moe_cache(c.stream);
         }
 
         if (done + n == total) {

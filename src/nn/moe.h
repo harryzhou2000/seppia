@@ -52,6 +52,7 @@ struct MoE {
         cudaStream_t stream;
         cuda::Event& consumed;
         cuda::Event& ready;
+        int32_t* counts = nullptr;
     };
 
     weights::Expert experts{};

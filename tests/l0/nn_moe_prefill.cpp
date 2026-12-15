@@ -102,7 +102,8 @@ void compare_prefill(GpuContext& gpu, bool packed) {
     auto aux = cuda::OwnedStream::create(false);
     auto consumed = cuda::Event::create();
     auto ready = cuda::Event::create();
-    const nn::MoE::Transfer pipeline{aux.get(), consumed, ready};
+    DeviceArray<int32_t> counts(experts);
+    const nn::MoE::Transfer pipeline{aux.get(), consumed, ready, counts.get()};
 
     Rng rng{171};
     std::vector<kernels::BlockIQ4_XS> up(experts * 2 * blocks);
@@ -194,9 +195,12 @@ void compare_prefill(GpuContext& gpu, bool packed) {
         const int start = active < 0 ? slots : 0;
         const int span = active < 0 ? experts - slots : active;
         std::vector<float> scores(tokens * experts, -20.0f);
+        std::vector<int32_t> expected_counts(experts);
         for (int i = 0; i < tokens; ++i) {
             for (int j = 0; j < 8; ++j) {
-                scores[i * experts + start + (i + j) % span] = 0.1f * static_cast<float>(j);
+                const int expert = start + (i + j) % span;
+                scores[i * experts + expert] = 0.1f * static_cast<float>(j);
+                ++expected_counts[static_cast<std::size_t>(expert)];
             }
         }
         router.upload(scores);
@@ -211,6 +215,7 @@ void compare_prefill(GpuContext& gpu, bool packed) {
         SEPPIA_TEST_CHECK(std::any_of(ref.begin(), ref.end(), [](uint16_t v) { return v != 0; }));
         SEPPIA_TEST_CHECK(ref == compute(nullptr));
         SEPPIA_TEST_CHECK(ref == compute(&pipeline));
+        SEPPIA_TEST_CHECK(counts.download() == expected_counts);
         if (packed && active == experts) {
             cuda::Graph graph;
             for (int live : {slots, slots - 33, slots}) {

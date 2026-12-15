@@ -138,10 +138,68 @@ std::vector<kernels::gdn::CommitLayerDesc> build_gdn_commit_descs(
 
 }  // namespace
 
+int Weights::cache_slots(std::size_t layer, int target) const noexcept {
+    if (moe_cache_caps.empty()) return target;
+    return moe_host::layer_slots(target, moe_cache_floor_slots, moe_cache_max_slots,
+                                 moe_cache_caps[layer]);
+}
+
+void Weights::calibrate_moe_cache(Stream stream) {
+    const auto& t = layers.front().moe.cache;
+    const int uniform = moe_cache_max_slots;
+    const moe_host::CacheBudget budget{
+        t.experts, uniform, t.slots - uniform, t.planes[0].stride_bytes, t.planes[1].stride_bytes,
+        moe_cache_planes.front().heap.granularity_bytes()};
+    std::vector<int32_t> counts(layers.size() * static_cast<std::size_t>(t.experts));
+    CUDA_CHECK(cudaMemcpyAsync(counts.data(), std::exchange(moe_cache_counts, nullptr),
+                               counts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    cuda::sync_download(stream);
+
+    const auto limit = layers.size() * budget.bytes(uniform);
+    auto caps = budget.distribute(counts, limit);
+    if (std::all_of(caps.begin(), caps.end(), [uniform](int n) { return n == uniform; })) {
+        log::info("qwen4: adaptive cache kept uniform allocation");
+        return;
+    }
+
+    set_moe_cache_slots(uniform - budget.radius, stream);
+    moe_cache_caps = std::move(caps);
+    set_moe_cache_slots(uniform, stream);
+    if (moe_cache_live_slots != uniform) {
+        moe_cache_caps.clear();
+        set_moe_cache_slots(uniform, stream);
+        log::info("qwen4: adaptive cache growth failed, keeping uniform allocation");
+        return;
+    }
+    const auto [lo, hi] = std::minmax_element(moe_cache_caps.begin(), moe_cache_caps.end());
+    std::size_t mapped = 0;
+    for (const auto& mp : moe_cache_planes) mapped += mp.heap.mapped_bytes();
+    char msg[160];
+    std::snprintf(msg, sizeof(msg),
+                  "qwen4: adaptive cache %d -> %d..%d slots per layer (%zu/%zu bytes mapped)",
+                  uniform, *lo, *hi, mapped, limit);
+    log::info(msg);
+}
+
 bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
     if (moe_cache_planes.empty() || moe_cache_max_slots <= 0) return false;
     target_slots = std::clamp(target_slots, moe_cache_floor_slots, moe_cache_max_slots);
     if (target_slots == moe_cache_live_slots) return false;
+    if (moe_cache_counts) {
+        moe_cache_counts = nullptr;
+        log::info("qwen4: KV resized before calibration, keeping uniform cache");
+    }
+    auto plane_bytes = [&](const MoeCachePlane& mp) {
+        return static_cast<std::size_t>(cache_slots(mp.layer, target_slots)) * mp.stride_bytes;
+    };
+    auto resize_tables = [&]() {
+        for (auto& lw : layers) {
+            if (lw.moe.cache.is_backed()) {
+                const int n = cache_slots(static_cast<std::size_t>(lw.idx), target_slots);
+                kernels::moe::cache::resize(lw.moe.cache, n, stream);
+            }
+        }
+    };
 
     auto any_active = [&]() noexcept {
         for (const LayerWeights& lw : layers) {
@@ -152,14 +210,10 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
     const bool was_active = any_active();
 
     if (target_slots < moe_cache_live_slots) {
-        for (LayerWeights& lw : layers) {
-            if (lw.moe.cache.is_backed()) {
-                kernels::moe::cache::resize(lw.moe.cache, target_slots, stream);
-            }
-        }
+        resize_tables();
         cuda::sync_setup(stream);
         for (MoeCachePlane& mp : moe_cache_planes) {
-            mp.heap.shrink(static_cast<std::size_t>(target_slots) * mp.stride_bytes);
+            mp.heap.shrink(plane_bytes(mp));
         }
         moe_cache_live_slots = target_slots;
     } else {
@@ -167,21 +221,17 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
         try {
             for (; grown < moe_cache_planes.size(); ++grown) {
                 MoeCachePlane& mp = moe_cache_planes[grown];
-                mp.heap.grow(static_cast<std::size_t>(target_slots) * mp.stride_bytes,
-                             mp.chunk_bytes);
+                mp.heap.grow(plane_bytes(mp), mp.chunk_bytes);
             }
         } catch (...) {
             for (std::size_t i = 0; i < grown; ++i) {
                 MoeCachePlane& mp = moe_cache_planes[i];
-                mp.heap.shrink(static_cast<std::size_t>(moe_cache_live_slots) * mp.stride_bytes);
+                const auto live = layers[mp.layer].moe.cache.live_slots;
+                mp.heap.shrink(static_cast<std::size_t>(live) * mp.stride_bytes);
             }
             return false;
         }
-        for (LayerWeights& lw : layers) {
-            if (lw.moe.cache.is_backed()) {
-                kernels::moe::cache::resize(lw.moe.cache, target_slots, stream);
-            }
-        }
+        resize_tables();
         moe_cache_live_slots = target_slots;
     }
     return was_active != any_active();
@@ -1111,8 +1161,9 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
     while (next_slots > weights_->moe_cache_live_slots) {
         std::size_t regrow_bytes = 0;
         for (const MoeCachePlane& mp : weights_->moe_cache_planes) {
+            const int slots = weights_->cache_slots(mp.layer, next_slots);
             regrow_bytes +=
-                heap_grow_delta(mp.heap, static_cast<std::size_t>(next_slots) * mp.stride_bytes);
+                heap_grow_delta(mp.heap, static_cast<std::size_t>(slots) * mp.stride_bytes);
         }
         if (regrow_bytes <= avail) break;
         --next_slots;
