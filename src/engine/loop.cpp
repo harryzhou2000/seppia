@@ -145,6 +145,7 @@ WarmStats Loop::warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns)
         if (stopping_) throw std::runtime_error("engine::Loop: loop stopped");
         req->id = next_req_id_++;
         waiting_.push_back(req);
+        waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
     }
     cv_.notify_one();
     std::unique_lock done_lock(req->done_mu);
@@ -389,6 +390,12 @@ void Loop::handle_control_cmds() {
     cmd->cv.notify_all();
 }
 
+Loop::PendingSlot::~PendingSlot() noexcept {
+    if (id < 0) return;
+    loop.kv_pool_.release_slot(id);
+    loop.reset_slot_and_drafter(id);
+}
+
 void Loop::try_admit_waiting() {
     for (;;) {
         std::shared_ptr<Request> cand;
@@ -413,7 +420,17 @@ void Loop::try_admit_waiting() {
             cand->done_cv.notify_all();
             continue;
         }
-        if (!admit_one(cand)) return;
+        try {
+            if (!admit_one(cand)) return;
+        } catch (...) {
+            if (ops_.drain_stream) ops_.drain_stream();
+            {
+                std::lock_guard dlk(cand->done_mu);
+                cand->error = std::current_exception();
+                cand->done = true;
+            }
+            cand->done_cv.notify_all();
+        }
         {
             std::lock_guard lock(mu_);
             if (!waiting_.empty() && waiting_.front() == cand) {
@@ -489,6 +506,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     const int32_t slot_id =
         kv_pool_.admit_slot(req->id, admit_match, initial_extra_pages, req->tenant_ns, pref_slot);
     if (slot_id < 0) return false;
+    PendingSlot pending{*this, slot_id};
     invalidate_pending_batch_draft_slot(slot_id);
 
     int start_pos = l1_reused;
@@ -511,8 +529,13 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             runtime_.reset_slot(slot_id);
         }
     } else if (match.checkpoint_slot >= 0) {
-        runtime_.copy_slot(models::SlotRef{slot_id, models::SlotKind::active},
-                           models::SlotRef{match.checkpoint_slot, models::SlotKind::checkpoint});
+        try {
+            runtime_.copy_slot(models::SlotRef{slot_id, models::SlotKind::active},
+                               models::SlotRef{match.checkpoint_slot, models::SlotKind::checkpoint});
+        } catch (...) {
+            kv_pool_.discard_checkpoint(match.checkpoint_slot);
+            throw;
+        }
     } else if (start_pos == 0) {
         runtime_.reset_slot(slot_id);
     }
@@ -550,6 +573,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     }
 
     active_.push_back(std::move(ar));
+    pending.id = -1;
     active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
     return true;
 }
@@ -562,7 +586,7 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
     int split_to_save = 0;
     bool split_is_intermediate = true;
     int next_split_idx = active_req.next_checkpoint_split_idx;
-    const int page_tokens = kv_pool_.config().page_tokens;
+    const int align = kv_pool_.config().min_prefix_align_tokens;
     const auto splits_any_image = [&](int pos) noexcept -> bool {
         for (const PromptImage& img : active_req.req->images) {
             const int end_i = img.token_pos + image_tokens_for(img, runtime_.vision_tile_px());
@@ -573,12 +597,14 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
     constexpr int k_min_implicit_checkpoint_tokens = 64;
     const int min_ckpt_tokens =
         (active_req.req->max_new_tokens == 0)
-            ? page_tokens
-            : std::max(page_tokens, k_min_implicit_checkpoint_tokens);
-    while (next_split_idx < active_req.req->checkpoint_split_count) {
+            ? align
+            : std::max(align, k_min_implicit_checkpoint_tokens);
+    const bool can_checkpoint = batch_spec_.branch_mode == models::BranchMode::checkpointed &&
+                                batch_spec_.checkpoint_slots > 0;
+    while (can_checkpoint && next_split_idx < active_req.req->checkpoint_split_count) {
         const int raw_split =
             active_req.req->checkpoint_splits[static_cast<std::size_t>(next_split_idx)];
-        const int aligned_split = (raw_split / page_tokens) * page_tokens;
+        const int aligned_split = (raw_split / align) * align;
         if (aligned_split < min_ckpt_tokens || aligned_split <= active_req.prefill_pos ||
             aligned_split >= active_req.target_prefill_tokens) {
             ++next_split_idx;
@@ -588,19 +614,15 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
             ++next_split_idx;
             continue;
         }
-        if (aligned_split < active_req.prefill_pos + chunk) {
+        if (aligned_split <= active_req.prefill_pos + chunk) {
             chunk = aligned_split - active_req.prefill_pos;
-            split_to_save = aligned_split;
-            ++next_split_idx;
-        } else if (aligned_split == active_req.prefill_pos + chunk) {
             split_to_save = aligned_split;
             ++next_split_idx;
         }
         break;
     }
-    if (split_to_save == 0 && batch_spec_.branch_mode == models::BranchMode::checkpointed &&
-        batch_spec_.checkpoint_slots > 0) {
-        const int aligned_end = (active_req.target_prefill_tokens / page_tokens) * page_tokens;
+    if (can_checkpoint && split_to_save == 0) {
+        const int aligned_end = (active_req.target_prefill_tokens / align) * align;
         const bool worth_implicit_split =
             (aligned_end >= min_ckpt_tokens) &&
             ((aligned_end == active_req.target_prefill_tokens) || (aligned_end >= 512));
@@ -628,12 +650,17 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
 
 void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
                                const models::PrefillResult& result, bool allow_solo_spec) {
-    if (result.cancelled || active_req.req->cancel.is_requested()) {
+    const bool cancelled = result.cancelled || active_req.req->cancel.is_requested();
+    if (cancelled || result.processed_tokens != split.chunk) {
         for (std::size_t i = 0; i < active_.size(); ++i) {
-            if (active_[i].get() == &active_req) {
+            if (active_[i].get() != &active_req) continue;
+            if (cancelled) {
                 finish_active(i, FinishReason::cancelled, false);
-                return;
+            } else {
+                fail_active(i, std::make_exception_ptr(std::runtime_error(
+                                   "prefill returned an incomplete chunk without cancellation")));
             }
+            return;
         }
         return;
     }
@@ -661,29 +688,35 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
         active_req.req->on_prefill_progress(done_prefill, total_to_prefill);
     }
 
-    if (split.split_to_save > 0 && batch_spec_.checkpoint_slots > 0) {
+    if (split.split_to_save > 0) {
         const std::span<const int32_t> split_prefix(
             active_req.all_tokens.data(), static_cast<std::size_t>(split.split_to_save));
         const auto ck = kv_pool_.attach_checkpoint(
             active_req.slot_id, split_prefix, active_req.req->image_digests,
             split.split_is_intermediate);
-        if (ck.evicted.has_value()) {
-            const uint64_t eff_tenant =
-                cfg_.cache_isolation == tier::CacheIsolation::tenant ? active_req.req->tenant_ns
-                                                                     : 0ULL;
-            const bool superseded_by_new =
-                ck.evicted->tenant_ns == eff_tenant &&
-                ck.evicted->tokens.size() <= split_prefix.size() &&
-                std::equal(ck.evicted->tokens.begin(), ck.evicted->tokens.end(),
-                           split_prefix.begin()) &&
-                ck.evicted->image_digests.size() <= active_req.req->image_digests.size() &&
-                std::equal(ck.evicted->image_digests.begin(), ck.evicted->image_digests.end(),
-                           active_req.req->image_digests.begin());
-            if (!superseded_by_new) park_evicted_checkpoint(*ck.evicted);
-        }
-        if (ck.checkpoint_slot >= 0) {
-            runtime_.copy_slot(models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint},
-                               models::SlotRef{active_req.slot_id, models::SlotKind::active});
+        if (ck.is_newly_attached) {
+            try {
+                if (ck.evicted.has_value()) {
+                    const uint64_t eff_tenant =
+                        cfg_.cache_isolation == tier::CacheIsolation::tenant ? active_req.req->tenant_ns
+                                                                             : 0ULL;
+                    const bool superseded_by_new =
+                        ck.evicted->tenant_ns == eff_tenant &&
+                        ck.evicted->tokens.size() <= split_prefix.size() &&
+                        std::equal(ck.evicted->tokens.begin(), ck.evicted->tokens.end(),
+                                   split_prefix.begin()) &&
+                        ck.evicted->image_digests.size() <= active_req.req->image_digests.size() &&
+                        std::equal(ck.evicted->image_digests.begin(), ck.evicted->image_digests.end(),
+                                   active_req.req->image_digests.begin());
+                    if (!superseded_by_new) park_evicted_checkpoint(*ck.evicted);
+                }
+                runtime_.copy_slot(
+                    models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint},
+                    models::SlotRef{active_req.slot_id, models::SlotKind::active});
+            } catch (...) {
+                kv_pool_.discard_checkpoint(ck.checkpoint_slot);
+                throw;
+            }
             active_req.highest_saved_split =
                 std::max(active_req.highest_saved_split, split.split_to_save);
         }
