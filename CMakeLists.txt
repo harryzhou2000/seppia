@@ -927,6 +927,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 vmm_ram_park tests/l0/vmm_ram_park.cpp seppia_core_cuda)
     seppia_add_test(l0 vmm_elastic_kv tests/l0/vmm_elastic_kv.cpp seppia_tier_cuda seppia_gpu_cuda)
     seppia_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp seppia_models_common seppia_gpu_cuda)
+    seppia_add_test(l0 nn_moe_prefill tests/l0/nn_moe_prefill.cpp seppia_nn seppia_gpu_cuda seppia_weights)
     seppia_add_test(l0 models_lora_fold tests/l0/models_lora_fold.cpp seppia_lora seppia_gpu_cuda)
     seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp seppia_kernels_dense seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_quant_matrix tests/l0/kernels_quant_matrix.cpp seppia_nn seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
@@ -971,6 +972,7 @@ if(SEPPIA_BUILD_TESTS)
       residency_and_graph_parity
       core_load_plan_gpu
       nn_primitives
+      nn_moe_prefill
       models_lora_fold
       models_logprob_capture_gpu
       tier_disk_pinned
