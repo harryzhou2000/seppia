@@ -257,6 +257,7 @@ target_link_libraries(seppia_model_inkling2_host PUBLIC seppia_core_host seppia_
 target_link_libraries(seppia_model_inkling2_host PRIVATE nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_qwen4_host
+  src/models/qwen4/offload.cpp
   src/models/qwen4/ple.cpp
   src/models/qwen4/probe.cpp
   src/models/qwen4/prompt_format.cpp
@@ -917,6 +918,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 models_expert_tier tests/l0/models_expert_tier.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 vmm_ram_park tests/l0/vmm_ram_park.cpp seppia_core_cuda)
     seppia_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp seppia_models_common seppia_gpu_cuda)
+    seppia_add_test(l0 nn_moe_prefill tests/l0/nn_moe_prefill.cpp seppia_nn seppia_gpu_cuda seppia_weights)
     seppia_add_test(l0 models_lora_fold tests/l0/models_lora_fold.cpp seppia_lora seppia_gpu_cuda)
     seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp seppia_kernels_dense seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp seppia_nn seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)

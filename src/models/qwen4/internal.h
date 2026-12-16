@@ -17,6 +17,7 @@
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
+#include "models/qwen4/offload.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/vision.h"
 #include "nn/ctx.h"
@@ -61,6 +62,7 @@ constexpr int wide_bucket_index(int n) noexcept {
 
 struct MoeCachePlane {
     cuda::Heap heap;
+    std::size_t layer = 0;
     std::size_t stride_bytes = 0;
     std::size_t chunk_bytes = 0;
     int fetch_scratch_slots = 0;
@@ -191,7 +193,10 @@ struct Weights {
     cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
     std::vector<cuda::PinnedHost> moe_pinned;
+    moe_host::Schedule schedule = moe_host::Schedule::off;
     std::vector<MoeCachePlane> moe_cache_planes;
+    int32_t* moe_cache_counts = nullptr;
+    std::vector<int> moe_cache_caps;
     int moe_cache_max_slots = 0;
     int moe_cache_live_slots = 0;
     int moe_cache_floor_slots = 0;
@@ -199,6 +204,8 @@ struct Weights {
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 
+    int cache_slots(std::size_t layer, int target) const noexcept;
+    void calibrate_moe_cache(Stream stream);
     bool set_moe_cache_slots(int target_slots, Stream stream);
     weights::Dense embed{};
     bool embed_on_host = false;

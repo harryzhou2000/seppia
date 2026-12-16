@@ -1,6 +1,7 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
+#include "kernels/common/dispatch.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/moe/cache.h"
 
@@ -25,7 +26,10 @@ struct RemapSmem {
     uint64_t key[k_max_experts];
     int32_t slot_of[k_max_experts];
     int32_t victim[k_max_experts];
-    uint8_t state[k_max_experts];
+    union {
+        uint8_t state[k_max_experts];
+        uint32_t requested[k_max_experts / 32];
+    };
     int warp_base[33];
 };
 
@@ -117,14 +121,15 @@ __device__ __forceinline__ void copy_plane_jobs(const Plane& pl, std::size_t job
 __global__ void seed_kernel(Table t) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < t.experts) {
-        t.expert_slot[tid] = tid < t.slots ? tid : -1;
+        t.expert_slot[tid] = tid < t.live_slots ? tid : -1;
+        if (t.frequency) t.frequency[tid] = 0;
     }
     if (tid < t.slots) {
-        t.slot_expert[tid] = tid;
+        t.slot_expert[tid] = tid < t.live_slots ? tid : -1;
         t.slot_stamp[tid] = 0;
     }
     if (tid < k_ctl_words) {
-        t.ctl[tid] = tid == 3 ? static_cast<uint32_t>(t.slots) : 0u;
+        t.ctl[tid] = tid == 3 ? static_cast<uint32_t>(t.live_slots) : 0u;
     }
     if (tid == 0) *t.stats = Stats{};
 }
@@ -149,9 +154,23 @@ __global__ void resize_kernel(Table t, int new_live) {
     if (tid == 0) t.ctl[3] = static_cast<uint32_t>(new_live);
 }
 
+__device__ __forceinline__ uint32_t decay(uint32_t f) {
+    return f - ((f + 127u) >> 7);
+}
+
+__device__ __forceinline__ uint64_t frequency_key(const Table& t, int slot, uint32_t clock) {
+    const int e = t.slot_expert[slot];
+    if (e < 0) return static_cast<uint64_t>(slot);
+    const uint32_t age = min(clock - t.slot_stamp[slot], 65535u);
+    const uint32_t priority = ((decay(t.frequency[e]) + 32u) << 16) / (age + 8u);
+    return (static_cast<uint64_t>(priority) << 32) |
+           (static_cast<uint64_t>(65535u - age) << 16) | static_cast<uint32_t>(slot);
+}
+
+template <bool Frequency, bool Split = false>
 __global__ void __launch_bounds__(k_max_experts)
 remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restrict__ out_idx,
-             uint32_t zero_opaque) {
+             uint32_t zero_opaque, Partition partition) {
     __shared__ RemapSmem sh;
     const int tid = static_cast<int>(threadIdx.x);
     const int stride = static_cast<int>(blockDim.x);
@@ -162,7 +181,7 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     pdl_wait_fenced(zero_opaque);
 
     static_assert(1 + k_max_experts / 32 <= 33);
-    if (n <= 64 && n <= stride && t.ctl[3] > 0u) {
+    if (!Frequency && !Split && n <= 64 && n <= stride && t.ctl[3] > 0u) {
         const int lane = tid & 31;
         const int warp = tid >> 5;
         if (tid == 0) sh.warp_base[0] = 0;
@@ -220,16 +239,32 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
         }
     }
 
+    const int route = (Split && tid < n) ? pdl_ldg_dep_i32(idx + tid) : 0;
+    const bool cached = Split && tid < n && t.expert_slot[route] >= 0;
     const int live = static_cast<int>(t.ctl[3]);
-    if (tid < t.experts) sh.state[tid] = 0;
+    if constexpr (Frequency || Split) {
+        if (tid < (t.experts + 31) / 32) sh.requested[tid] = 0;
+    } else {
+        if (tid < t.experts) sh.state[tid] = 0;
+    }
     if (tid < live) {
-        const uint64_t stamp =
-            t.slot_expert[tid] < 0 ? 0ULL : (static_cast<uint64_t>(t.slot_stamp[tid]) + 1ULL);
-        sh.key[tid] = (stamp << 32) | static_cast<uint32_t>(tid);
+        if constexpr (Frequency) {
+            sh.key[tid] = frequency_key(t, tid, clock);
+        } else {
+            const uint64_t stamp =
+                t.slot_expert[tid] < 0 ? 0ULL : (static_cast<uint64_t>(t.slot_stamp[tid]) + 1ULL);
+            sh.key[tid] = (stamp << 32) | static_cast<uint32_t>(tid);
+        }
     }
     __syncthreads();
-
-    for (int i = tid; i < n; i += stride) sh.state[pdl_ldg_dep_i32(idx + i)] = 1;
+    if constexpr (Frequency || Split) {
+        for (int i = tid; i < n; i += stride) {
+            const int id = pdl_ldg_dep_i32(idx + i);
+            atomicOr(&sh.requested[id >> 5], 1u << (id & 31));
+        }
+    } else {
+        for (int i = tid; i < n; i += stride) sh.state[pdl_ldg_dep_i32(idx + i)] = 1;
+    }
     __syncthreads();
 
     const int e = tid;
@@ -237,7 +272,12 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     int slot = -1;
     if (e < t.experts) {
         slot = live > 0 ? t.expert_slot[e] : -1;
-        want = sh.state[e] != 0;
+        if constexpr (Frequency || Split) {
+            want = (sh.requested[e >> 5] & (1u << (e & 31))) != 0;
+            if constexpr (Frequency) t.frequency[e] = decay(t.frequency[e]) + (want ? 64u : 0u);
+        } else {
+            want = sh.state[e] != 0;
+        }
         sh.slot_of[e] = slot >= 0 ? (fs_base + slot) : -1;
     }
     const bool hit = want && slot >= 0;
@@ -287,7 +327,16 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     }
     __syncthreads();
 
-    for (int i = tid; i < n; i += stride) out_idx[i] = sh.slot_of[pdl_ldg_dep_i32(idx + i)];
+    if constexpr (Split) {
+        if (tid < n) {
+            const int mapped = sh.slot_of[route];
+            out_idx[tid] = mapped;
+            partition.hits[tid] = cached ? mapped : -1;
+            partition.misses[tid] = cached ? -1 : mapped;
+        }
+    } else {
+        for (int i = tid; i < n; i += stride) out_idx[i] = sh.slot_of[pdl_ldg_dep_i32(idx + i)];
+    }
     const int total_jobs = accepted + min(misses - accepted, fs_base);
     if (tid == 0) {
         t.ctl[0] = clock;
@@ -465,19 +514,19 @@ void validate(const Table& t) {
 
 }  // namespace
 
-std::size_t bytes(int experts, int slots, int fetch_scratch_slots) noexcept {
+std::size_t bytes(int experts, int slots, int fetch_scratch_slots, bool frequency) noexcept {
     const auto e = static_cast<std::size_t>(experts);
     const auto s = static_cast<std::size_t>(std::max(0, slots));
     const auto j =
         static_cast<std::size_t>(std::max(1, std::max(0, slots) + std::max(0, fetch_scratch_slots)));
-    return math::align_up(e * sizeof(int32_t), k_align_bytes) +
+    return math::align_up(e * sizeof(int32_t), k_align_bytes) * (frequency ? 2 : 1) +
            math::align_up(std::max<std::size_t>(1, s) * sizeof(int32_t), k_align_bytes) * 2 +
            math::align_up(j * sizeof(int32_t), k_align_bytes) * 2 +
            math::align_up(k_ctl_words * sizeof(uint32_t), k_align_bytes) +
            math::align_up(sizeof(Stats), k_align_bytes);
 }
 
-Table bind(void* base, int experts, int slots, int fetch_scratch_slots) {
+Table bind(void* base, int experts, int slots, int fetch_scratch_slots, bool frequency) {
     SEPPIA_CHECK(base != nullptr, "moe::cache::bind: null base");
     SEPPIA_CHECK(experts > 0 && experts <= k_max_experts, "moe::cache::bind: experts out of range");
     SEPPIA_CHECK(slots >= 0 && fetch_scratch_slots >= 0 && (slots > 0 || fetch_scratch_slots > 0),
@@ -503,6 +552,7 @@ Table bind(void* base, int experts, int slots, int fetch_scratch_slots) {
     t.expert_slot = static_cast<int32_t*>(take(e * sizeof(int32_t)));
     t.slot_expert = static_cast<int32_t*>(take(s * sizeof(int32_t)));
     t.slot_stamp = static_cast<uint32_t*>(take(s * sizeof(uint32_t)));
+    if (frequency) t.frequency = static_cast<uint32_t*>(take(e * sizeof(uint32_t)));
     t.job_slot = static_cast<int32_t*>(take(j * sizeof(int32_t)));
     t.job_expert = static_cast<int32_t*>(take(j * sizeof(int32_t)));
     t.ctl = static_cast<uint32_t*>(take(k_ctl_words * sizeof(uint32_t)));
@@ -518,6 +568,9 @@ Table bind(void* base, int experts, int slots, int fetch_scratch_slots) {
 
 void seed(const Table& t, cudaStream_t stream) {
     validate(t);
+    SEPPIA_CHECK(t.live_slots >= 0 && t.live_slots <= t.slots &&
+                     t.live_slots + t.fetch_scratch_slots > 0,
+                 "moe::cache::seed: live_slots out of range");
     seed_kernel<<<1, block_threads(t.experts), 0, stream>>>(t);
     CUDA_CHECK(cudaGetLastError());
     for (int p = 0; p < t.plane_count; ++p) {
@@ -527,11 +580,11 @@ void seed(const Table& t, cudaStream_t stream) {
         SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(pl.src) & 15u) == 0 &&
                          (reinterpret_cast<std::uintptr_t>(pl.dst) & 15u) == 0,
                      "moe::cache::seed: plane must be 16-byte aligned");
-        if (t.slots > 0) {
+        if (t.live_slots > 0) {
             std::byte* lru_dst =
                 pl.dst + static_cast<std::size_t>(t.fetch_scratch_slots) * pl.stride_bytes;
             CUDA_CHECK(cudaMemcpyAsync(lru_dst, pl.src,
-                                       static_cast<std::size_t>(t.slots) * pl.stride_bytes,
+                                       static_cast<std::size_t>(t.live_slots) * pl.stride_bytes,
                                        cudaMemcpyDefault, stream));
         }
     }
@@ -550,13 +603,22 @@ void resize(Table& t, int live_slots, cudaStream_t stream) {
 }
 
 void remap(const Table& t, const int32_t* idx, int n, int32_t* out, cudaStream_t stream,
-           bool enable_pdl) {
+           bool enable_pdl, Partition partition) {
     SEPPIA_CHECK(idx != nullptr && out != nullptr && n > 0, "moe::cache::remap: invalid input");
     SEPPIA_CHECK(n <= t.live_slots + t.fetch_scratch_slots || t.live_slots == t.experts,
                  "moe::cache::remap: active set may exceed slot pool");
-    const uint32_t zero_opaque = 0u;
-    CUDA_CHECK(pdl_launch(remap_kernel, dim3(1), dim3(block_threads(t.experts)), 0, stream,
-                          enable_pdl, t, idx, n, out, zero_opaque));
+    const bool split = partition.hits || partition.misses;
+    const int threads = block_threads(t.experts);
+    SEPPIA_CHECK(!split || (n <= threads && partition.hits && partition.misses),
+                 "moe::cache::remap: invalid partition");
+    for_bools(
+        [&](auto frequency, auto partitioned) {
+            constexpr bool k_freq = decltype(frequency)::value;
+            constexpr bool k_split = decltype(partitioned)::value;
+            CUDA_CHECK(pdl_launch(remap_kernel<k_freq, k_split>, dim3(1), dim3(threads), 0, stream,
+                                  enable_pdl, t, idx, n, out, 0u, partition));
+        },
+        t.frequency != nullptr, split);
 }
 
 void split_tiles(const Table& t, const RouteWork& work, TileDesc* hit_tiles, int32_t* hit_n,

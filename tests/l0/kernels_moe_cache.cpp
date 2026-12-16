@@ -35,7 +35,7 @@ struct Fixture {
     cuda::DeviceBuffer table_mem;
     cache::Table t{};
 
-    Fixture() {
+    explicit Fixture(bool frequency = false) {
         auto w = cuda::try_map(k_experts * k_stride);
         auto f = cuda::try_map(k_experts * k_factor_stride);
         SEPPIA_TEST_CHECK(w.has_value() && f.has_value());
@@ -49,8 +49,8 @@ struct Fixture {
         }
         pool_w = cuda::DeviceBuffer(k_slots * k_stride);
         pool_f = cuda::DeviceBuffer(k_slots * 16);
-        table_mem = cuda::DeviceBuffer(cache::bytes(k_experts, k_slots));
-        t = cache::bind(table_mem.data(), k_experts, k_slots);
+        table_mem = cuda::DeviceBuffer(cache::bytes(k_experts, k_slots, 0, frequency));
+        t = cache::bind(table_mem.data(), k_experts, k_slots, 0, frequency);
         t.planes[0] = cache::Plane{static_cast<const std::byte*>(host_w.device_ptr()),
                                    static_cast<std::byte*>(pool_w.data()), k_stride};
         t.planes[1] = cache::Plane{static_cast<const std::byte*>(host_f.device_ptr()),
@@ -93,6 +93,28 @@ struct Fixture {
         SEPPIA_TEST_EQ(f, static_cast<float>(expert) + 0.5f);
     }
 };
+
+void test_reserved_slots() {
+    Fixture fx(true);
+    auto& t = fx.t;
+    t.live_slots = t.min_occupied_slots = 2;
+    CUDA_CHECK(cudaMemsetAsync(fx.pool_w.data(), 0, k_slots * k_stride, fx.ctx.stream.get()));
+    cache::seed(t, fx.ctx.stream.get());
+    fx.ctx.sync();
+    auto slots = fx.expert_slot();
+    SEPPIA_TEST_EQ(slots[2], -1);
+    SEPPIA_TEST_EQ(slots[3], -1);
+    std::vector<uint8_t> tail(2 * k_stride);
+    CUDA_CHECK(cudaMemcpy(tail.data(), static_cast<const uint8_t*>(fx.pool_w.data()) + 2 * k_stride,
+                          tail.size(), cudaMemcpyDeviceToHost));
+    for (auto b : tail) SEPPIA_TEST_EQ(b, 0);
+    cache::resize(t, k_slots, fx.ctx.stream.get());
+    const auto out = fx.remap({0, 1, 10, 11});
+    for (int i = 0; i < k_slots; ++i) {
+        fx.expect_slot_holds(out[static_cast<std::size_t>(i)], i < 2 ? i : i + 8);
+    }
+    SEPPIA_TEST_EQ(t.min_occupied_slots, 2);
+}
 
 void test_seed_and_hits(Fixture& fx) {
     for (int s = 0; s < k_slots; ++s) fx.expect_slot_holds(s, s);
@@ -266,7 +288,44 @@ void test_resize_shrink_and_regrow(Fixture& fx) {
     SEPPIA_TEST_EQ(es_regrow[6], 3);
 }
 
-void test_wide_fast_hit_and_miss() {
+void test_frequency() {
+    Fixture lru;
+    Fixture fx(true);
+    for (int i = 0; i < 6; ++i) (void)lru.remap({0, 0, 0, 0});
+    (void)lru.remap({1, 2, 3});
+    SEPPIA_TEST_EQ(lru.remap({4}).at(0), 0);
+    for (int i = 0; i < 6; ++i) (void)fx.remap({0, 0, 0, 0});
+    SEPPIA_TEST_EQ(fx.stats().hits, 6ULL);
+    uint32_t f = 0;
+    CUDA_CHECK(cudaMemcpy(&f, fx.t.frequency, sizeof(f), cudaMemcpyDeviceToHost));
+    SEPPIA_TEST_EQ(f, 375u);
+    (void)fx.remap({1, 2, 3});
+    const auto miss = fx.remap({4});
+    SEPPIA_TEST_EQ(miss[0], 1);
+    fx.expect_slot_holds(0, 0);
+    fx.expect_slot_holds(1, 4);
+    const auto mixed = fx.remap({2, 4, 7, 8});
+    SEPPIA_TEST_CHECK(mixed == (std::vector<int32_t>{2, 1, 3, 0}));
+    fx.expect_slot_holds(3, 7);
+    fx.expect_slot_holds(0, 8);
+    cache::resize(fx.t, 2, fx.ctx.stream.get());
+    cache::resize(fx.t, 4, fx.ctx.stream.get());
+    const auto grown = fx.remap({9, 10});
+    SEPPIA_TEST_CHECK(grown == (std::vector<int32_t>{2, 3}));
+    fx.expect_slot_holds(2, 9);
+    fx.expect_slot_holds(3, 10);
+    cache::seed(fx.t, fx.ctx.stream.get());
+    fx.ctx.sync();
+    CUDA_CHECK(cudaMemcpy(&f, fx.t.frequency, sizeof(f), cudaMemcpyDeviceToHost));
+    SEPPIA_TEST_EQ(f, 0u);
+    (void)fx.remap({0});
+    for (int i = 0; i < 80; ++i) (void)fx.remap({1, 2, 3});
+    CUDA_CHECK(cudaMemcpy(&f, fx.t.frequency, sizeof(f), cudaMemcpyDeviceToHost));
+    SEPPIA_TEST_EQ(f, 0u);
+    SEPPIA_TEST_EQ(fx.remap({5}).at(0), 0);
+}
+
+void test_wide_fast_hit_and_miss(bool frequency, int fetch = 0) {
     constexpr int k_e = 128;
     constexpr int k_s = 64;
     GpuContext ctx;
@@ -276,9 +335,9 @@ void test_wide_fast_hit_and_miss() {
     for (int e = 0; e < k_e; ++e) {
         for (std::size_t b = 0; b < k_stride; ++b) hp[e * k_stride + b] = pattern(e, b);
     }
-    cuda::DeviceBuffer pool(k_s * k_stride);
-    cuda::DeviceBuffer tbl(cache::bytes(k_e, k_s));
-    cache::Table t = cache::bind(tbl.data(), k_e, k_s);
+    cuda::DeviceBuffer pool((k_s + fetch) * k_stride);
+    cuda::DeviceBuffer tbl(cache::bytes(k_e, k_s, fetch, frequency));
+    cache::Table t = cache::bind(tbl.data(), k_e, k_s, fetch, frequency);
     t.planes[0] = cache::Plane{static_cast<const std::byte*>(hw->device_ptr()),
                                static_cast<std::byte*>(pool.data()), k_stride};
     t.plane_count = 1;
@@ -294,7 +353,7 @@ void test_wide_fast_hit_and_miss() {
     ctx.sync();
 
     const std::vector<int32_t> out = d_out.download();
-    for (int i = 0; i < 64; ++i) SEPPIA_TEST_EQ(out[static_cast<std::size_t>(i)], i % 24);
+    for (int i = 0; i < 64; ++i) SEPPIA_TEST_EQ(out[static_cast<std::size_t>(i)], fetch + i % 24);
     cache::Stats st{};
     CUDA_CHECK(cudaMemcpy(&st, t.stats, sizeof(st), cudaMemcpyDeviceToHost));
     SEPPIA_TEST_EQ(st.hits, 24ULL);
@@ -303,12 +362,20 @@ void test_wide_fast_hit_and_miss() {
     std::vector<int32_t> miss_in = hit_in;
     miss_in[63] = 100;
     d_in.upload(miss_in);
-    cache::remap(t, d_in.get(), 64, d_out.get(), ctx.stream.get());
+    DeviceArray<int32_t> d_hits(64), d_misses(64);
+    const cache::Partition partition{d_hits.get(), d_misses.get()};
+    cache::remap(t, d_in.get(), 64, d_out.get(), ctx.stream.get(), false, partition);
     cache::fill(t, ctx.facts.sms, ctx.stream.get());
     ctx.sync();
     const std::vector<int32_t> out2 = d_out.download();
     const int slot100 = out2[63];
-    SEPPIA_TEST_CHECK(slot100 >= 0 && slot100 < k_s);
+    SEPPIA_TEST_CHECK(slot100 >= fetch && slot100 < fetch + k_s);
+    auto expected_hits = out;
+    expected_hits[63] = -1;
+    std::vector<int32_t> expected_misses(64, -1);
+    expected_misses[63] = slot100;
+    SEPPIA_TEST_CHECK(d_hits.download() == expected_hits);
+    SEPPIA_TEST_CHECK(d_misses.download() == expected_misses);
     std::vector<uint8_t> got(k_stride);
     CUDA_CHECK(cudaMemcpy(got.data(), static_cast<const uint8_t*>(pool.data()) + slot100 * k_stride,
                           k_stride, cudaMemcpyDeviceToHost));
@@ -486,12 +553,16 @@ int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_moe_cache", [fast] {
         Fixture fx;
+        test_reserved_slots();
         test_seed_and_hits(fx);
         test_lru_eviction(fx);
         test_active_set_pinning(fx);
         test_split_tiles_preserves_cache(fx);
         test_resize_shrink_and_regrow(fx);
-        test_wide_fast_hit_and_miss();
+        test_frequency();
+        test_wide_fast_hit_and_miss(false);
+        test_wide_fast_hit_and_miss(true);
+        test_wide_fast_hit_and_miss(true, 8);
         test_fetch_scratch_zero_lru_and_overflow(fast);
     });
 }

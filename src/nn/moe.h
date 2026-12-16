@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/stream.h"
 #include "kernels/blas/blas.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
@@ -48,6 +49,13 @@ constexpr kernels::moe::Shape moe_shape(const ModelConfig& cfg,
 }
 
 struct MoE {
+    struct Transfer {
+        cudaStream_t stream;
+        cuda::Event& consumed;
+        cuda::Event& ready;
+        int32_t* counts = nullptr;
+    };
+
     weights::Expert experts{};
     const __nv_bfloat16* router_w = nullptr;
     const float* router_bias = nullptr;
@@ -62,6 +70,11 @@ struct MoE {
 
     kernels::moe::WorkspaceBytes workspace_bytes(int max_m, int max_prefill_tokens) const noexcept;
 
+    void cached_up(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
+                   Tensor<std::int32_t> slots, Tensor<__nv_bfloat16> act,
+                   const kernels::moe::cache::Table& cache, const Transfer& transfer,
+                    const kernels::moe::Workspace& ws) const;
+
     void decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx, const float* wts,
                 const float* conv_w, float* conv_state, float* out_f32,
                 float* conv_hist_f32 = nullptr, const std::uint8_t* tree_mask = nullptr,
@@ -71,15 +84,17 @@ struct MoE {
                  Tensor<__nv_bfloat16> out, const kernels::moe::Workspace& ws = {},
                  const kernels::moe::cache::Table* cache = nullptr,
                  RouterScore score = RouterScore::sigmoid,
-                 const std::uint8_t* alt_bias_mask = nullptr) const;
+                 const std::uint8_t* alt_bias_mask = nullptr,
+                 const Transfer* transfer = nullptr) const;
 
     Tensor<__nv_bfloat16> prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                                   const kernels::moe::Workspace& ws = {},
                                   const kernels::moe::cache::Table* cache = nullptr,
                                   RouterScore score = RouterScore::sigmoid,
-                                  const std::uint8_t* alt_bias_mask = nullptr) const {
+                                  const std::uint8_t* alt_bias_mask = nullptr,
+                                  const Transfer* transfer = nullptr) const {
         auto out = c.alloc<__nv_bfloat16>(x.rows, x.cols);
-        prefill(c, x, router_logits, out, ws, cache, score, alt_bias_mask);
+        prefill(c, x, router_logits, out, ws, cache, score, alt_bias_mask, transfer);
         return out;
     }
 };

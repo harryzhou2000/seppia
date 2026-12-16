@@ -1637,11 +1637,19 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     nn::Tensor<__nv_bfloat16> up_act{};
     nn::Tensor<float> moe_acc{};
     const kernels::moe::cache::Table& cache = lw.moe.cache;
+    const bool overlap = weights_->schedule >= moe_host::Schedule::overlap && cache.active() &&
+                         tokens * shape.top_k <= 64 && cache.plane_count == 2 &&
+                         state_->aux_stream;
+    const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
+                      &cfg_.profile.precision.paths, shape};
+    nn::MoE::Transfer transfer{state_->aux_stream.get(), state_->fork_event, state_->join_event};
     const bool fused_s8tc =
-        !use_prefill_moe && kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape);
+        !overlap && !use_prefill_moe &&
+        kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape);
     if (!use_prefill_moe) {
         top_idx = c.alloc<int32_t>(tokens, shape.top_k);
-        slot_idx = cache.is_backed() ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
+        const int rows = overlap && tokens > 1 ? tokens * 3 : tokens;
+        slot_idx = cache.is_backed() ? c.alloc<int32_t>(rows, shape.top_k) : top_idx;
         top_wts = c.alloc<float>(tokens, shape.top_k);
         if (!fused_s8tc) {
             up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
@@ -1726,7 +1734,20 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             }
             if (fork_shared) state_->fork_event.record(main_stream);
             kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
-            if (cache.active()) {
+            auto submit_shared = [&] {
+                if (fork_shared) {
+                    state_->fork_event.wait(state_->aux_stream.get());
+                    c.stream = state_->aux_stream.get();
+                }
+                run_shared();
+                c.stream = main_stream;
+            };
+            const kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
+                                              state_->moe_counters, state_->moe_counter_bytes};
+            if (overlap) {
+                submit_shared();
+                moe.cached_up(c, x, top_idx.data, slot_idx, up_act, cache, transfer, mws);
+            } else if (cache.active()) {
                 const bool use_pdl = cfg_.profile.precision.paths.pdl == gpu::PdlMode::on;
                 kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
                                            slot_idx.data, c.stream, use_pdl);
@@ -1743,8 +1764,6 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, exl3_ws.data,
                     exl3_ws.bytes, mpol, c.stream, shape);
             } else if (fused_s8tc) {
-                kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
-                                            state_->moe_counters, state_->moe_counter_bytes};
                 const bool aux_writes_q8_slot0 =
                     fork_shared && kernels::dense::can_prepare_q8_1(lw.moe.shared_down, tokens) &&
                     !kernels::dense::can_gemv_swiglu_q8(lw.moe.shared_gate, lw.moe.shared_up,
@@ -1756,24 +1775,21 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, mws, mpol, c.stream,
                     shape, nullptr, q8_in.qs, q8_in.ds);
             } else {
-                kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
-                                            state_->moe_counters, state_->moe_counter_bytes};
                 auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
-                kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol, c.stream,
-                                 shape, nullptr, &mws);
+                if (!overlap) {
+                    kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol,
+                                     c.stream, shape, nullptr, &mws);
+                }
 
                 kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
                                    nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
             }
-            if (fork_shared) {
-                state_->fork_event.wait(state_->aux_stream.get());
-                c.stream = state_->aux_stream.get();
-            }
-            run_shared();
-            if (fork_shared) {
-                state_->join_event.record(state_->aux_stream.get());
-                c.stream = main_stream;
-                state_->join_event.wait(main_stream);
+            if (!overlap) {
+                submit_shared();
+                if (fork_shared) {
+                    state_->join_event.record(state_->aux_stream.get());
+                    state_->join_event.wait(main_stream);
+                }
             }
             const bool emit_q8 = want_next_hc_q8 && next_norm_w != nullptr &&
                                  hc_norm_out.data != nullptr;
@@ -1801,10 +1817,14 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     run_shared();
 
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
-    const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
-                      &cfg_.profile.precision.paths, shape};
+    const bool pipeline = weights_->schedule >= moe_host::Schedule::prefill &&
+                          tokens >= moe_host::k_pipeline_min_rows && cache.is_backed() &&
+                          state_->aux_stream;
+    if (pipeline && weights_->moe_cache_counts) {
+        transfer.counts = weights_->moe_cache_counts + lw.idx * shape.experts;
+    }
     moe.prefill(c, x, nullptr, moe_bf16, {}, cache.is_backed() ? &cache : nullptr,
-                RouterScore::softmax);
+                RouterScore::softmax, nullptr, pipeline ? &transfer : nullptr);
 
     if (!c.is_measuring()) {
         kernels_q4::hc_post_combine(hc_state.data, nullptr, moe_bf16.data, shared_out.data,
@@ -2905,6 +2925,12 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
             bool dummy_q8 = false;
             (void)run_hc_mix(c, weights_->hc_head, hc_state, {}, nullptr, false, false, taps.data,
                              num_taps_, last_slot, dummy_q8);
+        }
+
+        if (weights_->moe_cache_counts && n >= moe_host::k_pipeline_min_rows &&
+            state_->aux_stream) {
+            clear_all_graphs();
+            weights_->calibrate_moe_cache(c.stream);
         }
 
         if (done + n == total && req.wants_logits) {
