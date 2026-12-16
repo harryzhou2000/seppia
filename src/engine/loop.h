@@ -164,6 +164,12 @@ class Loop {
         uint64_t key_hash = 0;
     };
 
+    struct PendingSlot {
+        Loop& loop;
+        int32_t id;
+        ~PendingSlot() noexcept;
+    };
+
     struct IdleSlot0 {
         bool active = false;
         uint64_t tenant_ns = 0;
