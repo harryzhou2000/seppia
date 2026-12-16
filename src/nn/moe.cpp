@@ -1,5 +1,6 @@
 #include "nn/moe.h"
 
+#include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/dense/dense.h"
@@ -8,6 +9,7 @@
 #include "nn/nn_internal.h"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 
 namespace seppia::nn {
@@ -16,9 +18,13 @@ namespace {
 constexpr int k_prefill_stage_slots = 32;
 constexpr int k_w4a4_min_tokens = 16;
 
+constexpr int k_pipeline_min_rows = 512;
+
 struct StageBinding {
     weights::Expert experts{};
     kernels::moe::cache::StagePlanes planes{};
+    kernels::moe::RouteWork work{};
+    std::int32_t* count = nullptr;
 };
 
 const kernels::moe::cache::Plane* find_plane(const kernels::moe::cache::Table& t,
@@ -31,8 +37,9 @@ const kernels::moe::cache::Plane* find_plane(const kernels::moe::cache::Table& t
 }
 
 StageBinding bind_stage(Ctx& c, const weights::Expert& cached, const kernels::moe::cache::Table& t,
-                        bool is_gate_up, int stage_slots) {
-    StageBinding out{cached, {}};
+                        bool is_gate_up, int stage_slots, const kernels::moe::RouteWork& work,
+                        int max_tiles) {
+    StageBinding out{cached, {}, work};
     auto stage_ptr = [&](const void*& ptr) {
         const kernels::moe::cache::Plane* pl = find_plane(t, ptr);
         if (pl == nullptr) return;
@@ -55,10 +62,18 @@ StageBinding bind_stage(Ctx& c, const weights::Expert& cached, const kernels::mo
         stage_ptr(f2);
         out.experts.w2_factor = static_cast<const float*>(f2);
     }
+    auto bws = c.alloc_ws(static_cast<std::size_t>(max_tiles) * sizeof(kernels::moe::TileDesc) +
+                          2 * sizeof(std::int32_t));
+    if (!c.is_measuring()) {
+        out.work.tiles = static_cast<kernels::moe::TileDesc*>(bws.data);
+        out.work.tiles_n = reinterpret_cast<std::int32_t*>(out.work.tiles + max_tiles);
+        out.count = out.work.tiles_n + 1;
+    }
     return out;
 }
 
 struct MissContext {
+    const MoE::Transfer* transfer = nullptr;
     const kernels::moe::cache::Table* cache = nullptr;
     const PrefillMissStage* prefill_stage = nullptr;
     const kernels::moe::RouteWork* miss_work = nullptr;
@@ -110,45 +125,65 @@ void dispatch_stage_with_misses(Ctx& c, const weights::Expert& experts, bool is_
                                 const kernels::moe::RouteWork& work, const MissContext* miss,
                                 const kernels::moe::LaunchPolicy& policy,
                                 const kernels::moe::Shape& shape, LaunchFn&& launch_fn) {
-    auto stage_scope = c.scope();
-    const bool reserve_stage =
-        (miss != nullptr && miss->cache != nullptr && miss->prefill_stage == nullptr);
-    const int stage_slots =
-        reserve_stage
-            ? (c.is_measuring() ? std::min(k_prefill_stage_slots, shape.experts)
-                                : std::min(k_prefill_stage_slots, std::max(1, miss->max_misses)))
-            : 0;
-    StageBinding stage{};
-    kernels::moe::RouteWork batch_work = work;
-    std::int32_t* batch_count = nullptr;
-    if (reserve_stage) {
-        stage = bind_stage(c, experts, *miss->cache, is_gate_up, stage_slots);
-        const std::size_t tile_ws_bytes =
-            static_cast<std::size_t>(miss->max_tiles) * sizeof(kernels::moe::TileDesc) +
-            2 * sizeof(std::int32_t);
-        auto bws = c.alloc_ws(tile_ws_bytes);
-        if (!c.is_measuring()) {
-            batch_work.tiles = static_cast<kernels::moe::TileDesc*>(bws.data);
-            batch_work.tiles_n = reinterpret_cast<std::int32_t*>(batch_work.tiles + miss->max_tiles);
-            batch_count = batch_work.tiles_n + 1;
+    const int limit = c.is_measuring() ? shape.experts : (miss && miss->active ? miss->max_misses : 0);
+    if (!miss || !miss->cache || limit == 0) {
+        if (c.is_measuring()) return;
+        launch_fn(experts, work);
+        if (miss && miss->prefill_stage) {
+            launch_fn(miss->prefill_stage->staged_experts, *miss->miss_work);
         }
-    }
-    if (c.is_measuring()) return;
-    launch_fn(experts, work);
-    if (miss == nullptr || !miss->active) return;
-    if (miss->prefill_stage != nullptr) {
-        launch_fn(miss->prefill_stage->staged_experts, *miss->miss_work);
         return;
     }
-    if (miss->max_misses <= 0) return;
-    const int batches = math::ceil_div(miss->max_misses, stage_slots);
-    for (int b = 0; b < batches; ++b) {
+
+    auto stage_scope = c.scope();
+    const auto* transfer = miss->transfer;
+    const int stage_slots = std::min(k_prefill_stage_slots, limit);
+    const int batches = math::ceil_div(limit, stage_slots);
+    const int banks = transfer && batches > 1 ? 2 : 1;
+    std::array<StageBinding, 2> stage{};
+    for (int i = 0; i < banks; ++i) {
+        stage[i] = bind_stage(c, experts, *miss->cache, is_gate_up, stage_slots, work,
+                              miss->max_tiles);
+    }
+    if (c.is_measuring()) return;
+
+    auto fill = [&](int b, StageBinding& dst, Stream stream) {
         kernels::moe::cache::stage_batch(
             shape.experts, miss->miss_work->tiles, miss->miss_work->tiles_n, miss->miss_experts,
-            miss->miss_exp_n, b * stage_slots, stage_slots, batch_work.tiles, batch_work.tiles_n,
-            batch_count, stage.planes, policy.sms, c.stream);
-        launch_fn(stage.experts, batch_work);
+            miss->miss_exp_n, b * stage_slots, stage_slots, dst.work.tiles, dst.work.tiles_n,
+            dst.count, dst.planes, policy.sms, stream);
+    };
+    if (!transfer) {
+        launch_fn(experts, work);
+        for (int b = 0; b < batches; ++b) {
+            fill(b, stage[0], c.stream);
+            launch_fn(stage[0].experts, stage[0].work);
+        }
+        return;
     }
+
+    try {
+        transfer->consumed.record(c.stream);
+        transfer->consumed.wait(transfer->stream);
+        for (int b = 0; b < batches; ++b) {
+            if (b >= 2) transfer->consumed.wait(transfer->stream);
+            fill(b, stage[b & 1], transfer->stream);
+            transfer->ready.record(transfer->stream);
+            if (b == 0) {
+                launch_fn(experts, work);
+            } else {
+                const auto& prev = stage[(b - 1) & 1];
+                launch_fn(prev.experts, prev.work);
+                if (b + 1 < batches) transfer->consumed.record(c.stream);
+            }
+            transfer->ready.wait(c.stream);
+        }
+    } catch (...) {
+        cuda::drain_teardown(transfer->stream);
+        throw;
+    }
+    const auto& last = stage[(batches - 1) & 1];
+    launch_fn(last.experts, last.work);
 }
 
 void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFormat fmt,
@@ -291,7 +326,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
                              std::optional<RouterScore> score,
                              const std::uint8_t* alt_bias_mask,
                              const PrefillMissStage* prefill_miss_stage,
-                             std::int32_t* top_idx_out) {
+                             std::int32_t* top_idx_out, const MoE::Transfer* transfer) {
     const gpu::Facts& f = detail::resolve_facts(self.facts);
     const gpu::Paths& p = detail::resolve_paths(self.paths);
     const int tokens = x.rows;
@@ -406,6 +441,11 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
             } else {
                 auto exp_ws = c.alloc_ws(static_cast<std::size_t>(self.shape.experts + 1) *
                                          sizeof(std::int32_t));
+                if (tokens >= k_pipeline_min_rows && transfer && transfer->stream &&
+                    transfer->stream != c.stream && transfer->consumed && transfer->ready &&
+                    &transfer->consumed != &transfer->ready) {
+                    miss_ctx.transfer = transfer;
+                }
                 miss_ctx.cache = cache;
                 miss_ctx.active = use_cache;
                 const int unique_max = std::min(self.shape.experts, tokens * self.shape.top_k);
@@ -641,7 +681,7 @@ void MoE::prefill_routed(Ctx& c, Tensor<const __nv_bfloat16> x, const float* rou
                          std::optional<RouterScore> score,
                          const std::uint8_t* alt_bias_mask,
                          const PrefillMissStage* prefill_miss_stage,
-                         std::int32_t* top_idx_out) const {
+                         std::int32_t* top_idx_out, const Transfer* transfer) const {
     const int tokens = x.rows;
     if (x.cols != shape.hidden || down_out.rows != tokens * shape.top_k ||
         down_out.cols != shape.hidden || wts_out.rows != tokens || wts_out.cols != shape.top_k) {
@@ -656,7 +696,7 @@ void MoE::prefill_routed(Ctx& c, Tensor<const __nv_bfloat16> x, const float* rou
         throw std::invalid_argument("MoE::prefill_routed: requires router_logits or router_w");
     }
     run_prefill_routed_impl(*this, c, x, router_logits, down_out, wts_out, {}, ws, cache, score,
-                            alt_bias_mask, prefill_miss_stage, top_idx_out);
+                            alt_bias_mask, prefill_miss_stage, top_idx_out, transfer);
 }
 
 void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
@@ -664,7 +704,7 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
                   const kernels::moe::cache::Table* cache, std::optional<RouterScore> score,
                   const std::uint8_t* alt_bias_mask,
                   const PrefillMissStage* prefill_miss_stage,
-                  std::int32_t* top_idx_out) const {
+                  std::int32_t* top_idx_out, const Transfer* transfer) const {
     if (x.cols != shape.hidden || out.rows != x.rows || out.cols != shape.hidden) {
         throw std::invalid_argument("MoE::prefill: shape mismatch");
     }
@@ -737,7 +777,7 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
     auto wts = c.alloc<float>(tokens, shape.top_k);
     auto down_buf = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.hidden);
     run_prefill_routed_impl(*this, c, x, router_logits, down_buf, wts, out, ws, cache, score,
-                            alt_bias_mask, prefill_miss_stage, top_idx_out);
+                            alt_bias_mask, prefill_miss_stage, top_idx_out, transfer);
 }
 
 }  // namespace seppia::nn

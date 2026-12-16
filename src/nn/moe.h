@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/stream.h"
 #include "kernels/blas/blas.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
@@ -51,6 +52,12 @@ constexpr kernels::moe::Shape moe_shape(const ModelConfig& cfg,
 }
 
 struct MoE {
+    struct Transfer {
+        Stream stream;
+        cuda::Event& consumed;
+        cuda::Event& ready;
+    };
+
     weights::Expert experts{};
     const __nv_bfloat16* router_w = nullptr;
     const float* router_bias = nullptr;
@@ -80,7 +87,8 @@ struct MoE {
                         std::optional<RouterScore> score = std::nullopt,
                         const std::uint8_t* alt_bias_mask = nullptr,
                         const PrefillMissStage* prefill_miss_stage = nullptr,
-                        std::int32_t* top_idx_out = nullptr) const;
+                        std::int32_t* top_idx_out = nullptr,
+                        const Transfer* transfer = nullptr) const;
 
     void prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                  Tensor<__nv_bfloat16> out, const kernels::moe::Workspace& ws = {},
@@ -88,7 +96,8 @@ struct MoE {
                  std::optional<RouterScore> score = std::nullopt,
                  const std::uint8_t* alt_bias_mask = nullptr,
                  const PrefillMissStage* prefill_miss_stage = nullptr,
-                 std::int32_t* top_idx_out = nullptr) const;
+                 std::int32_t* top_idx_out = nullptr,
+                 const Transfer* transfer = nullptr) const;
 
     Tensor<__nv_bfloat16> prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                                   const kernels::moe::Workspace& ws = {},
@@ -96,10 +105,11 @@ struct MoE {
                                   std::optional<RouterScore> score = std::nullopt,
                                   const std::uint8_t* alt_bias_mask = nullptr,
                                   const PrefillMissStage* prefill_miss_stage = nullptr,
-                                  std::int32_t* top_idx_out = nullptr) const {
+                                  std::int32_t* top_idx_out = nullptr,
+                                  const Transfer* transfer = nullptr) const {
         auto out = c.alloc<__nv_bfloat16>(x.rows, x.cols);
         prefill(c, x, router_logits, out, ws, cache, score, alt_bias_mask, prefill_miss_stage,
-                top_idx_out);
+                top_idx_out, transfer);
         return out;
     }
 };

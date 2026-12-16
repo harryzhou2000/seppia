@@ -2696,6 +2696,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                       &cfg_.profile.precision.paths, shape};
     const kernels::moe::cache::Table* const cache_ptr =
         (!use_spill_moe && cache.is_backed()) ? &cache : nullptr;
+    const nn::MoE::Transfer transfer{state_->aux_stream.get(), state_->fork_event, state_->join_event};
+    const auto* pipeline = is_prefill && cache_ptr ? &transfer : nullptr;
     nn::PrefillMissStage spill_stage{};
     const nn::PrefillMissStage* spill_stage_ptr = nullptr;
     nn::Tensor<int32_t> spill_top_idx{};
@@ -2711,8 +2713,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         auto wts = c.alloc<float>(tokens, shape.top_k);
         auto down_buf = c.alloc<__nv_bfloat16>(tokens * shape.top_k, hidden);
         moe.prefill_routed(c, x, nullptr, down_buf, wts, {}, cache_ptr, RouterScore::softmax,
-                           nullptr, spill_stage_ptr,
-                           use_spill_moe ? spill_top_idx.data : nullptr);
+                           nullptr, spill_stage_ptr, spill_top_idx.data, pipeline);
         if (!c.is_measuring() && spill_staged_prefill) {
             state_->active_spill_prefill->record_pe128(lw.moe.spill_index, tokens,
                                                        spill_top_idx.data, c.stream);
@@ -2733,7 +2734,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
 
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
     moe.prefill(c, x, nullptr, moe_bf16, {}, cache_ptr, RouterScore::softmax, nullptr,
-                spill_stage_ptr, use_spill_moe ? spill_top_idx.data : nullptr);
+                spill_stage_ptr, spill_top_idx.data, pipeline);
     if (!c.is_measuring() && spill_staged_prefill) {
         state_->active_spill_prefill->record_pe128(lw.moe.spill_index, tokens, spill_top_idx.data,
                                                    c.stream);
