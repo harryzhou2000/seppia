@@ -578,6 +578,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     ar->prefill_pos = start_pos;
     ar->seq_tokens = start_pos;
     ar->kv_synced_tokens = start_pos;
+    if (reuse == ReuseMode::checkpoint) ar->highest_saved_split = start_pos;
     ar->is_prefilling = true;
 
     if (!req->billing_frozen) {
@@ -739,9 +740,9 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
                 kv_pool_.discard_checkpoint(ck.checkpoint_slot);
                 throw;
             }
-            active_req.highest_saved_split =
-                std::max(active_req.highest_saved_split, split.split_to_save);
+            active_req.highest_created_split = split.split_to_save;
         }
+        if (ck.checkpoint_slot >= 0) active_req.highest_saved_split = split.split_to_save;
     }
 
     if (!split.is_final) return;
@@ -750,9 +751,7 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
     active_req.is_prefilling = false;
     if (!active_req.req->prefill_notified) {
         const int created =
-            active_req.highest_saved_split > active_req.req->stats.reused_tokens
-                ? (active_req.highest_saved_split - active_req.req->stats.reused_tokens)
-                : 0;
+            std::max(0, active_req.highest_created_split - active_req.req->stats.reused_tokens);
         active_req.req->stats.cache_created_tokens = created;
         active_req.req->prefill_notified = true;
         if (active_req.req->on_prefill) {

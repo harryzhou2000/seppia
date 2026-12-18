@@ -1374,6 +1374,24 @@ void test_loop_disk_park_slot_state_stands_at_parked_length() {
     (void)loop.force_park_to_disk();
     SEPPIA_TEST_EQ(store->stats().disk->slots_used, 2);
     SEPPIA_TEST_CHECK(state_parks.load() >= 2);
+
+    loop.clear_caches(tier::TierMask::l3_disk);
+    const auto retry = loop.warm_prefix(off_page_prompt, 12);
+    SEPPIA_TEST_EQ(retry.reused_tokens, 528);
+    SEPPIA_TEST_CHECK(retry.parked);
+
+    loop.clear_caches();
+    const std::vector<int32_t> aligned_tokens(64, 42);
+    const Prompt aligned{.ids = aligned_tokens, .tenant_ns = 13};
+    (void)loop.generate(aligned, 2, Sampling{}, {}, sink);
+    loop.clear_caches(tier::TierMask::l3_disk);
+    const int copies = runtime.copy_slot_calls;
+    const int parks = state_parks.load();
+    const auto repeat = loop.generate(aligned, 2, Sampling{}, {}, sink);
+    loop.clear_caches(tier::TierMask::l3_disk);
+    SEPPIA_TEST_EQ(repeat.cache_created_tokens, 0);
+    SEPPIA_TEST_EQ(runtime.copy_slot_calls, copies);
+    SEPPIA_TEST_EQ(state_parks.load(), parks + 1);
     SEPPIA_TEST_EQ(misplaced.load(), 0);
 }
 
