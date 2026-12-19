@@ -151,7 +151,7 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
     const int page_tokens = kv_pool_.config().page_tokens;
     const bool drafter_synced = idle_slot0_.drafter_synced;
     idle_slot0_ = {};
-    AdmitSlotGuard slot_guard{*this, 0, false};
+    AdmitSlotGuard slot_guard{*this, 0};
     if (grammar_worker_ != nullptr) grammar_worker_->cancel_slot(0);
 
     kv_pool_.rebind_slot_request(0, req->id);
@@ -1069,17 +1069,10 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         }
 
         if (new_slot_id != old_slot_id) invalidate_pending_batch_draft_slot(new_slot_id);
+        target->slot_id = new_slot_id;
         const int start_pos_tokens = use_l1_match ? match.reused_tokens : 0;
         if (use_l1_match && match.checkpoint_slot >= 0) {
-            runtime_.copy_slot(models::SlotRef{new_slot_id, models::SlotKind::active},
-                               models::SlotRef{match.checkpoint_slot, models::SlotKind::checkpoint});
-            if (!match.checkpoint_tail_pages.empty()) {
-                const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(new_slot_id);
-                runtime_.copy_kv_pages(
-                    std::span<const int32_t>(slot_pids.data() + match.page_ids.size(),
-                                             match.checkpoint_tail_pages.size()),
-                    match.checkpoint_tail_pages);
-            }
+            restore_checkpoint(new_slot_id, match);
         } else if (start_pos_tokens == 0) {
             runtime_.reset_slot(new_slot_id);
         }
@@ -1099,7 +1092,6 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
             plan::resume_penalties(req->prompt_ids, req->committed_gen, req->sampling.repeat_last_n);
         runtime_.set_slot_modifiers(new_slot_id, req->sampling, penalty_history);
 
-        target->slot_id = new_slot_id;
         target->target_prefill_tokens = static_cast<int>(target->all_tokens.size());
         target->prefill_pos = start_pos_tokens;
         target->seq_tokens = start_pos_tokens;

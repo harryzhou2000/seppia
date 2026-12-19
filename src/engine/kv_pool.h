@@ -165,6 +165,8 @@ class KvPool {
                                          std::span<const tier::ImageDigest> images = {},
                                          bool is_intermediate = false);
 
+    void discard_checkpoint(int32_t checkpoint_slot);
+
     bool attach_tier_entry(std::span<const int32_t> prefix_tokens,
                            std::span<const tier::ImageDigest> images, uint64_t tenant_ns,
                            uint64_t tier_store_id);

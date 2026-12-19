@@ -104,6 +104,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     void copy_kv_pages(std::span<const int32_t> dst_pages,
                        std::span<const int32_t> src_pages) override {
         SEPPIA_TEST_EQ(dst_pages.size(), src_pages.size());
+        if (fail_page_copy) throw std::runtime_error("injected tail copy failure");
         ++copy_kv_pages_calls;
         copied_kv_page_count += static_cast<int>(dst_pages.size());
     }
@@ -386,6 +387,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     int spec_verify_steps = 0;
     int copy_slot_calls = 0;
     int copy_kv_pages_calls = 0;
+    bool fail_page_copy = false;
     int copied_kv_page_count = 0;
     kv::Format kv_format_override = kv::Format::fp8;
     int max_observed_active_slots = 0;
@@ -3388,6 +3390,24 @@ void test_loop_checkpoint_all_kv_formats() {
         engine::Loop loop(runtime, nullptr, nullptr, cfg);
 
         const int initial_free = loop.kv_pool().stats().free_pages;
+        if (kv::is_sealed(fmt)) {
+            const std::vector<int32_t> prefix(64, 7);
+            const std::vector<int32_t> retry(65, 7);
+            for (const bool restore : {false, true}) {
+                if (restore) (void)loop.warm_prefix(prefix, 1);
+                runtime.fail_page_copy = true;
+                SEPPIA_TEST_THROWS(loop.warm_prefix(restore ? retry : prefix, 1), std::runtime_error);
+                runtime.fail_page_copy = false;
+                const auto after = loop.kv_pool().stats();
+                SEPPIA_TEST_EQ(after.checkpoint_slots_used, 0);
+                SEPPIA_TEST_EQ(after.active_slots, 0);
+                SEPPIA_TEST_EQ(after.free_pages, initial_free);
+                loop.kv_pool().verify_invariants();
+            }
+            SEPPIA_TEST_EQ(loop.warm_prefix(prefix, 1).reused_tokens, 0);
+            SEPPIA_TEST_EQ(loop.warm_prefix(retry, 1).reused_tokens, 64);
+            loop.clear_caches();
+        }
         std::vector<int32_t> prompt_a(1033);
         for (int i = 0; i < 1033; ++i) prompt_a[static_cast<std::size_t>(i)] = 100 + (i % 700);
         std::vector<int32_t> prompt_b(520);
