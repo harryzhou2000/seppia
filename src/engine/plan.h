@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -30,7 +31,7 @@ struct PoolPlanInput {
     bool kv_grow = true;
     bool use_multi_slot_spec = true;
     int kv_initial_mapped_pages = 0;
-    int requested_checkpoint_slots = 0;
+    std::optional<int> requested_checkpoint_slots{};
 };
 
 struct PoolPlanResult {
@@ -53,6 +54,7 @@ struct RuntimePoolOptions {
     bool kv_grow = true;
     bool use_multi_slot_spec = true;
     int kv_initial_mapped_pages = 0;
+    std::optional<int> requested_checkpoint_slots{};
 };
 static_assert(std::is_trivially_copyable_v<RuntimePoolOptions>);
 
