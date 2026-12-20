@@ -2,10 +2,14 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/memory.h"
+#include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/dispatch.cuh"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/q8_quant.cuh"
+#include "seppia/kv.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -13,6 +17,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace seppia::models::nemochonk::kernels_nc {
 namespace {
@@ -80,7 +85,7 @@ wide_res_init_kernel(const uint2* __restrict__ emb, float4* __restrict__ streams
     streams[base + 2u * static_cast<std::size_t>(n_vec) + static_cast<std::size_t>(v)] = x;
 }
 
-template <bool HasWrite, bool DualOut, bool EmitQ8, bool NeedsSum>
+template <bool HasWrite, bool DualOut, bool EmitQ8, bool NeedsSum, bool HasTap>
 __global__ void __launch_bounds__(k_wr_nt, 2)
 wide_res_fused_kernel(float4* __restrict__ streams, const float* __restrict__ mix_w3,
                       const float* __restrict__ write_w3, const uint2* __restrict__ update,
@@ -88,8 +93,9 @@ wide_res_fused_kernel(float4* __restrict__ streams, const float* __restrict__ mi
                       const float* __restrict__ read0_w3, const float* __restrict__ norm0_w,
                       __nv_bfloat16* __restrict__ out0, int32_t* __restrict__ q8_qs,
                       float2* __restrict__ q8_ds, const float* __restrict__ read1_w3,
-                      const float* __restrict__ norm1_w, __nv_bfloat16* __restrict__ out1, int dim,
-                      float inv_dim, float eps) {
+                      const float* __restrict__ norm1_w, __nv_bfloat16* __restrict__ out1,
+                      uint2* __restrict__ tap_out, int tap_stride_vec, int dim, float inv_dim,
+                      float eps) {
     extern __shared__ float s_mix[];
     __shared__ float s_w[2][k_wr_nw];
 
@@ -176,6 +182,10 @@ wide_res_fused_kernel(float4* __restrict__ streams, const float* __restrict__ mi
                                       fmaf(r02, h2.y, fmaf(r01, h1.y, r00 * h0.y)),
                                       fmaf(r02, h2.z, fmaf(r01, h1.z, r00 * h0.z)),
                                       fmaf(r02, h2.w, fmaf(r01, h1.w, r00 * h0.w)));
+        if constexpr (HasTap) {
+            tap_out[static_cast<std::size_t>(tok) * static_cast<std::size_t>(tap_stride_vec) +
+                    static_cast<std::size_t>(v)] = f4_to_bf16x4(a0);
+        }
         *reinterpret_cast<float4*>(smix0 + (v << 2)) = a0;
         ss0 = fmaf(a0.x, a0.x, fmaf(a0.y, a0.y, fmaf(a0.z, a0.z, fmaf(a0.w, a0.w, ss0))));
 
@@ -437,22 +447,22 @@ argmax_and_max_prob_kernel(const float* __restrict__ logits, int vocab, int32_t*
     }
 }
 
-template <bool HasWrite, bool DualOut, bool EmitQ8, bool NeedsSum>
+template <bool HasWrite, bool DualOut, bool EmitQ8, bool NeedsSum, bool HasTap>
 void dispatch_wide_res_fused_one(dim3 grid, dim3 block, std::size_t dyn_smem, cudaStream_t s,
                                  bool enable_pdl, float4* streams4, const float* mix_w3,
                                  const float* write_w3, const uint2* upd2, const uint2* ext2,
                                  const float4* steer4, const float* r0, const float* n0,
                                  __nv_bfloat16* o0, int32_t* q8_qs, float2* ds2, const float* r1,
-                                 const float* n1, __nv_bfloat16* o1, int dim, float inv_dim,
-                                 float eps) {
+                                 const float* n1, __nv_bfloat16* o1, uint2* tap2,
+                                 int tap_stride_vec, int dim, float inv_dim, float eps) {
     if (dyn_smem + 64u > 49152u) {
-        kernels::set_dynamic_smem_once(wide_res_fused_kernel<HasWrite, DualOut, EmitQ8, NeedsSum>,
-                                       dyn_smem);
+        kernels::set_dynamic_smem_once(
+            wide_res_fused_kernel<HasWrite, DualOut, EmitQ8, NeedsSum, HasTap>, dyn_smem);
     }
-    CUDA_CHECK(kernels::pdl_launch(wide_res_fused_kernel<HasWrite, DualOut, EmitQ8, NeedsSum>, grid,
-                                   block, dyn_smem, s, enable_pdl, streams4, mix_w3, write_w3, upd2,
-                                   ext2, steer4, r0, n0, o0, q8_qs, ds2, r1, n1, o1, dim, inv_dim,
-                                   eps));
+    CUDA_CHECK(kernels::pdl_launch(
+        wide_res_fused_kernel<HasWrite, DualOut, EmitQ8, NeedsSum, HasTap>, grid, block, dyn_smem,
+        s, enable_pdl, streams4, mix_w3, write_w3, upd2, ext2, steer4, r0, n0, o0, q8_qs, ds2, r1,
+        n1, o1, tap2, tap_stride_vec, dim, inv_dim, eps));
 }
 
 template <bool HasWrite, bool DualOut>
@@ -469,6 +479,7 @@ void launch_wide_res_fused(float* streams_f32, const float* mix_w3, const float*
     const dim3 block(k_wr_nt);
     const bool emit_q8 = (out0.q8_qs != nullptr && out0.q8_ds != nullptr);
     const bool needs_sum = emit_q8 && out0.q8_needs_sum;
+    const bool has_tap = (out0.tap_bf16 != nullptr && out0.tap_stride_elems >= dim);
     auto* const streams4 = reinterpret_cast<float4*>(streams_f32);
     auto* const upd2 = static_cast<const uint2*>(update_bf16);
     auto* const ext2 = static_cast<const uint2*>(extra_update_bf16);
@@ -478,20 +489,182 @@ void launch_wide_res_fused(float* streams_f32, const float* mix_w3, const float*
     const float* const r1 = DualOut ? out1->read_w3 : nullptr;
     const float* const n1 = DualOut ? out1->norm_w : nullptr;
     auto* const o1 = DualOut ? static_cast<__nv_bfloat16*>(out1->out_bf16) : nullptr;
+    auto* const tap2 = has_tap ? static_cast<uint2*>(out0.tap_bf16) : nullptr;
+    const int tap_stride_vec = has_tap ? (out0.tap_stride_elems >> 2) : 0;
 
-    if (!emit_q8) {
-        dispatch_wide_res_fused_one<HasWrite, DualOut, false, false>(
-            grid, block, dyn_smem, s, enable_pdl, streams4, mix_w3, write_w3, upd2, ext2, steer4,
-            out0.read_w3, out0.norm_w, o0, out0.q8_qs, ds2, r1, n1, o1, dim, inv_dim, eps);
-    } else if (needs_sum) {
-        dispatch_wide_res_fused_one<HasWrite, DualOut, true, true>(
-            grid, block, dyn_smem, s, enable_pdl, streams4, mix_w3, write_w3, upd2, ext2, steer4,
-            out0.read_w3, out0.norm_w, o0, out0.q8_qs, ds2, r1, n1, o1, dim, inv_dim, eps);
-    } else {
-        dispatch_wide_res_fused_one<HasWrite, DualOut, true, false>(
-            grid, block, dyn_smem, s, enable_pdl, streams4, mix_w3, write_w3, upd2, ext2, steer4,
-            out0.read_w3, out0.norm_w, o0, out0.q8_qs, ds2, r1, n1, o1, dim, inv_dim, eps);
+    auto dispatch = [&](auto has_tap_c) {
+        constexpr bool k_tap = decltype(has_tap_c)::value;
+        if (!emit_q8) {
+            dispatch_wide_res_fused_one<HasWrite, DualOut, false, false, k_tap>(
+                grid, block, dyn_smem, s, enable_pdl, streams4, mix_w3, write_w3, upd2, ext2,
+                steer4, out0.read_w3, out0.norm_w, o0, out0.q8_qs, ds2, r1, n1, o1, tap2,
+                tap_stride_vec, dim, inv_dim, eps);
+        } else if (needs_sum) {
+            dispatch_wide_res_fused_one<HasWrite, DualOut, true, true, k_tap>(
+                grid, block, dyn_smem, s, enable_pdl, streams4, mix_w3, write_w3, upd2, ext2,
+                steer4, out0.read_w3, out0.norm_w, o0, out0.q8_qs, ds2, r1, n1, o1, tap2,
+                tap_stride_vec, dim, inv_dim, eps);
+        } else {
+            dispatch_wide_res_fused_one<HasWrite, DualOut, true, false, k_tap>(
+                grid, block, dyn_smem, s, enable_pdl, streams4, mix_w3, write_w3, upd2, ext2,
+                steer4, out0.read_w3, out0.norm_w, o0, out0.q8_qs, ds2, r1, n1, o1, tap2,
+                tap_stride_vec, dim, inv_dim, eps);
+        }
+    };
+    if (has_tap) dispatch(std::true_type{});
+    else dispatch(std::false_type{});
+}
+
+__global__ void __launch_bounds__(k_wr_nt)
+wide_res_read_bf16_kernel(const float4* __restrict__ streams, const float* __restrict__ read_w3,
+                          uint2* __restrict__ tap_out, int tap_stride_vec, int n_vec) {
+    kernels::pdl_wait();
+    const int tok = static_cast<int>(blockIdx.x);
+    const float r0 = kernels::ld_ro_weight_f32(read_w3);
+    const float r1 = kernels::ld_ro_weight_f32(read_w3 + 1);
+    const float r2 = kernels::ld_ro_weight_f32(read_w3 + 2);
+    const std::size_t base = static_cast<std::size_t>(tok) * 3u * static_cast<std::size_t>(n_vec);
+    const float4* const s0 = streams + base;
+    const float4* const s1 = s0 + n_vec;
+    const float4* const s2 = s1 + n_vec;
+    uint2* const dst =
+        tap_out + static_cast<std::size_t>(tok) * static_cast<std::size_t>(tap_stride_vec);
+    for (int v = static_cast<int>(threadIdx.x); v < n_vec; v += k_wr_nt) {
+        const float4 h0 = kernels::pdl_load_gpu_relaxed_f32x4(s0 + v);
+        const float4 h1 = kernels::pdl_load_gpu_relaxed_f32x4(s1 + v);
+        const float4 h2 = kernels::pdl_load_gpu_relaxed_f32x4(s2 + v);
+        const float4 a = make_float4(fmaf(r2, h2.x, fmaf(r1, h1.x, r0 * h0.x)),
+                                     fmaf(r2, h2.y, fmaf(r1, h1.y, r0 * h0.y)),
+                                     fmaf(r2, h2.z, fmaf(r1, h1.z, r0 * h0.z)),
+                                     fmaf(r2, h2.w, fmaf(r1, h1.w, r0 * h0.w)));
+        dst[v] = f4_to_bf16x4(a);
     }
+    kernels::pdl_trigger();
+}
+
+__global__ void __launch_bounds__(256)
+compact_taps_rows_bf16_kernel(const uint2* __restrict__ src_taps, uint2* __restrict__ dst_taps,
+                              const kernels::TreeCommit* __restrict__ commit_dev, int row_vec) {
+    const int step = static_cast<int>(blockIdx.x);
+    const int count = static_cast<int>(commit_dev->count);
+    if (step >= count) return;
+    const int src_row = static_cast<int>(commit_dev->path[step]);
+    const uint2* const s = src_taps + static_cast<std::size_t>(src_row) * row_vec;
+    uint2* const d = dst_taps + static_cast<std::size_t>(step) * row_vec;
+    for (int v = static_cast<int>(threadIdx.x); v < row_vec; v += 256) {
+        d[v] = s[v];
+    }
+}
+
+struct CompactQsaPoolsArg {
+    uint8_t* pools[kv::k_max_full_visits];
+};
+
+static_assert(kernels::attn::k_kv_page_tokens == 16);
+
+__global__ void __launch_bounds__(128)
+compact_qsa_idx_pool_kernel(CompactQsaPoolsArg pools_arg, int64_t pos0, int head_dim,
+                            const int32_t* __restrict__ block_table, int max_pages,
+                            const kernels::TreeCommit* __restrict__ commit_dev) {
+    const int layer = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int count = static_cast<int>(commit_dev->count);
+    if (tid >= head_dim || count <= 1) return;
+    uint8_t* pool = nullptr;
+#pragma unroll
+    for (int l = 0; l < kv::k_max_full_visits; ++l) {
+        if (l == layer) pool = pools_arg.pools[l];
+    }
+    if (pool == nullptr) return;
+    auto phys_pos = [&](int64_t logical) -> int64_t {
+        if (logical < 0) return -1;
+        if (block_table == nullptr || max_pages <= 0) return logical;
+        const int64_t lpage = logical >> 4;
+        const int64_t off = logical & 15;
+        if (lpage < 0 || lpage >= max_pages) return -1;
+        const int32_t pp = block_table[lpage];
+        if (pp < 0) return -1;
+        return static_cast<int64_t>(pp) * 16 + off;
+    };
+    for (int step = 1; step < count; ++step) {
+        const int src_node = static_cast<int>(commit_dev->path[step]);
+        if (src_node == step) continue;
+        const int64_t src_p = phys_pos(pos0 + src_node);
+        const int64_t dst_p = phys_pos(pos0 + step);
+        if (src_p < 0 || dst_p < 0) continue;
+        pool[static_cast<std::size_t>(dst_p) * head_dim + tid] =
+            pool[static_cast<std::size_t>(src_p) * head_dim + tid];
+    }
+}
+
+__device__ __forceinline__ uint32_t f32_to_e2m1_nib_sw(float x) {
+    const uint32_t sign = (x < 0.0f) ? 8u : 0u;
+    const float ax = fabsf(x);
+    uint32_t mag = 0u;
+    if (ax >= 5.0f) mag = 7u;
+    else if (ax >= 3.5f) mag = 6u;
+    else if (ax >= 2.5f) mag = 5u;
+    else if (ax >= 1.75f) mag = 4u;
+    else if (ax >= 1.25f) mag = 3u;
+    else if (ax >= 0.75f) mag = 2u;
+    else if (ax >= 0.25f) mag = 1u;
+    return sign | mag;
+}
+
+__device__ __forceinline__ uint32_t quant_bf16x8_e2m1(const uint4& v, float inv_q) {
+#if SEPPIA_HAS_SM120_FAMILY
+    return kernels::nvfp4::quantize_bf16x8_to_e2m1x8(v, inv_q);
+#else
+    float f[8];
+    kernels::unpack_bf16x8(v, f);
+    uint32_t out = 0u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float val = isfinite(f[i]) ? (f[i] * inv_q) : 0.0f;
+        out |= (f32_to_e2m1_nib_sw(val) << (i * 4));
+    }
+    return out;
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+bf16_global_amax_kernel(const uint4* __restrict__ src8, std::size_t n_vec8,
+                        uint32_t* __restrict__ amax_bits) {
+    __shared__ float sm[8];
+    const int tid = static_cast<int>(threadIdx.x);
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * 256u;
+    float local = 0.0f;
+    for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * 256u + tid; idx < n_vec8;
+         idx += stride) {
+        local = fmaxf(local, kernels::nvfp4::bf16x8_finite_amax(src8[idx]));
+    }
+    local = kernels::warp_reduce_max(local);
+    if ((tid & 31) == 0) sm[tid >> 5] = local;
+    __syncthreads();
+    if (tid < 32) {
+        float best = (tid < 8) ? sm[tid] : 0.0f;
+        best = kernels::warp_reduce_max(best);
+        if (tid == 0) atomicMax(amax_bits, __float_as_uint(best));
+    }
+}
+
+__global__ void __launch_bounds__(256)
+pack_bf16_to_nvfp4_kernel(const uint4* __restrict__ src8, std::size_t n_blk16,
+                          float global_scale, float inv_global_scale,
+                          uint2* __restrict__ out_codes, uint8_t* __restrict__ out_scales) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * 256u + threadIdx.x;
+    if (idx >= n_blk16) return;
+    const uint4 v0 = src8[2u * idx];
+    const uint4 v1 = src8[2u * idx + 1u];
+    const float blk_amax = fmaxf(kernels::nvfp4::bf16x8_finite_amax(v0),
+                                 kernels::nvfp4::bf16x8_finite_amax(v1));
+    const float raw_sc = (blk_amax * inv_global_scale) * (1.0f / kernels::nvfp4::k_e2m1_max);
+    const uint8_t sc = kernels::nvfp4::f32_to_ue4m3_rn(raw_sc);
+    const float denom = kernels::fp8x::e4m3_pos_to_f32(sc) * global_scale;
+    const float raw_inv_q = (sc > 0u && denom > 0.0f) ? __frcp_rn(denom) : 0.0f;
+    const float inv_q = isfinite(raw_inv_q) ? raw_inv_q : 0.0f;
+    out_codes[idx] = make_uint2(quant_bf16x8_e2m1(v0, inv_q), quant_bf16x8_e2m1(v1, inv_q));
+    out_scales[idx] = sc;
 }
 
 }  // namespace
@@ -609,12 +782,59 @@ void wide_res_write_mix_read_norm(float* streams_f32, const float* mix_w3, const
     }
     wide_res_write_mix(streams_f32, mix_w3, write_w3, update_bf16, extra_update_bf16, tokens, dim,
                        stream, steer_f32, enable_pdl);
+    if (out0.tap_bf16 != nullptr && out0.tap_stride_elems >= dim) {
+        wide_res_read_bf16(streams_f32, out0.read_w3, out0.tap_bf16, out0.tap_stride_elems, tokens,
+                           dim, stream, enable_pdl);
+    }
     wide_res_read_norm(streams_f32, out0.read_w3, out0.norm_w, out0.out_bf16, tokens, dim, eps,
                        stream, out0.q8_qs, out0.q8_ds, out0.q8_needs_sum, enable_pdl);
     if (dual) {
         wide_res_read_norm(streams_f32, out1->read_w3, out1->norm_w, out1->out_bf16, tokens, dim,
                            eps, stream, nullptr, nullptr, false, enable_pdl);
     }
+}
+
+void wide_res_read_bf16(const float* streams_f32, const float* read_w3, void* tap_bf16,
+                        int tap_stride_elems, int tokens, int dim, Stream stream,
+                        bool enable_pdl) {
+    if (tokens <= 0) return;
+    SEPPIA_CHECK(dim > 0 && (dim % 4) == 0 && tap_stride_elems >= dim && (tap_stride_elems % 4) == 0,
+                 "wide_res_read_bf16: invalid dim or tap_stride_elems");
+    SEPPIA_CHECK(streams_f32 != nullptr && read_w3 != nullptr && tap_bf16 != nullptr,
+                 "wide_res_read_bf16: null pointer");
+    CUDA_CHECK(kernels::pdl_launch(
+        wide_res_read_bf16_kernel, dim3(static_cast<unsigned>(tokens)), dim3(k_wr_nt), 0,
+        static_cast<cudaStream_t>(stream), enable_pdl,
+        reinterpret_cast<const float4*>(streams_f32), read_w3, static_cast<uint2*>(tap_bf16),
+        tap_stride_elems >> 2, dim >> 2));
+}
+
+void compact_taps_rows_bf16(const void* src_taps_bf16, void* dst_taps_bf16,
+                            const kernels::TreeCommit* commit_dev, int row_elems, Stream stream) {
+    SEPPIA_CHECK(src_taps_bf16 != nullptr && dst_taps_bf16 != nullptr && commit_dev != nullptr,
+                 "compact_taps_rows_bf16: null pointer");
+    SEPPIA_CHECK(row_elems > 0 && (row_elems % 4) == 0,
+                 "compact_taps_rows_bf16: row_elems must be positive multiple of 4");
+    compact_taps_rows_bf16_kernel<<<static_cast<unsigned>(kernels::k_max_tree_nodes), 256, 0,
+                                    static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint2*>(src_taps_bf16), static_cast<uint2*>(dst_taps_bf16), commit_dev,
+        row_elems >> 2);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void compact_qsa_idx_pool(uint8_t* const* pools_host, int layers, int64_t pos0, int head_dim,
+                          const int32_t* block_table, int max_pages,
+                          const kernels::TreeCommit* commit_dev, Stream stream) {
+    if (layers <= 0 || commit_dev == nullptr) return;
+    SEPPIA_CHECK(pools_host != nullptr && layers <= kv::k_max_full_visits && head_dim > 0 &&
+                     head_dim <= 128,
+                 "compact_qsa_idx_pool: invalid arguments");
+    CompactQsaPoolsArg arg{};
+    for (int l = 0; l < layers; ++l) arg.pools[l] = pools_host[l];
+    compact_qsa_idx_pool_kernel<<<static_cast<unsigned>(layers), 128, 0,
+                                  static_cast<cudaStream_t>(stream)>>>(
+        arg, pos0, head_dim, block_table, max_pages, commit_dev);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void concat_bf16_rows(const void* a_bf16, const void* b_bf16, void* dst_bf16, int rows, int dim,
@@ -648,6 +868,44 @@ void argmax_and_max_prob_f32(const float* logits_f32, int vocab, int32_t* out_id
                  "argmax_and_max_prob_f32: invalid arguments");
     argmax_and_max_prob_kernel<<<1, k_wr_nt, 0, static_cast<cudaStream_t>(stream)>>>(
         logits_f32, vocab, out_id, out_prob);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void pack_bf16_to_nvfp4(const void* src_bf16, int rows, int cols, uint8_t* out_codes,
+                        uint8_t* out_scales, float* out_global_scale_host, Stream stream) {
+    SEPPIA_CHECK(src_bf16 != nullptr && out_codes != nullptr && out_scales != nullptr &&
+                     out_global_scale_host != nullptr,
+                 "pack_bf16_to_nvfp4: null pointer");
+    SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % 16) == 0,
+                 "pack_bf16_to_nvfp4: cols must be positive multiple of 16");
+    const std::size_t elems = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+    const std::size_t n_vec8 = elems / 8u;
+    const std::size_t n_blk16 = elems / 16u;
+    cuda::DeviceBuffer amax_buf(sizeof(uint32_t));
+    CUDA_CHECK(cudaMemsetAsync(amax_buf.data(), 0, sizeof(uint32_t), stream));
+    const unsigned amax_blocks =
+        static_cast<unsigned>(std::min<std::size_t>((n_vec8 + 255u) / 256u, 512u));
+    bf16_global_amax_kernel<<<amax_blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint4*>(src_bf16), n_vec8, static_cast<uint32_t*>(amax_buf.data()));
+    CUDA_CHECK(cudaGetLastError());
+    uint32_t amax_bits = 0u;
+    CUDA_CHECK(cudaMemcpyAsync(&amax_bits, amax_buf.data(), sizeof(uint32_t),
+                               cudaMemcpyDeviceToHost, stream));
+    cuda::sync_setup(stream);
+    float amax = 0.0f;
+    static_assert(sizeof(amax) == sizeof(amax_bits));
+    std::memcpy(&amax, &amax_bits, sizeof(amax));
+    const bool valid = std::isfinite(amax) && amax > kernels::nvfp4::k_amax_floor;
+    const float global_scale =
+        valid ? std::max(amax / (kernels::nvfp4::k_e2m1_max * kernels::nvfp4::k_e4m3_max),
+                         kernels::nvfp4::k_amax_floor)
+              : 1.0f;
+    const float inv_global_scale = valid ? (1.0f / global_scale) : 0.0f;
+    *out_global_scale_host = global_scale;
+    const unsigned pack_blocks = static_cast<unsigned>((n_blk16 + 255u) / 256u);
+    pack_bf16_to_nvfp4_kernel<<<pack_blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint4*>(src_bf16), n_blk16, global_scale, inv_global_scale,
+        reinterpret_cast<uint2*>(out_codes), out_scales);
     CUDA_CHECK(cudaGetLastError());
 }
 

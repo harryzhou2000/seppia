@@ -138,6 +138,76 @@ constexpr const char* k_inkling_dflash2_json = R"({
   "use_sliding_window": true,
   "vocab_size": 201024
 })";
+
+constexpr const char* k_dense_large_dflash2_json = R"({
+  "architectures": ["DFlash2DraftModel"],
+  "hidden_size": 6656,
+  "intermediate_size": 19968,
+  "num_hidden_layers": 5,
+  "num_attention_heads": 32,
+  "num_key_value_heads": 8,
+  "head_dim": 128,
+  "rms_norm_eps": 1e-05,
+  "rope_parameters": {
+    "rope_theta": 500000.0,
+    "rope_type": "default"
+  },
+  "vocab_size": 202048,
+  "is_causal": false,
+  "num_target_layers": 52,
+  "sliding_window": 2048,
+  "use_sliding_window": true,
+  "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention"
+  ],
+  "dflash_config": {
+    "block_size": 16,
+    "mask_token_id": 201818,
+    "target_layer_ids": [1, 13, 25, 37, 49],
+    "conv_kernel_size": 2,
+    "conv_group_size": 16,
+    "selector_rank": 256,
+    "selector_top_k": 16
+  }
+})";
+
+constexpr const char* k_mixed_ring_dflash2_json = R"({
+  "architectures": ["DFlash2DraftModel"],
+  "hidden_size": 3072,
+  "intermediate_size": 12288,
+  "num_hidden_layers": 5,
+  "num_attention_heads": 24,
+  "num_key_value_heads": 8,
+  "head_dim": 128,
+  "rms_norm_eps": 1e-05,
+  "rope_theta": 1000000.0,
+  "vocab_size": 262144,
+  "is_causal": false,
+  "sliding_window": 4096,
+  "use_sliding_window": true,
+  "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "full_attention"
+  ],
+  "no_rope_layers": [4],
+  "dflash_config": {
+    "block_size": 16,
+    "mask_token_id": 999,
+    "target_layer_ids": [0, 10, 19, 29, 39],
+    "conv_kernel_size": 4,
+    "conv_group_size": 16,
+    "selector_rank": 256,
+    "selector_top_k": 32,
+    "tap_mode": "block_readout"
+  }
+})";
 #endif
 
 struct CheckLog {
@@ -942,6 +1012,43 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
                                          p_hyb.cards[0].expert_slots_total) +
                           " < 200");
         }
+
+        test::TempDir df_tmp("rm_nc_dflash2");
+        test::write_text_file(df_tmp.child("config.json"), R"({
+          "architectures": ["DFlash2DraftModel"],
+          "hidden_size": 3072, "intermediate_size": 12288, "num_hidden_layers": 5,
+          "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128,
+          "vocab_size": 262144, "sliding_window": 4096, "use_sliding_window": true,
+          "layer_types": ["sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"],
+          "no_rope_layers": [4],
+          "dflash_config": {"block_size": 16, "mask_token_id": 999, "conv_kernel_size": 4,
+                            "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 32,
+                            "tap_mode": "block_readout", "target_layer_ids": [0,10,19,29,39]}
+        })");
+        gpu::Profile prof_i4{};
+        prof_i4.precision.draft = weights::DenseFormat::int4;
+        const std::size_t df_i4_uva =
+            models::probe_external_drafter_bytes(df_tmp.path(), prof_i4, 0, true);
+        log.check(df_i4_uva >= 400 * k_mib && df_i4_uva <= 440 * k_mib, "inv3_nc_dflash2_probe",
+                  "probe_external_drafter_bytes int4+UVA=" + std::to_string(df_i4_uva / k_mib) +
+                      " MiB out of [400, 440] MiB");
+        gpu::ModelFootprint nc_df_fp = nc.footprint;
+        nc_df_fp.drafter_bytes = df_i4_uva;
+        for (std::string_view tier_name : {"24g_4090_sm89", "32g_5090_sm120"}) {
+            const std::array<gpu::DeviceSnapshot, 1> d{make_device(find_vram(tier_name))};
+            gpu::PlanRequest r_df = r_hyb;
+            r_df.has_drafter = true;
+            const auto p_df = gpu::plan_memory(d, h128, nc_df_fp, r_df);
+            log.check(p_df.is_feasible, "inv3_nc_dflash2_floor",
+                      "nc_mxfp4 + DFlash2 int4+UVA infeasible on " + std::string(tier_name));
+            if (p_df.is_feasible) {
+                const double floor_slots = (tier_name == "32g_5090_sm120") ? 180.0 : 100.0;
+                log.check(avg_resident_slots(p_df) >= floor_slots, "inv3_nc_dflash2_floor",
+                          "nc_mxfp4 + DFlash2 int4+UVA on " + std::string(tier_name) +
+                              " avg_resident=" + std::to_string(avg_resident_slots(p_df)) +
+                              " < " + std::to_string(floor_slots));
+            }
+        }
     }
 }
 
@@ -967,22 +1074,29 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
     const auto* aligned_ptr = reinterpret_cast<const void*>(std::uintptr_t{0x1000});
     static constexpr int32_t k_sentinel_row = 0;
 
-    const std::array<std::pair<std::string_view, Config>, 2> cfgs{{
+    const std::array<std::pair<std::string_view, Config>, 4> cfgs{{
         {"qwen4_dflash2", parse_config_json(k_qwen4_dflash2_json)},
         {"inkling_dflash2", parse_config_json(k_inkling_dflash2_json)},
+        {"dense_large_dflash2", parse_config_json(k_dense_large_dflash2_json)},
+        {"mixed_ring_dflash2", parse_config_json(k_mixed_ring_dflash2_json)},
     }};
-    const std::array<weights::DenseFormat, 3> draft_fmts{
+    const std::array<weights::DenseFormat, 5> draft_fmts{
         weights::DenseFormat::bf16,
         weights::DenseFormat::int8,
         weights::DenseFormat::int4,
+        weights::DenseFormat::nvfp4,
+        weights::DenseFormat::q4_k,
     };
-    const std::array<std::pair<std::string_view, weights::DenseFormat>, 8> unembed_fmts{{
+    const std::array<std::pair<std::string_view, weights::DenseFormat>, 11> unembed_fmts{{
         {"bf16", weights::DenseFormat::bf16},
         {"fp8", weights::DenseFormat::fp8},
         {"int8", weights::DenseFormat::int8},
+        {"mxfp8", weights::DenseFormat::mxfp8},
         {"q8_0", weights::DenseFormat::q8_0},
         {"q4_k", weights::DenseFormat::q4_k},
         {"q6_k", weights::DenseFormat::q6_k},
+        {"iq1_s", weights::DenseFormat::iq1_s},
+        {"iq2_s", weights::DenseFormat::iq2_s},
         {"nvfp4", weights::DenseFormat::nvfp4},
         {"exl3", weights::DenseFormat::exl3},
     }};
@@ -999,8 +1113,24 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
 
     for (const auto& [cfg_name, cfg] : cfgs) {
         for (weights::DenseFormat dfmt : draft_fmts) {
+            WeightFormatSpec fmt_spec{};
+            const bool is_prequant = (dfmt == weights::DenseFormat::nvfp4 ||
+                                      dfmt == weights::DenseFormat::q4_k);
+            if (is_prequant) {
+                fmt_spec.fc = dfmt;
+                fmt_spec.qkv = dfmt;
+                fmt_spec.heavy = dfmt;
+                fmt_spec.heavy_group_elems = 0;
+                fmt_spec.conv_proj = weights::DenseFormat::bf16;
+                fmt_spec.selector_proj = weights::DenseFormat::bf16;
+            }
+            const WeightFormatSpec* spec_ptr = is_prequant ? &fmt_spec : nullptr;
+            const weights::DenseFormat fallback_fmt =
+                is_prequant ? weights::DenseFormat::bf16 : dfmt;
+
             for (int cw : {1, 8, 9, 64, 255, k_ctx_chunk_rows}) {
-                const std::size_t commit_ws = measure_commit_scratch_bytes(cfg, dfmt, cw);
+                const std::size_t commit_ws =
+                    measure_commit_scratch_bytes(cfg, fallback_fmt, cw, spec_ptr);
                 log.check(commit_ws <= k_commit_cap_bytes, "inv4_dflash2_commit_ws",
                           std::string(cfg_name) + " commit_ws(cw=" + std::to_string(cw) + ")=" +
                               std::to_string(commit_ws / k_mib) + " MiB > 128 MiB");
@@ -1008,6 +1138,11 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
 
             const ShortlistTierPlan tiers = plan_shortlist_tiers(cfg.vocab_size, cfg.selector_top_k);
             for (const auto& [ufmt_name, ufmt] : unembed_fmts) {
+                if ((ufmt == weights::DenseFormat::iq1_s || ufmt == weights::DenseFormat::iq2_s ||
+                     ufmt == weights::DenseFormat::q4_k || ufmt == weights::DenseFormat::q6_k) &&
+                    (cfg.hidden_size % 256) != 0) {
+                    continue;
+                }
                 weights::Dense unembed{};
                 unembed.data = aligned_ptr;
                 unembed.rows = cfg.vocab_size;
@@ -1018,12 +1153,16 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
                     unembed.exl3_codebook = static_cast<uint8_t>(weights::Exl3Codebook::mcg);
                     unembed.scales = aligned_ptr;
                     unembed.zeros = aligned_ptr;
+                } else if (ufmt == weights::DenseFormat::fp8 || ufmt == weights::DenseFormat::int8 ||
+                           ufmt == weights::DenseFormat::mxfp8 ||
+                           ufmt == weights::DenseFormat::nvfp4) {
+                    unembed.scales = aligned_ptr;
                 }
 
                 for (const auto& [slot_count, block_tokens] : shapes) {
                     const std::size_t ws = measure_draft_scratch_bytes(
-                        cfg, dfmt, unembed, cfg.vocab_size, false, 0, slot_count, block_tokens,
-                        false);
+                        cfg, fallback_fmt, unembed, cfg.vocab_size, false, 0, slot_count,
+                        block_tokens, false, spec_ptr);
                     if (ws > k_draft_cap_bytes) {
                         std::ostringstream oss;
                         oss << cfg_name << " draft_fmt=" << static_cast<int>(dfmt)
@@ -1038,8 +1177,8 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
 
                     if (dflash2::kernels::supports_compact_q4_head(unembed)) {
                         const std::size_t ws_q4 = measure_draft_scratch_bytes(
-                            cfg, dfmt, unembed, cfg.vocab_size, false, 0, slot_count, block_tokens,
-                            true);
+                            cfg, fallback_fmt, unembed, cfg.vocab_size, false, 0, slot_count,
+                            block_tokens, true, spec_ptr);
                         log.check(ws_q4 <= k_draft_cap_bytes, "inv4_dflash2_compact_q4",
                                   std::string(cfg_name) + " unembed=" + std::string(ufmt_name) +
                                       " compact_q4 slots=" + std::to_string(slot_count) + " ws=" +
@@ -1054,7 +1193,8 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
                         const int tv = tiers.vocabs[static_cast<std::size_t>(t)];
                         for (const auto& [slot_count, block_tokens] : shapes) {
                             const std::size_t ws = measure_draft_scratch_bytes(
-                                cfg, dfmt, mapped, tv, false, 0, slot_count, block_tokens, false);
+                                cfg, fallback_fmt, mapped, tv, false, 0, slot_count, block_tokens,
+                                false, spec_ptr);
                             if (ws > k_draft_cap_bytes) {
                                 std::ostringstream oss;
                                 oss << cfg_name << " draft_fmt=" << static_cast<int>(dfmt)
@@ -1077,8 +1217,8 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
                         if ((unembed.rows / 128) < strips) continue;
                         for (const auto& [slot_count, block_tokens] : shapes) {
                             const std::size_t ws = measure_draft_scratch_bytes(
-                                cfg, dfmt, unembed, cfg.vocab_size, true, strips, slot_count,
-                                block_tokens, false);
+                                cfg, fallback_fmt, unembed, cfg.vocab_size, true, strips, slot_count,
+                                block_tokens, false, spec_ptr);
                             log.check(ws <= k_draft_cap_bytes, "inv4_dflash2_exl3_strip_ws",
                                       std::string(cfg_name) + " exl3 strips=" +
                                           std::to_string(strips) +

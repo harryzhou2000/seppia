@@ -32,9 +32,13 @@ constexpr int batch_tree_nodes(int active_slots, int verify_row_cap, int max_dra
     }
     const int eff_cap = (verify_row_cap > 0) ? std::min(verify_row_cap, 32) : 32;
     int nodes = eff_cap / active_slots;
-    if (has_offloaded_experts) {
-        const int off_cap = active_slots >= 5 ? 4 : (active_slots == 4 ? 5 : 6);
-        if (nodes > off_cap) nodes = off_cap;
+    if (active_slots >= 5) {
+        if (nodes > 4) nodes = 4;
+    } else if (active_slots == 4) {
+        const int c4_cap = has_offloaded_experts ? 5 : 6;
+        if (nodes > c4_cap) nodes = c4_cap;
+    } else if (has_offloaded_experts) {
+        if (nodes > 6) nodes = 6;
     }
     const int max_nodes = std::min(kernels::k_max_tree_nodes, max_draft_tokens + 1);
     if (nodes > max_nodes) nodes = max_nodes;
@@ -89,6 +93,9 @@ class DraftPolicy {
     static constexpr int k_min_batch_tree_nodes = 4;
     static constexpr int k_max_batch_tree_nodes = 8;
     static constexpr int k_batch_tree_slots = k_max_batch_tree_nodes - k_min_batch_tree_nodes + 1;
+    static constexpr double k_batch_breakeven_margin = 1.02;
+    static constexpr int k_batch_breakeven_streak = 4;
+    static constexpr int k_batch_breakeven_cooldown = 32;
 
     explicit DraftPolicy(bool has_offloaded_experts = false) noexcept;
 
@@ -113,6 +120,11 @@ class DraftPolicy {
     void observe_cost(int rows, double round_ms) noexcept;
     void observe_chances(std::span<const float> step_probs, int accepted_drafts) noexcept;
     void observe_batch_tree_accept(int tree_nodes, double mean_accepted_drafts_per_slot) noexcept;
+    void observe_batch_spec_round(int active_slots, int committed_tokens, double round_ms) noexcept;
+    void observe_batch_plain_round(int active_slots, double round_ms) noexcept;
+    bool is_batch_spec_paused() const noexcept { return batch_plain_cooldown_rounds_ > 0; }
+    int batch_plain_cooldown_rounds() const noexcept { return batch_plain_cooldown_rounds_; }
+    int batch_low_breakeven_streak() const noexcept { return batch_low_breakeven_streak_; }
     void observe_spill_miss_rate(float miss_frac_ema) noexcept;
     float spill_miss_rate() const noexcept { return spill_miss_rate_; }
 
@@ -136,6 +148,8 @@ class DraftPolicy {
     std::array<double, k_chance_bins> chance_trials_{};
     std::array<double, k_batch_tree_slots> tree_accept_ema_{};
     std::array<double, k_batch_tree_slots> tree_accept_samples_{};
+    int batch_low_breakeven_streak_ = 0;
+    int batch_plain_cooldown_rounds_ = 0;
 };
 static_assert(std::is_trivially_copyable_v<DraftPolicy>);
 static_assert(!std::is_polymorphic_v<DraftPolicy>);
@@ -282,5 +296,79 @@ class BatchSpecGate {
 };
 static_assert(std::is_trivially_copyable_v<BatchSpecGate>);
 static_assert(!std::is_polymorphic_v<BatchSpecGate>);
+
+class MleDepthController {
+  public:
+    void reset() noexcept {
+        acc_num_ema_ = 0.0;
+        acc_den_ema_ = 0.0;
+        rounds_ = 0;
+        bypass_rounds_ = 0;
+    }
+
+    void observe(int proposed_kd, int accepted_drafts) noexcept {
+        if (proposed_kd <= 0) return;
+        const int acc = std::clamp(accepted_drafts, 0, proposed_kd);
+        acc_num_ema_ = 0.85 * acc_num_ema_ + static_cast<double>(acc);
+        acc_den_ema_ = 0.85 * acc_den_ema_ + static_cast<double>(std::min(acc + 1, proposed_kd));
+        ++rounds_;
+    }
+
+    double p_hat() const noexcept {
+        if (acc_den_ema_ <= 1e-6) return 0.55;
+        return std::clamp(acc_num_ema_ / acc_den_ema_, 0.0, 1.0);
+    }
+
+    void set_initial_depth(int depth) noexcept {
+        initial_depth_ = std::clamp(depth, 1, 3);
+    }
+
+    int choose_depth(int base_max_kd, int active_slots, int64_t ctx_tokens,
+                     bool explicit_override) noexcept {
+        if (base_max_kd <= 0) return 0;
+        if (explicit_override) return base_max_kd;
+        if (ctx_tokens >= 262144) return 0;
+        if (rounds_ < 2) {
+            const int cold = active_slots <= 1 ? initial_depth_ : 1;
+            return std::min(base_max_kd, cold);
+        }
+        const double p = p_hat();
+        int want = 0;
+        if (active_slots <= 1) {
+            if (p >= 0.72) want = 3;
+            else if (p >= 0.48) want = 2;
+            else if (p >= 0.26) want = 1;
+            else want = 0;
+        } else if (active_slots <= 4) {
+            if (p >= 0.78) want = 3;
+            else if (p >= 0.54) want = 2;
+            else if (p >= 0.30) want = 1;
+            else want = 0;
+        } else {
+            if (p >= 0.82) want = 2;
+            else if (p >= 0.26) want = 1;
+            else want = 0;
+        }
+        if (want == 0) {
+            ++bypass_rounds_;
+            if ((bypass_rounds_ & 7) == 0) return std::min(base_max_kd, 1);
+            return 0;
+        }
+        bypass_rounds_ = 0;
+        return std::min(base_max_kd, want);
+    }
+
+    int rounds() const noexcept { return rounds_; }
+    int bypass_rounds() const noexcept { return bypass_rounds_; }
+
+  private:
+    double acc_num_ema_ = 0.0;
+    double acc_den_ema_ = 0.0;
+    int rounds_ = 0;
+    int bypass_rounds_ = 0;
+    int initial_depth_ = 2;
+};
+static_assert(std::is_trivially_copyable_v<MleDepthController>);
+static_assert(!std::is_polymorphic_v<MleDepthController>);
 
 }  // namespace seppia::draft
