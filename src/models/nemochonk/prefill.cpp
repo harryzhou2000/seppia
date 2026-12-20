@@ -130,6 +130,19 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     Stream s = stream_.get();
     cuda::L2PersistSuspendGuard l2_suspend(s);
     flush_pending_gdp_if_needed(s);
+
+    std::vector<EncodedVisionImage> enc_imgs;
+    if (!req.images.empty()) {
+        SEPPIA_CHECK(vision_ != nullptr,
+                     "nemochonk::prefill: image supplied but vision encoder is not loaded");
+        enc_imgs.reserve(req.images.size());
+        for (const PromptImage& img : req.images) {
+            SEPPIA_CHECK(img.rgb != nullptr && !img.rgb->empty(),
+                         "nemochonk::prefill: empty image payload");
+            enc_imgs.push_back(vision_->encode(img.rgb->data(), img.height_px, img.width_px));
+        }
+    }
+
     ensure_mapped_ctx(req.start_pos + n_tok, s);
 
     SpillMoe::PrefillGuard spill_guard;
@@ -194,16 +207,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         ensure_prefill_taps_cap(std::min(n_tok, chunk_cap));
     }
 
-    std::vector<EncodedVisionImage> enc_imgs;
     if (!req.images.empty()) {
-        SEPPIA_CHECK(vision_ != nullptr,
-                     "nemochonk::prefill: image supplied but vision encoder is not loaded");
-        enc_imgs.reserve(req.images.size());
-        for (const PromptImage& img : req.images) {
-            SEPPIA_CHECK(img.rgb != nullptr && !img.rgb->empty(),
-                         "nemochonk::prefill: empty image payload");
-            enc_imgs.push_back(vision_->encode(img.rgb->data(), img.height_px, img.width_px));
-        }
         state_->host_special_ids_pinned[0] = weights_->arch.vision.image_break_id;
         state_->host_special_ids_pinned[1] = weights_->arch.vision.image_end_id;
         CUDA_CHECK(cudaMemcpyAsync(state_->vision_special_tok_dev, state_->host_special_ids_pinned,

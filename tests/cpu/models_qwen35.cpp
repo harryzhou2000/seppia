@@ -162,6 +162,30 @@ void test_hf_config_probe() {
     const gpu::ModelFootprint fp = models::probe_footprint(det, fp_in);
     SEPPIA_TEST_EQ(fp.default_kv_format, kv::Format::int8);
     SEPPIA_TEST_CHECK(fp.prefer_default_kv_format);
+
+    fp_in.facts.cc_major = 8;
+    fp_in.facts.cc_minor = 6;
+    fp_in.facts.has_fp8 = false;
+    const gpu::ModelFootprint fp_sm86 = models::probe_footprint(det, fp_in);
+    SEPPIA_TEST_EQ(fp_sm86.default_kv_format, kv::Format::int8);
+    SEPPIA_TEST_EQ(fp_sm86.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
+                   kv::Format::int8);
+
+    fp_in.facts.cc_major = 8;
+    fp_in.facts.cc_minor = 9;
+    fp_in.facts.has_fp8 = true;
+    const gpu::ModelFootprint fp_sm89 = models::probe_footprint(det, fp_in);
+    SEPPIA_TEST_EQ(fp_sm89.default_kv_format, kv::Format::fp8);
+    SEPPIA_TEST_EQ(fp_sm89.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
+                   kv::Format::fp8);
+
+    fp_in.facts.cc_major = 12;
+    fp_in.facts.cc_minor = 0;
+    fp_in.facts.has_fp8 = true;
+    const gpu::ModelFootprint fp_sm120 = models::probe_footprint(det, fp_in);
+    SEPPIA_TEST_EQ(fp_sm120.default_kv_format, kv::Format::fp8);
+    SEPPIA_TEST_EQ(fp_sm120.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
+                   kv::Format::fp8);
     SEPPIA_TEST_CHECK(fp.has_slot_checkpoints);
     SEPPIA_TEST_CHECK(fp.bytes_per_checkpoint >= q35::gdn_state_bytes(det.config));
     SEPPIA_TEST_CHECK(fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)].bytes_per_page > 0);

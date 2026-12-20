@@ -1019,6 +1019,91 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
     }
 }
 
+void test_gguf_vision_probe_and_mmproj_metadata() {
+    test::TempDir tmp("nc_gguf_vision_probe");
+    const std::filesystem::path quant_dir = tmp.child("UD-Q4_K_XL");
+    std::filesystem::create_directories(quant_dir);
+    const std::filesystem::path model_gguf = quant_dir / "nemochonk-mini.gguf";
+    const std::filesystem::path mmproj_gguf = tmp.child("mmproj-BF16.gguf");
+
+    {
+        test::GgufWriter w;
+        w.header(1, 6);
+        w.kv_str("general.architecture", "nemochonk");
+        w.kv_u32("nemochonk.embedding_length", 3072);
+        w.kv_u32("nemochonk.block_count", 40);
+        w.kv_u32("nemochonk.attention.head_count", 16);
+        w.kv_u32("nemochonk.attention.head_count_kv", 1);
+        w.kv_str("nemochonk.hybrid_layer_pattern", nc::k_nano_pattern);
+        const std::vector<float> dummy(4, 1.0f);
+        w.add_f32_tensor("output_norm.weight", {4}, dummy);
+        w.emit_tensors(32);
+        w.write_to(model_gguf);
+    }
+
+    {
+        const nc::ArchConfig arch_no_mmproj = nc::load_arch_config(model_gguf);
+        SEPPIA_TEST_CHECK(arch_no_mmproj.has_vision);
+        SEPPIA_TEST_CHECK(arch_no_mmproj.base.has_vision);
+        SEPPIA_TEST_EQ(arch_no_mmproj.vision.num_layers, nc::k_vision_layers);
+        SEPPIA_TEST_EQ(arch_no_mmproj.vision.hidden, nc::k_vision_hidden);
+        SEPPIA_TEST_EQ(arch_no_mmproj.vision.patch_size, nc::k_vision_patch_size);
+    }
+
+    {
+        test::GgufWriter w;
+        w.header(1, 10);
+        w.kv_str("general.architecture", "clip");
+        w.kv_bool("clip.has_vision_encoder", true);
+        w.kv_u32("clip.vision.block_count", 24);
+        w.kv_u32("clip.vision.embedding_length", 1024);
+        w.kv_u32("clip.vision.attention.head_count", 16);
+        w.kv_u32("clip.vision.feed_forward_length", 4096);
+        w.kv_u32("clip.vision.patch_size", 14);
+        w.kv_u32("clip.vision.spatial_merge_size", 2);
+        w.kv_u32("clip.vision.image_size", 1008);
+        w.kv_f32("clip.rope.freq_base", 10000.0f);
+        const std::vector<float> dummy(4, 1.0f);
+        w.add_f32_tensor("mm.1.weight", {4}, dummy);
+        w.emit_tensors(32);
+        w.write_to(mmproj_gguf);
+    }
+
+    const nc::ArchConfig arch_with_parent_mmproj = nc::load_arch_config(model_gguf);
+    SEPPIA_TEST_CHECK(arch_with_parent_mmproj.has_vision);
+    SEPPIA_TEST_CHECK(arch_with_parent_mmproj.base.has_vision);
+    SEPPIA_TEST_EQ(arch_with_parent_mmproj.vision.num_layers, 24);
+    SEPPIA_TEST_EQ(arch_with_parent_mmproj.vision.hidden, 1024);
+    SEPPIA_TEST_EQ(arch_with_parent_mmproj.vision.heads, 16);
+    SEPPIA_TEST_EQ(arch_with_parent_mmproj.vision.head_dim, 64);
+    SEPPIA_TEST_EQ(arch_with_parent_mmproj.vision.ffn_hidden, 4096);
+    SEPPIA_TEST_EQ(arch_with_parent_mmproj.vision.max_image_size, 1008);
+
+    {
+        struct RestoreCwd {
+            std::filesystem::path prev;
+            ~RestoreCwd() {
+                std::error_code ec;
+                std::filesystem::current_path(prev, ec);
+            }
+        } guard{std::filesystem::current_path()};
+        std::filesystem::current_path(quant_dir);
+        const auto rel_found = nc::find_mmproj_gguf(std::filesystem::path("nemochonk-mini.gguf"));
+        SEPPIA_TEST_CHECK(rel_found.has_value());
+        SEPPIA_TEST_EQ(std::filesystem::weakly_canonical(*rel_found),
+                       std::filesystem::weakly_canonical(mmproj_gguf));
+    }
+
+    {
+        nc::VisionConfig bad = arch_with_parent_mmproj.vision;
+        bad.num_layers = 0;
+        SEPPIA_TEST_THROWS(nc::validate_vision_config(bad), std::invalid_argument);
+        bad = arch_with_parent_mmproj.vision;
+        bad.heads = 3;
+        SEPPIA_TEST_THROWS(nc::validate_vision_config(bad), std::invalid_argument);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1034,5 +1119,6 @@ int main() {
     test_external_drafter_probe_excludes_embed_and_head();
     test_repacked_mxfp4_cache_probe_before_space_check();
     test_sparse_safetensors_footprint_and_mtp_qscale();
+    test_gguf_vision_probe_and_mmproj_metadata();
     return 0;
 }

@@ -115,7 +115,7 @@ class Bundle {
 
   private:
     void add_source(const std::filesystem::path& source_path, bool is_primary, bool external,
-                    bool allow_override);
+                    bool allow_override, bool allow_partial_trailing = false);
     void register_gguf(std::unique_ptr<gguf::File> gf, bool external, bool allow_override,
                        std::vector<std::string_view>& source_seen);
     void register_safetensors(std::unique_ptr<safetensors::Bundle> sb, bool external,

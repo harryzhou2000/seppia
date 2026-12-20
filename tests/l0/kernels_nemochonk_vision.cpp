@@ -1,8 +1,10 @@
 #include "core/convert.h"
 #include "core/memory.h"
+#include "gguf_writer.h"
 #include "l0_common.h"
 #include "models/nemochonk/arch.h"
 #include "models/nemochonk/kernels.h"
+#include "models/nemochonk/vision.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -158,6 +160,152 @@ void test_pixtral_vision_kernels(bool fast_mode, Stream stream) {
     SEPPIA_TEST_NEAR(seppia::bf16_to_f32(got_h[9 * hidden]), -1.0f, 1e-5f);
 }
 
+void test_pixtral_vision_encoder_gguf_mmproj(const gpu::Facts& facts, Stream stream) {
+    test::TempDir tmp("nc_vision_gguf_l0");
+    const std::filesystem::path quant_dir = tmp.child("UD-Q4_K_XL");
+    std::filesystem::create_directories(quant_dir);
+    const std::filesystem::path dummy_model = quant_dir / "model-00001-of-00002.gguf";
+    const std::filesystem::path mmproj_path = tmp.child("mmproj-BF16.gguf");
+
+    {
+        test::GgufWriter w;
+        w.header(1, 1);
+        w.kv_str("general.architecture", "nemochonk");
+        const std::vector<float> dummy(4, 1.0f);
+        w.add_f32_tensor("output_norm.weight", {4}, dummy);
+        w.emit_tensors(32);
+        w.write_to(dummy_model);
+    }
+
+    nc::VisionConfig vcfg{};
+    vcfg.num_layers = 1;
+    vcfg.hidden = 32;
+    vcfg.heads = 2;
+    vcfg.head_dim = 16;
+    vcfg.ffn_hidden = 64;
+    vcfg.patch_size = 14;
+    vcfg.spatial_merge = 2;
+    vcfg.max_image_size = 112;
+    const int llm_hidden = 64;
+    const int patch_in = 3 * vcfg.patch_size * vcfg.patch_size;
+    const int merge_in = vcfg.spatial_merge * vcfg.spatial_merge * vcfg.hidden;
+
+    {
+        test::GgufWriter w;
+        w.header(15, 10);
+        w.kv_str("general.architecture", "clip");
+        w.kv_bool("clip.has_vision_encoder", true);
+        w.kv_u32("clip.vision.block_count", static_cast<uint32_t>(vcfg.num_layers));
+        w.kv_u32("clip.vision.embedding_length", static_cast<uint32_t>(vcfg.hidden));
+        w.kv_u32("clip.vision.attention.head_count", static_cast<uint32_t>(vcfg.heads));
+        w.kv_u32("clip.vision.feed_forward_length", static_cast<uint32_t>(vcfg.ffn_hidden));
+        w.kv_u32("clip.vision.patch_size", static_cast<uint32_t>(vcfg.patch_size));
+        w.kv_u32("clip.vision.spatial_merge_size", static_cast<uint32_t>(vcfg.spatial_merge));
+        w.kv_u32("clip.vision.image_size", static_cast<uint32_t>(vcfg.max_image_size));
+        w.kv_f32("clip.rope.freq_base", vcfg.rope_theta);
+
+        uint64_t seed = 429;
+        w.add_det_bf16_tensor("v.patch_embd.weight",
+                              {static_cast<uint64_t>(patch_in), static_cast<uint64_t>(vcfg.hidden)},
+                              seed, 0.15f);
+        w.add_f32_tensor("v.pre_ln.weight", {static_cast<uint64_t>(vcfg.hidden)},
+                         std::vector<float>(static_cast<std::size_t>(vcfg.hidden), 1.0f));
+        w.add_f32_tensor("v.blk.0.ln1.weight", {static_cast<uint64_t>(vcfg.hidden)},
+                         std::vector<float>(static_cast<std::size_t>(vcfg.hidden), 1.0f));
+        w.add_f32_tensor("v.blk.0.ln2.weight", {static_cast<uint64_t>(vcfg.hidden)},
+                         std::vector<float>(static_cast<std::size_t>(vcfg.hidden), 1.0f));
+        w.add_det_bf16_tensor("v.blk.0.attn_q.weight",
+                              {static_cast<uint64_t>(vcfg.hidden), static_cast<uint64_t>(vcfg.hidden)},
+                              seed, 0.15f);
+        w.add_det_bf16_tensor("v.blk.0.attn_k.weight",
+                              {static_cast<uint64_t>(vcfg.hidden), static_cast<uint64_t>(vcfg.hidden)},
+                              seed, 0.15f);
+        w.add_det_bf16_tensor("v.blk.0.attn_v.weight",
+                              {static_cast<uint64_t>(vcfg.hidden), static_cast<uint64_t>(vcfg.hidden)},
+                              seed, 0.15f);
+        w.add_det_bf16_tensor("v.blk.0.attn_out.weight",
+                              {static_cast<uint64_t>(vcfg.hidden), static_cast<uint64_t>(vcfg.hidden)},
+                              seed, 0.15f);
+        w.add_det_bf16_tensor("v.blk.0.ffn_gate.weight",
+                              {static_cast<uint64_t>(vcfg.hidden), static_cast<uint64_t>(vcfg.ffn_hidden)},
+                              seed, 0.15f);
+        w.add_det_bf16_tensor("v.blk.0.ffn_up.weight",
+                              {static_cast<uint64_t>(vcfg.hidden), static_cast<uint64_t>(vcfg.ffn_hidden)},
+                              seed, 0.15f);
+        w.add_det_bf16_tensor("v.blk.0.ffn_down.weight",
+                              {static_cast<uint64_t>(vcfg.ffn_hidden), static_cast<uint64_t>(vcfg.hidden)},
+                              seed, 0.15f);
+        w.add_f32_tensor("mm.input_norm.weight", {static_cast<uint64_t>(vcfg.hidden)},
+                         std::vector<float>(static_cast<std::size_t>(vcfg.hidden), 2.0f));
+        w.add_det_bf16_tensor("mm.patch_merger.weight",
+                              {static_cast<uint64_t>(merge_in), static_cast<uint64_t>(vcfg.hidden)},
+                              seed, 0.15f);
+        w.add_det_bf16_tensor("mm.1.weight",
+                              {static_cast<uint64_t>(vcfg.hidden), static_cast<uint64_t>(llm_hidden)},
+                              seed, 0.25f);
+        w.add_det_bf16_tensor("mm.2.weight",
+                              {static_cast<uint64_t>(llm_hidden), static_cast<uint64_t>(llm_hidden)},
+                              seed, 0.25f);
+        w.emit_tensors(32);
+        w.write_to(mmproj_path);
+    }
+
+    const auto found = nc::find_vision_weights(dummy_model);
+    SEPPIA_TEST_CHECK(found.has_value());
+    SEPPIA_TEST_EQ(*found, mmproj_path);
+
+    gpu::Paths paths{};
+    nc::VisionEncoder enc(*found, nc::VisionConfig{}, llm_hidden, facts, paths, stream, false);
+    SEPPIA_TEST_EQ(enc.config().num_layers, vcfg.num_layers);
+    SEPPIA_TEST_EQ(enc.config().hidden, vcfg.hidden);
+
+    nc::VisionEncoder enc_res(*found, nc::VisionConfig{}, llm_hidden, facts, paths, stream, true);
+    SEPPIA_TEST_CHECK(enc_res.is_resident());
+    const std::size_t scratch_res_112 = enc_res.measure_encode_scratch_bytes(112, 112);
+    const std::size_t naive_112_no_stage =
+        models::vision_host::k_blas_ws_bytes + (112u * 112u * 3u * sizeof(float)) +
+        (6u * 64u * static_cast<std::size_t>(vcfg.hidden) * sizeof(uint16_t)) +
+        (2u * 64u * static_cast<std::size_t>(vcfg.ffn_hidden) * sizeof(uint16_t)) +
+        (16u * static_cast<std::size_t>(merge_in + vcfg.hidden + llm_hidden) * sizeof(uint16_t));
+    SEPPIA_TEST_CHECK(scratch_res_112 > models::vision_host::k_blas_ws_bytes);
+    SEPPIA_TEST_CHECK(scratch_res_112 < naive_112_no_stage);
+
+    {
+        const std::filesystem::path bad_mmproj = tmp.child("bad_mmproj.gguf");
+        test::GgufWriter bw;
+        bw.header(1, 3);
+        bw.kv_str("general.architecture", "clip");
+        bw.kv_u32("clip.vision.block_count", 0);
+        bw.kv_u32("clip.vision.embedding_length", 32);
+        const std::vector<float> dummy(4, 1.0f);
+        bw.add_f32_tensor("mm.1.weight", {4}, dummy);
+        bw.emit_tensors(32);
+        bw.write_to(bad_mmproj);
+        SEPPIA_TEST_THROWS(
+            (void)nc::VisionEncoder(bad_mmproj, nc::VisionConfig{}, llm_hidden, facts, paths,
+                                    stream, false),
+            std::invalid_argument);
+    }
+
+    std::vector<uint8_t> rgb(56u * 56u * 3u);
+    for (std::size_t i = 0; i < rgb.size(); ++i) {
+        rgb[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+    }
+    const nc::EncodedVisionImage out = enc.encode(rgb.data(), 56, 56);
+    SEPPIA_TEST_EQ(out.merged_h, 2);
+    SEPPIA_TEST_EQ(out.merged_w, 2);
+    SEPPIA_TEST_EQ(out.total_tokens, 6);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+    const auto emb = download<uint16_t>(out.patch_embeddings, 4u * llm_hidden);
+    double l2 = 0.0;
+    for (uint16_t u : emb) {
+        const float f = seppia::bf16_to_f32(u);
+        SEPPIA_TEST_CHECK(std::isfinite(f));
+        l2 += static_cast<double>(f) * static_cast<double>(f);
+    }
+    SEPPIA_TEST_CHECK(l2 > 1e-4);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -169,5 +317,6 @@ int main(int argc, char** argv) {
     return seppia::test::run("kernels_nemochonk_vision", [&] {
         GpuContext gpu;
         test_pixtral_vision_kernels(fast_mode, gpu.stream.get());
+        test_pixtral_vision_encoder_gguf_mmproj(gpu.facts, gpu.stream.get());
     });
 }

@@ -219,6 +219,95 @@ void test_split_gguf_and_hf_symlinks() {
     SEPPIA_TEST_THROWS((void)checkpoint::Bundle(s1), std::runtime_error);
 }
 
+void test_split_gguf_metadata_and_override() {
+    test::TempDir tmp("seppia_split_gguf_meta");
+
+    {
+        const fs::path d = tmp.child("true_split_missing");
+        fs::create_directories(d);
+        const fs::path s1 = d / "model-00001-of-00002.gguf";
+        write_bytes(s1, build_gguf_shard_bytes("t1", {1.0f, 2.0f}, true, 0, 2, 2));
+        SEPPIA_TEST_THROWS((void)checkpoint::Bundle(s1), std::runtime_error);
+    }
+
+    {
+        const fs::path d = tmp.child("single_no_split_meta");
+        fs::create_directories(d);
+        const fs::path s1 = d / "single-00001-of-00002.gguf";
+        write_bytes(s1, build_gguf_shard_bytes("t1", {1.5f, 2.5f}, true));
+        const checkpoint::Bundle b(s1);
+        SEPPIA_TEST_EQ(b.size(), std::size_t{1});
+        SEPPIA_TEST_NEAR(b.read_f32("t1")[1], 2.5f, 1e-6);
+        SEPPIA_TEST_CHECK(qcache::fingerprint(s1) != 0ULL);
+    }
+
+    {
+        const fs::path d = tmp.child("single_split_count_1");
+        fs::create_directories(d);
+        const fs::path s1 = d / "single1-00001-of-00002.gguf";
+        write_bytes(s1, build_gguf_shard_bytes("t1", {3.5f, 4.5f}, true, 0, 1, 1));
+        const checkpoint::Bundle b(s1);
+        SEPPIA_TEST_EQ(b.size(), std::size_t{1});
+        SEPPIA_TEST_NEAR(b.read_f32("t1")[0], 3.5f, 1e-6);
+    }
+
+    {
+        const fs::path d = tmp.child("single_named_shard2");
+        fs::create_directories(d);
+        const fs::path s2 = d / "standalone-00002-of-00002.gguf";
+        write_bytes(s2, build_gguf_shard_bytes("t_only", {7.0f, 8.0f}, true));
+        SEPPIA_TEST_EQ(checkpoint::resolve_model_path(s2), s2);
+        const checkpoint::Bundle b(s2);
+        SEPPIA_TEST_EQ(b.size(), std::size_t{1});
+        SEPPIA_TEST_NEAR(b.read_f32("t_only")[1], 8.0f, 1e-6);
+    }
+
+    {
+        const fs::path d = tmp.child("split_with_ple_override");
+        fs::create_directories(d);
+        const fs::path s1 = d / "qwen4-00001-of-00002.gguf";
+        const fs::path ple = d / "ple-q5_1.gguf";
+        write_bytes(s1, build_gguf_shard_bytes("blk.0.attn_q.weight", {1.0f, 2.0f}, true, 0, 2, 2));
+        write_bytes(ple, build_gguf_shard_bytes("per_layer_token_embd.weight", {9.0f, 10.0f}, false));
+        const std::array<fs::path, 1> extras = {ple};
+        SEPPIA_TEST_THROWS((void)checkpoint::Bundle(s1, extras, {.allow_override = false}),
+                           std::runtime_error);
+        const checkpoint::Bundle b(s1, extras, {.allow_override = true});
+        SEPPIA_TEST_EQ(b.size(), std::size_t{2});
+        SEPPIA_TEST_NEAR(b.read_f32("blk.0.attn_q.weight")[0], 1.0f, 1e-6);
+        SEPPIA_TEST_NEAR(b.read_f32("per_layer_token_embd.weight")[1], 10.0f, 1e-6);
+    }
+
+    {
+        const fs::path d = tmp.child("three_shard_partial_override");
+        fs::create_directories(d);
+        const fs::path s1 = d / "tri-00001-of-00003.gguf";
+        const fs::path s2 = d / "tri-00002-of-00003.gguf";
+        const fs::path s3 = d / "tri-00003-of-00003.gguf";
+        const fs::path ple = d / "ple.gguf";
+        write_bytes(s1, build_gguf_shard_bytes("t1", {1.0f}, true, 0, 3, 3));
+        write_bytes(s2, build_gguf_shard_bytes("t2", {2.0f}, false, 1, 3, std::nullopt));
+        write_bytes(ple, build_gguf_shard_bytes("t_ple", {3.0f}, false));
+        const std::array<fs::path, 1> extras = {ple};
+
+        {
+            const checkpoint::Bundle b(s1, extras, {.allow_override = true});
+            SEPPIA_TEST_EQ(b.size(), std::size_t{3});
+            SEPPIA_TEST_NEAR(b.read_f32("t2")[0], 2.0f, 1e-6);
+            SEPPIA_TEST_NEAR(b.read_f32("t_ple")[0], 3.0f, 1e-6);
+        }
+
+        write_bytes(s2, build_gguf_shard_bytes("t2", {2.0f}, false, 1, 4, std::nullopt));
+        SEPPIA_TEST_THROWS((void)checkpoint::Bundle(s1, extras, {.allow_override = true}),
+                           std::runtime_error);
+
+        fs::remove(s2);
+        write_bytes(s3, build_gguf_shard_bytes("t3", {4.0f}, false, 2, 3, std::nullopt));
+        SEPPIA_TEST_THROWS((void)checkpoint::Bundle(s1, extras, {.allow_override = true}),
+                           std::runtime_error);
+    }
+}
+
 void test_safetensors_discovery_and_security() {
     test::TempDir tmp("seppia_st_discover");
 
@@ -490,6 +579,7 @@ void test_fd_vma_headroom_matrix() {
 int main() {
     return seppia::test::run("core_checkpoint_multipart", [] {
         test_split_gguf_and_hf_symlinks();
+        test_split_gguf_metadata_and_override();
         test_safetensors_discovery_and_security();
         test_heterogeneous_overlays_and_pack_metadata();
         test_fd_vma_headroom_matrix();

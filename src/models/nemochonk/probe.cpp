@@ -1,6 +1,8 @@
 #include "models/nemochonk/probe.h"
 
 #include "core/checkpoint.h"
+#include "core/os.h"
+#include "core/parse.h"
 #include "models/common/exl3_host.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
@@ -76,6 +78,37 @@ MtpNormStrategy parse_mtp_norm_strategy(std::string_view s) {
     if (s == "megatron") return MtpNormStrategy::megatron;
     if (s == "eagle") return MtpNormStrategy::eagle;
     throw std::invalid_argument("nemochonk: invalid mtp.norm_strategy '" + std::string(s) + "'");
+}
+
+std::optional<std::filesystem::path> scan_dir_for_mmproj(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (dir.empty() || !fs::is_directory(dir, ec) || ec) return std::nullopt;
+    std::vector<fs::path> matches;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code f_ec;
+        if (!it->is_regular_file(f_ec) || f_ec) continue;
+        const std::string name = parse::ascii_lower(os::path_utf8(it->path().filename()));
+        if (name.find("mmproj") != std::string::npos && name.ends_with(".gguf")) {
+            matches.push_back(it->path());
+        }
+    }
+    auto rank = [](const fs::path& p) {
+        const std::string low = parse::ascii_lower(os::path_utf8(p.filename()));
+        if (low.find("bf16") != std::string::npos) return 0;
+        if (low.find("f16") != std::string::npos) return 1;
+        if (low.find("f32") != std::string::npos) return 2;
+        return 3;
+    };
+    std::sort(matches.begin(), matches.end(), [&](const auto& a, const auto& b) {
+        const int ra = rank(a);
+        const int rb = rank(b);
+        return ra != rb ? (ra < rb) : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
+    });
+    for (const auto& cand : matches) {
+        if (has_vision_weights(cand)) return cand;
+    }
+    return std::nullopt;
 }
 
 bool bundle_has_mtp(const std::filesystem::path& path, int trunk_blocks) noexcept {
@@ -170,8 +203,13 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         probe_profile.precision.dense = weights::DenseFormat::bf16;
     }
 
+    std::optional<std::filesystem::path> eff_vision_path = in.vision_path;
+    if ((!eff_vision_path.has_value() || eff_vision_path->empty()) && !in.model_path.empty()) {
+        eff_vision_path = find_mmproj_gguf(in.model_path);
+    }
+
     gpu::ModelFootprint fp =
-        probe_standard_footprint(in.model_path, cfg, probe_profile, in.loras, in.vision_path,
+        probe_standard_footprint(in.model_path, cfg, probe_profile, in.loras, eff_vision_path,
                                  in.ple_path, in.drafter_path, in.has_drafter);
     fp.supports_nvme_experts = false;
 
@@ -616,18 +654,86 @@ ArchConfig parse_arch_gguf(const gguf::File& file, std::string_view pfx) {
             file.find(gguf_block_key(mtp_bid, "ffn_pre_exp_norm.weight")) != nullptr;
     }
 
-    arch.has_vision = false;
-    cfg.has_vision = false;
+    arch.has_vision = true;
+    cfg.has_vision = true;
+    parse_vision_gguf_metadata(file, arch.vision);
 
     validate_arch_config(arch);
     return arch;
 }
 
+void parse_vision_gguf_metadata(const gguf::File& file, VisionConfig& vision) noexcept {
+    vision.num_layers = gguf_int(file, "clip.vision.", "block_count", vision.num_layers);
+    vision.hidden = gguf_int(file, "clip.vision.", "embedding_length", vision.hidden);
+    vision.heads = gguf_int(file, "clip.vision.", "attention.head_count", vision.heads);
+    vision.head_dim = vision.hidden / std::max(1, vision.heads);
+    vision.ffn_hidden = gguf_int(file, "clip.vision.", "feed_forward_length", vision.ffn_hidden);
+    vision.patch_size = gguf_int(file, "clip.vision.", "patch_size", vision.patch_size);
+    vision.spatial_merge =
+        gguf_int(file, "clip.vision.", "spatial_merge_size", vision.spatial_merge);
+    const int preproc_img = gguf_int(file, "clip.vision.", "preproc_image_size", 0);
+    vision.max_image_size = gguf_int(
+        file, "clip.vision.", "image_size", preproc_img > 0 ? preproc_img : vision.max_image_size);
+    vision.norm_eps =
+        gguf_float(file, "clip.vision.", "attention.layer_norm_epsilon", vision.norm_eps);
+    vision.rope_theta = gguf_float(file, "clip.", "rope.freq_base", vision.rope_theta);
+}
+
+bool has_vision_weights(const std::filesystem::path& path) {
+    if (path.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) return false;
+    try {
+        const checkpoint::Bundle bundle(path);
+        for (const std::string_view name : bundle.names()) {
+            if (is_vision_key(name)) return true;
+        }
+    } catch (...) {
+    }
+    return false;
+}
+
+std::optional<std::filesystem::path> find_mmproj_gguf(const std::filesystem::path& model_path) {
+    namespace fs = std::filesystem;
+    if (model_path.empty()) return std::nullopt;
+    fs::path resolved = model_path;
+    try {
+        resolved = checkpoint::resolve_model_path(model_path);
+    } catch (...) {
+    }
+    std::error_code ec;
+    fs::path dir = fs::is_directory(resolved, ec) ? resolved : resolved.parent_path();
+    if (dir.empty()) dir = fs::path(".");
+    const fs::path canon = fs::weakly_canonical(dir, ec);
+    if (!ec && !canon.empty()) {
+        dir = canon;
+    } else {
+        ec.clear();
+        const fs::path abs = fs::absolute(dir, ec);
+        if (!ec && !abs.empty()) dir = abs.lexically_normal();
+    }
+    if (auto found = scan_dir_for_mmproj(dir)) return found;
+    if (dir.has_parent_path() && dir.parent_path() != dir) {
+        if (auto found = scan_dir_for_mmproj(dir.parent_path())) return found;
+    }
+    return std::nullopt;
+}
+
 ArchConfig load_arch_config(const std::filesystem::path& model_path) {
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
     if (auto pg = checkpoint::open_primary_gguf(resolved)) {
-        const std::string arch(pg->kv_string("general.architecture").value_or("nemochonk"));
-        return parse_arch_gguf(*pg, arch + ".");
+        const std::string arch_name(pg->kv_string("general.architecture").value_or("nemochonk"));
+        ArchConfig arch = parse_arch_gguf(*pg, arch_name + ".");
+        if (const auto vpath = find_mmproj_gguf(resolved); vpath.has_value()) {
+            try {
+                if (auto vpg = checkpoint::open_primary_gguf(*vpath)) {
+                    parse_vision_gguf_metadata(*vpg, arch.vision);
+                    validate_arch_config(arch);
+                }
+            } catch (...) {
+            }
+        }
+        return arch;
     }
     if (const auto text = checkpoint::read_optional_meta_text(resolved, "params.json")) {
         const nlohmann::json j = nlohmann::json::parse(*text);

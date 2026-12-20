@@ -129,12 +129,19 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         fp.static_dense_bytes +=
             (dense_fmt == weights::DenseFormat::int4) ? (bf16_bytes * 3u / 4u) : (bf16_bytes / 2u);
     }
-    fp.default_kv_format = kv::Format::int8;
+    const bool has_fp8 =
+        in.facts.cc_major > 0
+            ? in.facts.has_fp8
+            : (in.profile.precision.kv == kv::Format::fp8 ||
+               in.profile.precision.dense == weights::DenseFormat::fp8 ||
+               in.profile.precision.dense == weights::DenseFormat::mxfp8);
+    const kv::Format default_kv = has_fp8 ? kv::Format::fp8 : kv::Format::int8;
+    fp.default_kv_format = default_kv;
     fp.prefer_default_kv_format = true;
     const std::size_t full_layers = static_cast<std::size_t>(num_full_layers(cfg));
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
-        fp.kv_fallback[i] = kv::Format::int8;
+        fp.kv_fallback[i] = default_kv;
         if (!is_supported_kv_format(fmt)) {
             fp.kv_by_format[i] = gpu::KvFormatFootprint{};
             continue;

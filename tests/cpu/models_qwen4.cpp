@@ -285,6 +285,41 @@ void test_memory_math_and_profiles() {
     const gpu::Profile p3090 = gpu::pick(f3090, gpu::Preset::auto_pick, {}, cfg);
     SEPPIA_TEST_CHECK(p3090.precision.dense == weights::DenseFormat::int8);
 
+    models::DetectedModel det_q4{};
+    det_q4.family = models::ArchFamily::qwen4;
+    det_q4.config = cfg;
+    models::FootprintProbeInput q4_fp_in{};
+    q4_fp_in.config = cfg;
+    q4_fp_in.facts = f3090;
+    q4_fp_in.profile = p3090;
+    const gpu::ModelFootprint fp_q4_sm86 = models::probe_footprint(det_q4, q4_fp_in);
+    SEPPIA_TEST_EQ(fp_q4_sm86.default_kv_format, kv::Format::int8);
+    SEPPIA_TEST_EQ(fp_q4_sm86.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
+                   kv::Format::int8);
+
+    gpu::Facts f5090 = f3090;
+    f5090.cc_major = 12;
+    f5090.cc_minor = 0;
+    f5090.sms = 170;
+    f5090.vram_bytes = std::size_t{32} << 30;
+    f5090.has_fp8 = true;
+    q4_fp_in.facts = f5090;
+    q4_fp_in.profile = gpu::pick(f5090, gpu::Preset::auto_pick, {}, cfg);
+    const gpu::ModelFootprint fp_q4_sm120 = models::probe_footprint(det_q4, q4_fp_in);
+    SEPPIA_TEST_EQ(fp_q4_sm120.default_kv_format, kv::Format::fp8);
+    SEPPIA_TEST_EQ(fp_q4_sm120.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
+                   kv::Format::fp8);
+
+    gpu::Facts f4090 = f3090;
+    f4090.cc_major = 8;
+    f4090.cc_minor = 9;
+    f4090.sms = 128;
+    f4090.has_fp8 = true;
+    q4_fp_in.facts = f4090;
+    q4_fp_in.profile = gpu::pick(f4090, gpu::Preset::auto_pick, {}, cfg);
+    const gpu::ModelFootprint fp_q4_sm89 = models::probe_footprint(det_q4, q4_fp_in);
+    SEPPIA_TEST_EQ(fp_q4_sm89.default_kv_format, kv::Format::fp8);
+
     const std::size_t q4_seal2_fixed = kv::fixed_bytes(kv::Format::seal2, cfg) + q4::qsa_index_bytes(0, cfg);
     const gpu::KvFormatFootprint q4_seal2{
         .page_tokens = 16,

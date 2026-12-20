@@ -11,6 +11,10 @@
 #include <filesystem>
 #include <optional>
 
+namespace seppia::nn {
+struct Ctx;
+}  // namespace seppia::nn
+
 namespace seppia::models::nemochonk {
 
 struct VisionLayerOffsets {
@@ -51,11 +55,16 @@ class VisionEncoder {
 
     EncodedVisionImage encode(const uint8_t* rgb, int height_px, int width_px);
 
+    std::size_t measure_encode_scratch_bytes(int height_px, int width_px) const;
+
     bool is_resident() const noexcept { return storage_.is_resident(); }
     const VisionConfig& config() const noexcept { return cfg_; }
     std::size_t host_bytes() const noexcept { return storage_.is_resident() ? 0 : total_bytes_; }
 
   private:
+    void run_encode_pass(nn::Ctx& c, int height_px, int width_px, const float* resized_rgb,
+                         std::size_t resized_elems, void* out_dev,
+                         vision_host::LayerStreamer* streamer) const;
     VisionConfig cfg_{};
     int llm_hidden_ = k_hidden;
     gpu::Facts facts_{};

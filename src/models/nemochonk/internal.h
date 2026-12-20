@@ -542,7 +542,7 @@ class NemochonkRuntime final : public ModelRuntime {
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override;
     bool has_vision() const noexcept override { return vision_ != nullptr; }
     image::GridSpec vision_grid() const noexcept override {
-        return vision_grid_spec(weights_->arch.vision);
+        return vision_grid_spec(vision_ != nullptr ? vision_->config() : weights_->arch.vision);
     }
     bool supports_sliced_vision() const noexcept override { return true; }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }

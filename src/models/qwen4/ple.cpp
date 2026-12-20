@@ -245,32 +245,9 @@ void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
 
 std::size_t storage_row_bytes(weights::Storage storage, int cols) {
     SEPPIA_CHECK(cols > 0, "ple: invalid row cols");
-    switch (storage) {
-        case weights::Storage::f32:
-        case weights::Storage::f16:
-        case weights::Storage::bf16:
-        case weights::Storage::fp8_e4m3:
-        case weights::Storage::u8:
-        case weights::Storage::i8:
-        case weights::Storage::q4_0:
-        case weights::Storage::q4_1:
-        case weights::Storage::q5_0:
-        case weights::Storage::q8_0:
-        case weights::Storage::iq4_nl:
-        case weights::Storage::mxfp4:
-        case weights::Storage::q2_k:
-        case weights::Storage::q3_k:
-        case weights::Storage::q4_k:
-        case weights::Storage::q5_k:
-        case weights::Storage::q6_k:
-        case weights::Storage::iq4_xs: {
-            const auto rb = weights::storage_bytes(storage, static_cast<std::size_t>(cols));
-            SEPPIA_CHECK(rb.has_value(), "ple: row cols incompatible with PLE table storage");
-            return *rb;
-        }
-        default:
-            throw std::runtime_error("ple: unsupported PLE table storage");
-    }
+    const auto rb = weights::storage_bytes(storage, static_cast<std::size_t>(cols));
+    SEPPIA_CHECK(rb.has_value(), "ple: row cols incompatible with PLE table storage");
+    return *rb;
 }
 
 PleIoMode select_ple_host_io_mode(std::size_t table_bytes) noexcept {
