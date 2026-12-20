@@ -36,6 +36,28 @@ struct Facts {
     constexpr int cc() const noexcept { return cc_major * 10 + cc_minor; }
 };
 
+constexpr bool has_sm120a_image(int cc) noexcept {
+#if defined(SEPPIA_HAS_SM120F)
+    return cc >= 120 && cc < 130;
+#elif defined(SEPPIA_HAS_SM120A)
+    return
+#if defined(SEPPIA_HAS_SM120A_ARCH)
+        (cc == 120) ||
+#endif
+#if defined(SEPPIA_HAS_SM121A_ARCH)
+        (cc == 121) ||
+#endif
+        false;
+#else
+    (void)cc;
+    return false;
+#endif
+}
+
+constexpr bool prefers_pinned_prefill_gemm(const Facts& facts) noexcept {
+    return facts.cc() == 89;
+}
+
 enum class AttnPath : uint8_t { atomic_reduce, cluster_reduce };
 enum class DenseM1Path : uint8_t { auto_pick, cuda_core, tensor_core };
 enum class DenseMmaPath : uint8_t { bf16_dequant, block_scaled_120a };

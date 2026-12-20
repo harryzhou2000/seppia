@@ -155,7 +155,7 @@ bool storage_packable_mtp_body(weights::Storage st) noexcept {
 std::optional<weights::Dense> pack_mtp_body_dense(const NemochonkRuntime& rt, cuda::Heap& dst_heap,
                                                   const weights::Dense& src, Stream stream) {
     if (!can_pack_mtp_dense_body(src)) return std::nullopt;
-    if (rt.facts().has_block_scaled_mma || rt.facts().cc_major >= 12) {
+    if (rt.facts().has_block_scaled_mma) {
         const std::size_t elems = static_cast<std::size_t>(src.rows) *
                                   static_cast<std::size_t>(src.cols);
         cuda::DeviceBuffer bf16_tmp;

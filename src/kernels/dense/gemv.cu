@@ -779,8 +779,7 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
 
 bool supports_native_wide_gemv(const weights::Dense& w, int rows) noexcept {
     return rows > k_max_decode_m && rows <= k_max_batch_decode_m &&
-           (w.format == weights::DenseFormat::bf16 || w.format == weights::DenseFormat::int8 ||
-            w.format == weights::DenseFormat::fp8) &&
+           (w.format == weights::DenseFormat::bf16 || w.format == weights::DenseFormat::int8) &&
            w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
            w.zeros == nullptr && w.group_elems == 0 && w.rows > 0 && w.cols > 0 &&
            (w.cols & 255) == 0 &&
@@ -806,10 +805,6 @@ void gemv_bf16_wide(const void* x_bf16, int m, int cols, const weights::Dense& w
                      supports_native_wide_gemv(w, std::max(m, k_max_decode_m + 1)),
                  "dense::gemv_bf16_wide: invalid arguments");
     validate_weight(w, cols, false);
-    if (w.format == weights::DenseFormat::fp8) {
-        fp8_a16_bf16(x_bf16, m, w, out_bf16, w.rows, Fp8A16Workspace{}, facts, paths, stream);
-        return;
-    }
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     dispatch_native_mma_wide<NativeMmaOp::gemv>(w, x_bf16, m, static_cast<uint16_t*>(out_bf16),

@@ -55,6 +55,11 @@ REGISTRY_FILE = "src/models/common/registry.cpp"
 MODEL_H_FILE = "src/models/common/model.h"
 GETENV_ALLOWED_PREFIXES = ("src/cli/", "src/engine/options.cpp", "src/core/os.", "src/core/os/")
 LT_ALLOWED_FILES = {"src/kernels/blas/blas.cpp"}
+RAW_SM_DISPATCH_ALLOWED_FILES = {
+    "src/gpu/device.cpp",
+    "src/gpu/profile.cpp",
+    "src/kernels/blas/blas.cpp",
+}
 RAW_HOST_PIN_ALLOWED_FILES = {"src/core/memory.cpp"}
 PERF_LOG_ALLOWED_FILES = {"src/core/perf.cpp"}
 MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
@@ -273,6 +278,33 @@ GRAPH_TELEMETRY_TOKENS = (
 PINNED_REF_HINT_RE = re.compile(r"\b(?:pinned|stage_\w*|in_host|out_host|host_buf|step_io)\b", re.IGNORECASE)
 SET_SLOT_PAGES_OVERRIDE_RE = re.compile(r"\bset_slot_pages\s*\([^)]*\)\s*override\b")
 COPY_KV_PAGES_OVERRIDE_RE = re.compile(r"\bcopy_kv_pages\s*\([^)]*\)\s*override\b")
+
+NEG_CAP_TERM_RE = re.compile(
+    r"!\s*(?:"
+    r"(?:[A-Za-z_]\w*(?:\s*\(\s*\))?\s*(?:\.|->)\s*)*(?:has_(?:fp8|block_scaled_mma|clusters|pdl)|block_scaled_mma)\b"
+    r"|(?:[A-Za-z_]\w*::)*supports_block_gemm_120a\s*\("
+    r"|(?:[A-Za-z_]\w*::)*wgemm_(?:nvfp4|mxfp4|mxfp4_w4a8|mxfp8_120a|fp8)_supported\s*\("
+    r")"
+)
+FAST_PATH_PRED_RE = re.compile(
+    r"\b(?:supports_\w+|wgemm_\w+_supported|can_(?:prefill|w8a8|native|gemv|prepare)\w*)\s*\("
+)
+EARLY_REJECT_BODY_RE = re.compile(
+    r"^\s*(?:\{\s*)?(?:return\s*(?:false|0|nullptr|std::nullopt|\{\s*\})?\s*;|continue\s*;|break\s*;|throw\b)"
+)
+BOOL_DECL_STMT_RE = re.compile(r"\b(?:const\s+)?bool\s+[A-Za-z_]\w*\s*=\s*([^;{}]+);")
+IF_KW_RE = re.compile(r"\bif\s*\(")
+RAW_SM_DISPATCH_RE = re.compile(
+    r"\b(?:[A-Za-z_]\w*(?:\s*\(\s*\))?\s*(?:\.|->)\s*)*(?:"
+    r"(?:cc(?:\s*\(\s*\))?|[A-Za-z_]\w*device_cc\s*\([^)]*\))\s*(?:==|!=)\s*(?:86|89|120|121)\b"
+    r"|(?:cc(?:\s*\(\s*\))?|[A-Za-z_]\w*device_cc\s*\([^)]*\))\s*(?:>=|>|<=|<)\s*(?:120|121)\b"
+    r"|cc_major\s*(?:>=|>|==|!=)\s*(?:12|13)\b"
+    r")"
+)
+TERNARY_BF16_SHORTCIRCUIT_RE = re.compile(
+    r"\breturn\b[^;{}]*\?[^;{}]*(?:\b(?:bf16|bf16_dequant)\b[^;{}]*:|:\s*[^;{}]*\b(?:bf16|bf16_dequant)\b)[^;{}]*;"
+)
+PP_IF_RE = re.compile(r"^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
 
 
 class Finding(NamedTuple):
@@ -1296,6 +1328,140 @@ def find_family_tree_hazards(
     return findings
 
 
+def _is_range_allowed(raw_lines: list[str], start_ln: int, end_ln: int) -> bool:
+    return any(is_allowed(raw_lines, ln - 1) for ln in range(start_ln, end_ln + 1))
+
+
+def _neg_cap_guards_fast_path(expr: str) -> bool:
+    if "&&" not in expr:
+        return False
+    neg_matches = list(NEG_CAP_TERM_RE.finditer(expr))
+    if not neg_matches:
+        return False
+    chars = list(expr)
+    for m in neg_matches:
+        end = m.end()
+        if end > 0 and expr[end - 1] == "(":
+            end = _skip_balanced(expr, end - 1, "(", ")")
+        for k in range(m.start(), min(end, len(chars))):
+            chars[k] = " "
+    return bool(FAST_PATH_PRED_RE.search("".join(chars)))
+
+
+def find_dispatch_monotonicity_hazards(
+    rel: str,
+    masked: str,
+    raw_lines: list[str],
+    device_ranges: list[tuple[int, int]] | None = None,
+) -> list[Finding]:
+    """Block GPU capability-inversion patterns: negated-capability dispatch, raw SM dispatch, and ternary BF16 short-circuits."""
+    norm_rel = rel.replace("\\", "/")
+    findings: list[Finding] = []
+    dev_spans = device_ranges or []
+
+    def in_device_body(line_no: int) -> bool:
+        return any(lo <= line_no <= hi for lo, hi in dev_spans)
+
+    in_dispatch_tree = norm_rel.startswith(("src/nn/", "src/kernels/", "src/models/"))
+    fname = PurePosixPath(norm_rel).name
+
+    if in_dispatch_tree and not fname.startswith("load") and fname != "probe.cpp":
+        for m in IF_KW_RE.finditer(masked):
+            open_p = m.end() - 1
+            close_p = _skip_balanced(masked, open_p, "(", ")")
+            cond = masked[open_p + 1 : max(open_p + 1, close_p - 1)]
+            if not _neg_cap_guards_fast_path(cond):
+                continue
+            if EARLY_REJECT_BODY_RE.match(masked[close_p:]):
+                continue
+            start_ln = masked.count("\n", 0, m.start()) + 1
+            end_ln = masked.count("\n", 0, close_p) + 1
+            if _is_range_allowed(raw_lines, start_ln, end_ln):
+                continue
+            findings.append(
+                Finding(
+                    rel,
+                    start_ln,
+                    "neg-capability-dispatch",
+                    "negated GPU capability guard gates a fast-path dispatch (causes capability inversion); "
+                    "order higher-capability fast paths first and fall through instead",
+                )
+            )
+        for m in BOOL_DECL_STMT_RE.finditer(masked):
+            expr = m.group(1)
+            if not _neg_cap_guards_fast_path(expr):
+                continue
+            start_ln = masked.count("\n", 0, m.start()) + 1
+            end_ln = masked.count("\n", 0, m.end()) + 1
+            if _is_range_allowed(raw_lines, start_ln, end_ln):
+                continue
+            findings.append(
+                Finding(
+                    rel,
+                    start_ln,
+                    "neg-capability-dispatch",
+                    "negated GPU capability guard gates a fast-path boolean (causes capability inversion); "
+                    "order higher-capability fast paths first and fall through instead",
+                )
+            )
+
+    if in_dispatch_tree and norm_rel not in RAW_SM_DISPATCH_ALLOWED_FILES:
+        mk_lines = masked.split("\n")
+        pp_stack: list[bool] = []
+        for idx, code in enumerate(mk_lines):
+            if pm := PP_IF_RE.match(code):
+                kw, rest = pm.group(1), pm.group(2)
+                if kw == "endif":
+                    if pp_stack:
+                        pp_stack.pop()
+                elif kw == "else":
+                    if pp_stack:
+                        pp_stack[-1] = False
+                elif kw == "elif":
+                    is_dev_pp = "__CUDA_ARCH__" in rest and "!defined(__CUDA_ARCH__)" not in rest.replace(" ", "")
+                    if pp_stack:
+                        pp_stack[-1] = is_dev_pp
+                elif kw == "ifndef":
+                    pp_stack.append(False)
+                else:
+                    is_dev_pp = "__CUDA_ARCH__" in rest and "!defined(__CUDA_ARCH__)" not in rest.replace(" ", "")
+                    pp_stack.append(is_dev_pp)
+                continue
+            if not code.strip() or any(pp_stack):
+                continue
+            ln = idx + 1
+            if in_device_body(ln) or is_allowed(raw_lines, idx):
+                continue
+            if sm_m := RAW_SM_DISPATCH_RE.search(code):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "raw-sm-dispatch",
+                        f"raw SM dispatch '{sm_m.group(0).strip()}' in host code; "
+                        "use typed gpu::Facts capability flags or gpu::has_sm120a_image()",
+                    )
+                )
+
+    if norm_rel.startswith("src/nn/"):
+        for m in TERNARY_BF16_SHORTCIRCUIT_RE.finditer(masked):
+            start_ln = masked.count("\n", 0, m.start()) + 1
+            end_ln = masked.count("\n", 0, m.end()) + 1
+            if _is_range_allowed(raw_lines, start_ln, end_ln):
+                continue
+            findings.append(
+                Finding(
+                    rel,
+                    start_ln,
+                    "ternary-bf16-shortcircuit",
+                    "ternary return short-circuits directly to bf16/bf16_dequant, skipping intermediate fast paths; "
+                    "fold threshold into the if-condition and fall through",
+                )
+            )
+
+    return findings
+
+
 def find_unchecked_cuda_calls(rel: str, masked: str, raw_lines: list[str]) -> list[Finding]:
     """Detect unchecked critical CUDA/cuBLASLt calls and literal null-stream cudaLaunchHostFunc()."""
     findings: list[Finding] = []
@@ -1487,7 +1653,87 @@ def scan_file(
             out.extend(model_leak_hits[cap:])
     out.extend(find_unchecked_cuda_calls(rel, masked, lines))
     out.extend(find_model_fastpath_hazards(rel, comment_free, masked, lines))
+    out.extend(find_dispatch_monotonicity_hazards(rel, masked, lines, device_ranges=dev_spans))
     return out
+
+
+SILENT_SKIP_CONTINUE_RE = re.compile(
+    r"\bif\s*\(\s*!\s*[A-Za-z0-9_:]*supports_[A-Za-z0-9_]*\([^;{}]*\)\s*\)\s*(?:\{\s*)?continue\s*;"
+)
+SILENT_SKIP_L0_GUARD_RE = re.compile(
+    r"(?<!else\s)\bif\s*\(\s*(?:(?:seppia::)?(?:kernels|dense|moe|attn|head|nn|gdn|norm|rope)::)+supports_[A-Za-z0-9_]*\([^;{}]*\)\s*\)\s*\{"
+)
+EXPECT_SUPPORTED_ASSERT_RE = re.compile(
+    r"\b(?:expect_supported|SEPPIA_TEST_(?:EQ|CHECK)\s*\([^;\n]*supports_)"
+)
+
+
+def _matching_brace_end(text: str, open_pos: int) -> int:
+    depth = 1
+    i = open_pos + 1
+    n = len(text)
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def find_silent_skip_test_loops(rel: str, masked: str, raw_lines: list[str]) -> list[Finding]:
+    """Detect silent `if (!supports_*(...)) continue;` or unasserted `if (supports_*(...)) {` in tests/."""
+    if not rel.startswith("tests/"):
+        return []
+    mk_lines = masked.splitlines()
+    findings: list[Finding] = []
+    flagged_lines: set[int] = set()
+
+    def has_expect_nearby(line_no: int) -> bool:
+        lo = max(0, line_no - 7)
+        hi = min(len(mk_lines), line_no + 3)
+        return any(EXPECT_SUPPORTED_ASSERT_RE.search(mk_lines[j]) for j in range(lo, hi))
+
+    for m in SILENT_SKIP_CONTINUE_RE.finditer(masked):
+        ln = masked.count("\n", 0, m.start()) + 1
+        if is_allowed(raw_lines, ln - 1) or has_expect_nearby(ln):
+            continue
+        flagged_lines.add(ln)
+        findings.append(
+            Finding(
+                rel,
+                ln,
+                "silent-skip-test-loop",
+                "silent `if (!supports_*(...)) continue;` in tests/ without explicit per-case "
+                "`expect_supported` assertion (can hide unreachable dispatch regressions)",
+            )
+        )
+
+    if rel.startswith("tests/l0/"):
+        for m in SILENT_SKIP_L0_GUARD_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if ln in flagged_lines or is_allowed(raw_lines, ln - 1) or has_expect_nearby(ln):
+                continue
+            brace_pos = m.end() - 1
+            close_pos = _matching_brace_end(masked, brace_pos)
+            if close_pos >= 0:
+                after = masked[close_pos + 1 :].lstrip()
+                if after.startswith("else"):
+                    continue
+            flagged_lines.add(ln)
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "silent-skip-test-loop",
+                    "silent `if (supports_*(...)) { ... }` in tests/l0/ without `else` or explicit "
+                    "per-case `expect_supported` assertion",
+                )
+            )
+    return findings
 
 
 def _find_model_leak_line_hit(rel: str, ln: int, no_comment: str, is_text: bool, layer: str | None) -> Finding | None:
@@ -1682,6 +1928,15 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
                         )
                     )
     findings.extend(find_family_tree_hazards(masked_by_file, raw_lines_by_file))
+    tests_root = root / "tests"
+    if tests_root.is_dir():
+        for path in sorted(tests_root.rglob("*")):
+            if path.suffix not in {".cpp", ".cu", ".h", ".cuh"} or not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            text = path.read_text(encoding="utf-8", errors="replace")
+            _, mk = strip_comments_and_mask(text)
+            findings.extend(find_silent_skip_test_loops(rel, mk, text.splitlines()))
     check_stale = check_stale_allowlists if check_stale_allowlists is not None else (root.resolve() == ROOT)
     if check_stale:
         scanned_rels = {rel for _, rel in files}

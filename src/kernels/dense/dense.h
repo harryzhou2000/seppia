@@ -135,6 +135,17 @@ void mx_mma_gate_up_bf16(const void* x_bf16, int m, const weights::Dense& w_gate
                          const gpu::Paths& paths, Stream stream,
                          const MxMmaWorkspace& ws = {});
 
+enum class BlockGemm120aPath : uint8_t {
+    none = 0,
+    nvfp4_tile32,
+    nvfp4_tile128,
+    mxfp8_tile32,
+    mxfp8_tile128,
+};
+
+BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense& w, int m, const gpu::Facts& facts,
+                                            const gpu::Paths& paths) noexcept;
+
 bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& facts,
                               const gpu::Paths& paths) noexcept;
 
@@ -400,6 +411,23 @@ constexpr std::size_t s8tc_matrix_bytes(weights::DenseFormat fmt, int rows, int 
     }
     return row_tiles * col_tiles * spec.s8tc_tile_bytes;
 }
+
+enum class S8tcPath : uint8_t {
+    none = 0,
+    q8_m1_4r,
+    splitk_bt1_m1,
+    splitk_bt1,
+    splitk_bt2,
+    splitk_bt3,
+    splitk_bt4,
+    bt1,
+    bt2,
+    bt3,
+    bt4,
+};
+
+S8tcPath pick_s8tc_path(const weights::Dense& w, int m, bool out_f32, int sms,
+                        bool has_split_scratch) noexcept;
 
 void repack_to_s8tc(const void* src_raw, weights::DenseFormat fmt, int rows, int cols,
                     void* dst_tiles, Stream stream);

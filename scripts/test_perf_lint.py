@@ -712,6 +712,208 @@ def test_model_subdir_hot_paths() -> None:
             )
 
 
+def test_dispatch_monotonicity_rules() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_dispatch_") as td:
+        root = Path(td)
+
+        # 1. neg-capability-dispatch: catches B1, B3, B4 (if & bool decl), skips early-return rejects, load/probe, comments, perf-lint-ok
+        write_case(
+            root,
+            "src/nn/bad_dispatch.cpp",
+            "\n".join(
+                [
+                    "int pick(const Facts& facts, const Policy& policy, const Dense& w, int m) {",
+                    "  if (!facts.has_fp8 && kernels::dense::supports_q8_tc_gemm(w, m, facts)) {",
+                    "    return 1;",
+                    "  }",
+                    "  if (!policy.has_fp8 &&",
+                    "      kernels::moe::wgemm_int8_supported(fmt, layout, true, policy, shape)) {",
+                    "    return 2;",
+                    "  }",
+                    "  if (!has_bias &&",
+                    "      !kernels::dense::supports_block_gemm_120a(w, m, facts, paths) &&",
+                    "      kernels::dense::supports_mx_mma_pair(w, w, m, facts, paths)) {",
+                    "    return 3;",
+                    "  }",
+                    "  const bool fused = !kernels::dense::supports_block_gemm_120a(w, m, facts, paths) &&",
+                    "                     kernels::dense::supports_mx_mma_pair(w, w, m, facts, paths);",
+                    "  // if (!policy.has_fp8 && kernels::moe::wgemm_int8_supported(fmt, layout, true, policy, shape)) return 9;",
+                    "  if (!policy.has_fp8 && kernels::moe::wgemm_int8_supported(fmt, layout, true, policy, shape)) { // perf-lint-ok: explicit test",
+                    "    return 4;",
+                    "  }",
+                    "  if (!policy.block_scaled_mma && kernels::dense::supports_mx_mma(w, m, facts, paths)) return false;",
+                    "  if (!facts.has_fp8 || m < 64) return 0;",
+                    "  if (!policy.block_scaled_mma) return false;",
+                    "  return fused ? 5 : 0;",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/models/qwen4/load.cpp",
+            "void load(const Facts& f, const Dense& w, int m) {\n"
+            "  if (!f.has_block_scaled_mma && supports_q8_tc_gemm(w, m, f)) {}\n"
+            "}\n",
+        )
+        write_case(
+            root,
+            "src/models/qwen4/probe.cpp",
+            "void probe(const Facts& f, const Dense& w, int m) {\n"
+            "  if (!f.has_fp8 && supports_q8_tc_gemm(w, m, f)) {}\n"
+            "}\n",
+        )
+
+        # 2. raw-sm-dispatch: catches cc == 86/89/120, cc >= 120, cc_major >= 12 in host code; allows __CUDA_ARCH__, device bodies, allowlist, capability floors
+        write_case(
+            root,
+            "src/models/nemochonk/mtp/load.cpp",
+            "\n".join(
+                [
+                    "void pack(const Facts& f) {",
+                    "  if (f.has_block_scaled_mma || f.cc_major >= 12) {}",
+                    "  if (f.cc() == 89) {}",
+                    "  if (f.cc() == 86) {}",
+                    "  if (f.cc() == 120) {}",
+                    "  if (f.cc_major >= 8) {}",
+                    "  if (f.cc() >= 89) {}",
+                    "  if (f.cc() == 89) {} // perf-lint-ok: test override",
+                    "  // if (f.cc_major >= 12) {}",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/kernels/attn/bad_sm.cu",
+            "\n".join(
+                [
+                    "__global__ void dev_k(int cc) {",
+                    "  if (cc >= 120) {}",
+                    "}",
+                    "void host_launch(int cc) {",
+                    "  if (cc >= 120) {}",
+                    "  if (cached_device_cc() >= 120) {}",
+                    "#if defined(__CUDA_ARCH__)",
+                    "  if (cc >= 120) {}",
+                    "#else",
+                    "  if (cc >= 120) {}",
+                    "#endif",
+                    "  if (cc >= 80) {}",
+                    "  if (cc >= 89) {}",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        for allowed_rel in (
+            "src/gpu/device.cpp",
+            "src/gpu/profile.cpp",
+            "src/kernels/blas/blas.cpp",
+        ):
+            write_case(
+                root,
+                allowed_rel,
+                "bool ok(int cc) { return cc == 86 || cc == 89 || cc >= 120; }\n",
+            )
+
+        # 3. ternary-bf16-shortcircuit: catches B2 ternary returns to bf16/bf16_dequant in src/nn/
+        write_case(
+            root,
+            "src/nn/bad_ternary.cpp",
+            "\n".join(
+                [
+                    "Kind pick(int tokens, bool cond) {",
+                    "  if (cond) return tokens >= 16 ? Kind::nvfp4 : Kind::bf16;",
+                    "  if (cond) {",
+                    "    return tokens > 8 ? Kind::mxfp8_120a",
+                    "                      : Kind::bf16;",
+                    "  }",
+                    "  if (cond) return tokens >= 16 ? LinearPath::q8_tc : LinearPath::bf16_dequant;",
+                    "  if (cond) return tokens >= 16 ? Kind::bf16 : Kind::fp8;",
+                    "  // return tokens >= 16 ? Kind::nvfp4 : Kind::bf16;",
+                    "  if (cond) return tokens >= 16 ? Kind::nvfp4 : Kind::bf16; // perf-lint-ok: test",
+                    "  return tokens > 8 ? Kind::fp8 : Kind::q8;",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/models/qwen4/other.cpp",
+            "Kind outside_nn(int tokens) { return tokens >= 16 ? Kind::nvfp4 : Kind::bf16; }\n",
+        )
+
+        findings, _ = perf_lint.scan_tree(root)
+        by_rule: dict[str, list[tuple[str, int]]] = {}
+        for f in findings:
+            by_rule.setdefault(f.rule, []).append((f.file, f.line))
+
+        assert by_rule.get("neg-capability-dispatch") == [
+            ("src/nn/bad_dispatch.cpp", 2),
+            ("src/nn/bad_dispatch.cpp", 5),
+            ("src/nn/bad_dispatch.cpp", 9),
+            ("src/nn/bad_dispatch.cpp", 14),
+        ], f"neg-capability-dispatch: {by_rule}"
+
+        assert by_rule.get("raw-sm-dispatch") == [
+            ("src/kernels/attn/bad_sm.cu", 5),
+            ("src/kernels/attn/bad_sm.cu", 6),
+            ("src/kernels/attn/bad_sm.cu", 10),
+            ("src/models/nemochonk/mtp/load.cpp", 2),
+            ("src/models/nemochonk/mtp/load.cpp", 3),
+            ("src/models/nemochonk/mtp/load.cpp", 4),
+            ("src/models/nemochonk/mtp/load.cpp", 5),
+        ], f"raw-sm-dispatch: {by_rule}"
+
+        assert by_rule.get("ternary-bf16-shortcircuit") == [
+            ("src/nn/bad_ternary.cpp", 2),
+            ("src/nn/bad_ternary.cpp", 4),
+            ("src/nn/bad_ternary.cpp", 7),
+            ("src/nn/bad_ternary.cpp", 8),
+        ], f"ternary-bf16-shortcircuit: {by_rule}"
+
+
+def test_silent_skip_test_loop_rules() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_skip_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "tests/l0/bad_skip.cpp",
+            "\n".join(
+                [
+                    "void t() {",
+                    "  for (auto& tc : cases) {",
+                    "    if (!kernels::dense::supports_block_gemm_120a(w, tc.m, f, p)) continue;",
+                    "  }",
+                    "  if (kernels::dense::supports_block_gemm_120a(w, 16, f, p)) {",
+                    "    run();",
+                    "  }",
+                    "  if (kernels::dense::supports_mx_mma(w, 2, f, p)) {",
+                    "    run_fast();",
+                    "  } else {",
+                    "    run_ref();",
+                    "  }",
+                    "  const bool expect_supported = f.has_block_scaled_mma;",
+                    "  SEPPIA_TEST_EQ(kernels::dense::supports_block_gemm_120a(w, 16, f, p), expect_supported);",
+                    "  if (!expect_supported) return;",
+                    "  if (!kernels::dense::supports_block_gemm_120a(w, 16, f, p)) continue;",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings, _ = perf_lint.scan_tree(root)
+        hits = [(f.file, f.line) for f in findings if f.rule == "silent-skip-test-loop"]
+        assert hits == [
+            ("tests/l0/bad_skip.cpp", 3),
+            ("tests/l0/bad_skip.cpp", 5),
+        ], f"unexpected silent-skip-test-loop hits: {hits}"
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -740,9 +942,11 @@ def main() -> int:
     test_sys_mapped_host_coherence_rules()
     test_model_leak_muse_and_shared_layers()
     test_model_subdir_hot_paths()
+    test_dispatch_monotonicity_rules()
+    test_silent_skip_test_loop_rules()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (16/16)")
+    print("PASS test_perf_lint (18/18)")
     return 0
 
 

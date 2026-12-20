@@ -148,6 +148,7 @@ struct ModelFootprint {
 struct PlanRequest {
     CtxLimit ctx{};
     int max_batch_slots = 1;
+    bool is_max_batch_explicit = false;
     int max_decode_m = 1;
     kv::Format kv_format = kv::Format::fp8;
     bool is_kv_format_explicit = false;

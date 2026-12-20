@@ -584,7 +584,9 @@ BatchSpec NemochonkRuntime::batch_spec() const noexcept {
         .max_spec_verify_rows = reported_verify_rows,
         .spec_verify_row_bytes = models::Sampler::per_verify_row_bytes(model_.vocab_size),
         .packed_prefill_cap_tokens = 0,
-        .has_offloaded_experts = weights_->moe_host_layers > 0,
+        .has_offloaded_experts =
+            cfg_.memory_plan.has_spilled_experts || weights_->moe_cache.is_degraded() ||
+            (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0),
     };
 }
 

@@ -164,7 +164,7 @@ inline void dispatch_wgemm_shape(const Shape& shape, Fn&& fn) {
     }
 }
 
-inline constexpr int k_fmt_nvfp4 = k_fast_nvfp4;
+inline constexpr int k_fmt_nvfp4 = 0;
 inline constexpr int k_fmt_mxfp8 = k_fast_mxfp8;
 inline constexpr int k_fmt_fp8_block = k_fast_fp8_block;
 inline constexpr int k_bk = 64;

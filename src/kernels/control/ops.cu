@@ -49,27 +49,6 @@ __device__ __forceinline__ uint4* ring_row(uint16_t* ring, int r, int slot) {
 }
 
 template <bool Save>
-__device__ __forceinline__ void copy_ring_slot(int j, int slot, StatePtrs st, StepUndo undo) {
-    if (j < k_sliding_visits_fast * 2 * k_ring_vec) {
-        const int r = j / (2 * k_ring_vec);
-        const int k = j % (2 * k_ring_vec);
-        const bool is_k = k < k_ring_vec;
-        const int col = is_k ? k : (k - k_ring_vec);
-        uint4* ring_p = ring_row(is_k ? st.k_ring : st.v_ring, r, slot) + col;
-        uint4* undo_p = reinterpret_cast<uint4*>(is_k ? undo.k : undo.v) + r * k_ring_vec + col;
-        if constexpr (Save) *undo_p = *ring_p;
-        else *ring_p = *undo_p;
-        return;
-    }
-    j -= k_sliding_visits_fast * 2 * k_ring_vec;
-    if (j < k_sliding_visits_fast) {
-        int64_t& rp = st.ring_pos[static_cast<std::size_t>(j) * k_sliding_window + slot];
-        if constexpr (Save) undo.pos[j] = rp;
-        else rp = undo.pos[j];
-    }
-}
-
-template <bool Save>
 __device__ __forceinline__ void copy_verify_ring(int j, int p, int commit, int m, StatePtrs st,
                                                  VerifyBackup bk) {
     const int per_ring = m * 2 * k_ring_vec;
@@ -128,42 +107,6 @@ __global__ void set_step_inputs_kernel(StepInputs in, int64_t* __restrict__ toke
         token[i] = v;
     }
     if (i == 0) *pos = in.pos;
-}
-
-__global__ void __launch_bounds__(k_threads)
-chain_advance_kernel(const int32_t* __restrict__ sampled, int64_t* __restrict__ token,
-                     int64_t* __restrict__ pos, int position, volatile int32_t* host_token,
-                     StatePtrs st, StepUndo undo) {
-    const int i = blockIdx.x * k_threads + threadIdx.x;
-    if (i == 0) {
-        const int32_t t = *sampled;
-        *token = static_cast<int64_t>(t);
-        *pos = static_cast<int64_t>(position);
-        if (host_token != nullptr) *host_token = t;
-    }
-    if (i < k_conv_vecs) {
-        reinterpret_cast<float4*>(undo.conv)[i] = *conv_row(st.conv, conv_at(i), 0);
-        return;
-    }
-    copy_ring_slot<true>(i - k_conv_vecs, position % k_sliding_window, st, undo);
-}
-
-__global__ void __launch_bounds__(k_threads)
-chain_undo_kernel(StatePtrs st, StepUndo undo, int position) {
-    const int i = blockIdx.x * k_threads + threadIdx.x;
-    if (i < k_conv_vecs) {
-        const ConvAt a = conv_at(i);
-        float4* r0 = conv_row(st.conv, a, 0);
-        float4* r1 = conv_row(st.conv, a, 1);
-        float4* r2 = conv_row(st.conv, a, 2);
-        const float4 x0 = *r0;
-        const float4 x1 = *r1;
-        *r2 = x1;
-        *r1 = x0;
-        *r0 = reinterpret_cast<const float4*>(undo.conv)[i];
-        return;
-    }
-    copy_ring_slot<false>(i - k_conv_vecs, position % k_sliding_window, st, undo);
 }
 
 __global__ void __launch_bounds__(k_threads)
@@ -280,11 +223,6 @@ const StatePtrs& checked_state(const StatePtrs& st) {
     return st;
 }
 
-const StepUndo& checked_undo(const StepUndo& u) {
-    SEPPIA_CHECK(u.conv && u.k && u.v && u.pos, "control: null step undo");
-    return u;
-}
-
 const VerifyBackup& checked_backup(const VerifyBackup& bk) {
     for (float* c : bk.conv) SEPPIA_CHECK(c != nullptr, "control: null backup conv");
     SEPPIA_CHECK(bk.k && bk.v && bk.pos, "control: null backup ring");
@@ -302,24 +240,6 @@ void set_step_inputs(const int32_t* tokens_host, int m, int position, int64_t* t
     in.pos = static_cast<int64_t>(position);
     in.m = m;
     set_step_inputs_kernel<<<1, 32, 0, stream>>>(in, token_dev, pos_dev);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void chain_advance(const int32_t* sampled_dev, int64_t* token_dev, int64_t* pos_dev, int position,
-                   int32_t* host_token_mapped, const StatePtrs& state, const StepUndo& undo,
-                   Stream stream) {
-    SEPPIA_CHECK(sampled_dev && token_dev && pos_dev, "control::chain_advance: null pointer");
-    const int64_t items = k_conv_vecs + k_sliding_visits_fast * (2 * k_ring_vec + 1);
-    chain_advance_kernel<<<blocks_for(static_cast<std::size_t>(items), k_threads), k_threads, 0, stream>>>(
-        sampled_dev, token_dev, pos_dev, position, host_token_mapped, checked_state(state),
-        checked_undo(undo));
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void chain_undo(const StatePtrs& state, const StepUndo& undo, int position, Stream stream) {
-    const int64_t items = k_conv_vecs + k_sliding_visits_fast * (2 * k_ring_vec + 1);
-    chain_undo_kernel<<<blocks_for(static_cast<std::size_t>(items), k_threads), k_threads, 0, stream>>>(checked_state(state),
-                                                                   checked_undo(undo), position);
     CUDA_CHECK(cudaGetLastError());
 }
 

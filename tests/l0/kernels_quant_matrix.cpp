@@ -374,35 +374,39 @@ void test_mx_decode_and_paired_gate_up(Rng& rng, const gpu::Facts& facts, const 
         DeviceArray<uint16_t> x_dev(to_bf16(x_f));
         DeviceArray<uint16_t> y_dev(sz(2, rows));
 
-        if (kernels::dense::supports_mx_mma(wg.desc(), 2, facts, paths)) {
+        const bool expect_supported =
+            facts.cc() >= 80 && paths.dense_m1 != gpu::DenseM1Path::cuda_core;
+        SEPPIA_TEST_EQ(kernels::dense::supports_mx_mma(wg.desc(), 2, facts, paths),
+                       expect_supported);
+        SEPPIA_TEST_EQ(kernels::dense::supports_mx_mma_pair(wg.desc(), wu.desc(), 2, facts, paths),
+                       expect_supported);
+        if (expect_supported) {
             kernels::dense::mx_mma_bf16(x_dev.get(), 2, wg.desc(), y_dev.get(), facts, paths, stream);
             cuda::sync_download(stream);
             const auto got = from_bf16(download_vec<uint16_t>(y_dev.get(), sz(2, rows)));
             const auto ref = matmul_ref_f64(x_f, 2, cols, wg.ref_vals, rows);
             SEPPIA_TEST_CHECK(check_rel_l2(("mx_mma_" + std::string(weights::name_of(fmt))).c_str(),
                                            got, ref, 1.5e-2));
-        }
-        if (kernels::dense::supports_mx_mma_pair(wg.desc(), wu.desc(), 2, facts, paths)) {
+
             DeviceArray<uint16_t> gu_dev(sz(2, rows));
             kernels::dense::mx_mma_gate_up_bf16(x_dev.get(), 2, wg.desc(), wu.desc(), gu_dev.get(),
                                                 facts, paths, stream);
             cuda::sync_download(stream);
-            const auto got = from_bf16(download_vec<uint16_t>(gu_dev.get(), sz(2, rows)));
+            const auto got_gu = from_bf16(download_vec<uint16_t>(gu_dev.get(), sz(2, rows)));
             const auto rg = matmul_ref_f64(x_f, 2, cols, wg.ref_vals, rows);
             const auto ru = matmul_ref_f64(x_f, 2, cols, wu.ref_vals, rows);
-            std::vector<double> ref(sz(2, rows));
-            for (std::size_t i = 0; i < ref.size(); ++i) {
-                ref[i] = swiglu_ref_f64(rg[i], ru[i], false);
+            std::vector<double> ref_gu(sz(2, rows));
+            for (std::size_t i = 0; i < ref_gu.size(); ++i) {
+                ref_gu[i] = swiglu_ref_f64(rg[i], ru[i], false);
             }
             SEPPIA_TEST_CHECK(
-                check_rel_l2(("mx_gate_up_" + std::string(weights::name_of(fmt))).c_str(), got, ref,
-                             2e-2));
+                check_rel_l2(("mx_gate_up_" + std::string(weights::name_of(fmt))).c_str(), got_gu,
+                             ref_gu, 2e-2));
         }
     }
 }
 
-void test_block_gemm_120a_nvfp4_narrow(const gpu::Facts& facts, const gpu::Paths& paths,
-                                       Stream stream) {
+void test_block_gemm_120a_nvfp4(const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     Rng rng(0x5E991A12ULL);
     using F = weights::DenseFormat;
     using EK = kernels::dense::DenseEpilogueKind;
@@ -410,23 +414,29 @@ void test_block_gemm_120a_nvfp4_narrow(const gpu::Facts& facts, const gpu::Paths
         int m;
         int n;
         int k;
+        bool expect_supported;
     };
+    const bool has_120a_mma =
+        facts.has_block_scaled_mma && paths.dense_mma == gpu::DenseMmaPath::block_scaled_120a;
     const Case k_cases[] = {
-        {9, 16, 128},
-        {15, 20, 256},
-        {16, 128, 384},
-        {17, 256, 256},
-        {32, 128, 512},
-        {48, 64, 256},
-        {56, 48, 256},
-        {57, 48, 256},
-        {64, 128, 256},
-        {128, 128, 256},
+        {4, 16, 128, false},
+        {9, 16, 128, has_120a_mma},
+        {15, 20, 256, has_120a_mma},
+        {16, 128, 384, has_120a_mma},
+        {17, 256, 256, has_120a_mma},
+        {32, 128, 512, has_120a_mma},
+        {48, 64, 256, has_120a_mma},
+        {56, 48, 256, has_120a_mma},
+        {57, 48, 256, has_120a_mma},
+        {64, 128, 256, has_120a_mma},
+        {128, 128, 256, has_120a_mma},
     };
     for (const Case& tc : k_cases) {
         const MxDenseHolder mh = make_mx_dense(rng, tc.n, tc.k, F::nvfp4);
         const weights::Dense w = mh.desc();
-        if (!kernels::dense::supports_block_gemm_120a(w, tc.m, facts, paths)) continue;
+        const bool supported = kernels::dense::supports_block_gemm_120a(w, tc.m, facts, paths);
+        SEPPIA_TEST_EQ(supported, tc.expect_supported);
+        if (!tc.expect_supported) continue;
 
         const auto x_f = randn_bf16(rng, sz(tc.m, tc.k), 0.5);
         DeviceArray<uint16_t> x_dev(to_bf16(x_f));
@@ -496,7 +506,9 @@ void test_block_gemm_120a_nvfp4_narrow(const gpu::Facts& facts, const gpu::Paths
 
     const MxDenseHolder mh = make_mx_dense(rng, 32, 256, F::nvfp4);
     const weights::Dense w = mh.desc();
-    if (kernels::dense::supports_block_gemm_120a(w, 16, facts, paths)) {
+    const bool zero_supported = kernels::dense::supports_block_gemm_120a(w, 16, facts, paths);
+    SEPPIA_TEST_EQ(zero_supported, has_120a_mma);
+    if (has_120a_mma) {
         DeviceArray<uint16_t> x_zero(std::vector<uint16_t>(sz(16, 256), 0u));
         DeviceArray<uint16_t> y_dev(sz(16, 32));
         const std::size_t ws_bytes = kernels::dense::block_gemm_120a_scratch_bytes(w, 16);
@@ -847,7 +859,7 @@ int main(int argc, char** argv) {
         test_dense_gguf_and_s8tc(rng, facts, paths, stream, fast);
         test_tail_safe_and_edge_cases(rng, facts, paths, stream);
         test_mx_decode_and_paired_gate_up(rng, facts, paths, stream);
-        test_block_gemm_120a_nvfp4_narrow(facts, paths, stream);
+        test_block_gemm_120a_nvfp4(facts, paths, stream);
         test_moe_quant_matrix(rng, facts, paths, stream, fast);
         test_graph_nn_and_vram_leak(rng, facts, paths, stream);
     });

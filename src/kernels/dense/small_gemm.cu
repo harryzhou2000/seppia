@@ -509,6 +509,11 @@ void bf16_row1_dot(const void* x_bf16, int m, const weights::Dense& w, void* out
 }
 
 #ifndef SEPPIA_HAS_SM120A
+BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense&, int, const gpu::Facts&,
+                                            const gpu::Paths&) noexcept {
+    return BlockGemm120aPath::none;
+}
+
 bool supports_block_gemm_120a(const weights::Dense&, int, const gpu::Facts&,
                               const gpu::Paths&) noexcept {
     return false;

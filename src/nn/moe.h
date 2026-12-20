@@ -20,6 +20,22 @@ namespace seppia::nn {
 
 using PrefillMissStage = kernels::PrefillMissStage;
 
+enum class PrefillGemmKind : std::uint8_t {
+    nvfp4,
+    mxfp4_120a,
+    mxfp8_120a,
+    fp8,
+    q8,
+    int8,
+    bf16,
+};
+
+PrefillGemmKind pick_moe_prefill_gemm(weights::ExpertFormat fmt, weights::GateUpLayout layout,
+                                      bool is_gate_up, int tokens,
+                                      const kernels::moe::LaunchPolicy& policy,
+                                      const kernels::moe::Shape& shape,
+                                      bool force_bf16 = false) noexcept;
+
 constexpr kernels::moe::LaunchPolicy moe_policy(const gpu::Facts& facts,
                                                 const gpu::Paths& paths = {}) noexcept {
     return kernels::moe::LaunchPolicy{

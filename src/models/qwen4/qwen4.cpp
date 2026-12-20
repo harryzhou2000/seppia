@@ -163,7 +163,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
     if (paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
         ps.prefill_gemm_pin.hit(true);
-    } else if (cfg_.facts.cc() == 89) {
+    } else if (gpu::prefers_pinned_prefill_gemm(cfg_.facts)) {
         ps.prefill_gemm_pin.hit(false, "heuristic cuBLASLt", false);
     }
     const bool has_s8tc_moe = std::any_of(

@@ -1300,17 +1300,16 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
     constexpr bool k_use_bsmem =
         (static_cast<std::size_t>(k_m_cap) * static_cast<std::size_t>(k_htiles_cap) * 512u <=
          32768u);
-    constexpr int k_sm_m = k_use_bsmem ? k_m_cap : 1;
-    constexpr int k_sm_t = k_use_bsmem ? k_htiles_cap : 1;
+    constexpr int k_sm_n = k_use_bsmem ? (k_m_cap * k_htiles_cap * 32) : 1;
     const int htiles = (H > 0) ? (H / 256) : (cols >> 8);
-    __shared__ uint4 b_smem[k_sm_m][k_sm_t][32];
+    __shared__ uint4 b_smem[k_sm_n];
     __shared__ float delta_s[k_m_cap];
     __shared__ float warp_e[k_m_cap][8];
     __shared__ int32_t warp_r[k_m_cap][8];
 
     if (static_cast<int>(threadIdx.x) < m_count) delta_s[threadIdx.x] = hdr->h_delta[threadIdx.x];
     if constexpr (k_use_bsmem) {
-        load_b_smem(hdr, m_count, htiles, &b_smem[0][0][0]);
+        load_b_smem(hdr, m_count, htiles, b_smem);
     } else {
         __syncthreads();
     }
@@ -1372,7 +1371,7 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
                 if (m < m_count) {
                     uint4 bp;
                     if constexpr (k_use_bsmem) {
-                        bp = b_smem[m][kt][lane];
+                        bp = b_smem[(m * htiles + kt) * 32 + lane];
                     } else {
                         bp = hdr->b_planes[(m * htiles + kt) * 32 + lane];
                     }
@@ -2113,12 +2112,11 @@ refine_plane3_b1_kernel(int m_count, const uint2* __restrict__ plane3,
     constexpr bool k_use_bsmem =
         (static_cast<std::size_t>(k_m_cap) * static_cast<std::size_t>(k_htiles_cap) * 512u <=
          32768u);
-    constexpr int k_sm_m = k_use_bsmem ? k_m_cap : 1;
-    constexpr int k_sm_t = k_use_bsmem ? k_htiles_cap : 1;
+    constexpr int k_sm_n = k_use_bsmem ? (k_m_cap * k_htiles_cap * 32) : 1;
     constexpr int k_sb =
         (H > 0) ? (((H / 256) % 3 == 0) ? 3 : (((H / 256) % 2 == 0) ? 2 : 1)) : 1;
     const int htiles = (H > 0) ? (H / 256) : (cols >> 8);
-    __shared__ uint4 b_smem[k_sm_m][k_sm_t][32];
+    __shared__ uint4 b_smem[k_sm_n];
     __shared__ float delta_s[k_m_cap];
     __shared__ float hhn_s[k_m_cap];
     __shared__ float heps_s[k_m_cap];
@@ -2132,7 +2130,7 @@ refine_plane3_b1_kernel(int m_count, const uint2* __restrict__ plane3,
         thr_s[m] = hdr->thresh_raw[m];
     }
     if constexpr (k_use_bsmem) {
-        load_b_smem(hdr, m_count, htiles, &b_smem[0][0][0]);
+        load_b_smem(hdr, m_count, htiles, b_smem);
     } else {
         __syncthreads();
     }
@@ -2180,7 +2178,7 @@ refine_plane3_b1_kernel(int m_count, const uint2* __restrict__ plane3,
                     if ((tile_mask & (1u << m)) != 0u) {
                         uint4 bp;
                         if constexpr (k_use_bsmem) {
-                            bp = b_smem[m][kt][lane];
+                            bp = b_smem[(m * htiles + kt) * 32 + lane];
                         } else {
                             bp = hdr->b_planes[(m * htiles + kt) * 32 + lane];
                         }

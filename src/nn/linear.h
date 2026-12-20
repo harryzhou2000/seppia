@@ -20,6 +20,22 @@ namespace seppia::nn {
 
 enum class QuantActKind : uint8_t { none = 0, mxfp8, fp8, int8, q8_small, q8_tc };
 
+enum class LinearPath : uint8_t {
+    bf16_row1,
+    mxfp8_lt,
+    block_gemm_120a,
+    mx_mma,
+    fp8_a16,
+    gemv,
+    native_fp8,
+    native_wide,
+    q8_tc,
+    fp8_dequant,
+    w8a8,
+    small_gemm_q8,
+    bf16_dequant,
+};
+
 struct QuantAct {
     QuantActKind kind = QuantActKind::none;
     const void* data = nullptr;
@@ -40,6 +56,11 @@ struct QuantAct {
 };
 static_assert(std::is_trivially_copyable_v<QuantAct>);
 static_assert(!std::is_polymorphic_v<QuantAct>);
+
+LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts& facts,
+                            const gpu::Paths& paths, bool x_aligned16 = true,
+                            const QuantAct* prefill_act = nullptr,
+                            bool allow_mxfp8_lt = true) noexcept;
 
 QuantActKind preferred_quant_act_kind(const weights::Dense& w, int rows, const gpu::Facts& facts,
                                       const gpu::Paths& paths) noexcept;

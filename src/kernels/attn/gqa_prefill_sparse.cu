@@ -2,6 +2,7 @@
 #include "kernels/attn/gqa_prefill_device.cuh"
 #include "kernels/attn/gqa_prefill_sparse_fp8tc.cuh"
 #include "kernels/attn/gqa_prefill_sparse_i8tc.cuh"
+#include "seppia/gpu_facts.h"
 
 #include <atomic>
 #include <cstddef>
@@ -1359,7 +1360,7 @@ void run_gqa_prefill_sparse_impl(const GqaPrefill& args, int dense_tokens, int s
         if constexpr (Tag::k_kind == GqaKvKind::fp8 && !RotateQOut) {
             const int cc = args.cc > 0 ? args.cc : gqa_device_cc();
 #ifdef SEPPIA_HAS_SM120A
-            if (cc >= 120) {
+            if (gpu::has_sm120a_image(cc)) {
                 launch_gqa_prefill_sparse_grouped_u8_fp8tc_120a(
                     args, dense_tokens, sparse_tokens, kv_len, gate_hs, gate_rs, scale_log2e,
                     stream);
