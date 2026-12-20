@@ -4,6 +4,7 @@
 #include "dflash2_oracle.h"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/dense/dense.h"
+#include "kernels/head/head.h"
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
 #include "l0_common.h"
@@ -288,8 +289,17 @@ void test_selector_walk(GpuContext& ctx) {
         if (tc.second > 0.0f) {
             for (int s = 0; s < slots; ++s) SEPPIA_TEST_EQ(conf[s], conf_t0[s] > tc.second ? 1.0f : 0.0f);
         } else {
-            const double t = tc.first > 0.0f ? tc.first : 1.0;
-            for (int s = 0; s < slots; ++s) SEPPIA_TEST_NEAR(conf[s], top1_softmax_prob(ref_greedy.scores, s, top_k, t), 1e-3);
+            for (int s = 0; s < slots; ++s) {
+                const double t =
+                    tc.first > 0.0f
+                        ? static_cast<double>(tc.first) *
+                              std::clamp<double>(static_cast<double>(k_draft_temp_scale) +
+                                                     static_cast<double>(s) *
+                                                         static_cast<double>(k_slot_tau_slope),
+                                                 0.05, 4.0)
+                        : 1.0;
+                SEPPIA_TEST_NEAR(conf[s], top1_softmax_prob(ref_greedy.scores, s, top_k, t), 1e-3);
+            }
             if (tc.first == 0.0f) conf_t0 = conf;
         }
     }
@@ -363,8 +373,16 @@ void test_selector_walk(GpuContext& ctx) {
                     return a.first != b.first ? a.first > b.first : a.second < b.second;
                 });
                 std::vector<double> rp(top_k, 0.0);
+                const double t_slot =
+                    std::clamp<double>(static_cast<double>(k_draft_temp_scale) +
+                                           static_cast<double>(s) *
+                                               static_cast<double>(k_slot_tau_slope),
+                                       0.05, 4.0);
                 double z = 0.0, cdf = 0.0, z2 = 0.0;
-                for (int c = 0; c < 10; ++c) { rp[c] = std::exp(sc[c].first - sc[0].first); z += rp[c]; }
+                for (int c = 0; c < 10; ++c) {
+                    rp[c] = std::exp((sc[c].first - sc[0].first) / t_slot);
+                    z += rp[c];
+                }
                 for (int c = 0; c < 10; ++c) {
                     rp[c] /= z;
                     const bool keep = (c == 0) || (cdf < 0.90);
@@ -1812,6 +1830,579 @@ void test_selector_tree_suffix_hint_graft(GpuContext& ctx) {
     }
 }
 
+void test_nope_and_mixed_rings(GpuContext& ctx) {
+    Rng rng(9101);
+    constexpr int k_blk = 4;
+    constexpr int k_qh = 4;
+    constexpr int k_kvh = 2;
+    constexpr int k_hd = 128;
+    constexpr int k_qd = k_qh * k_hd;
+    constexpr int k_kvd = k_kvh * k_hd;
+    constexpr int k_qkv_stride = k_qd + 2 * k_kvd;
+    constexpr float k_eps = 1e-5f;
+    constexpr float k_theta = 1000000.0f;
+    constexpr int64_t k_pos = 137;
+
+    const auto qkv_f = randn_bf16(rng, k_blk * k_qkv_stride, 0.5);
+    const auto qnw_f = randn_bf16(rng, k_hd, 1.0);
+    const auto knw_f = randn_bf16(rng, k_hd, 1.0);
+    DeviceArray<uint16_t> qkv_d(to_bf16(qkv_f)), qnw_d(to_bf16(qnw_f)), knw_d(to_bf16(knw_f));
+    DeviceArray<uint16_t> q_nope_d(k_blk * k_qd), k_nope_d(k_blk * k_kvd), v_nope_d(k_blk * k_kvd);
+    DeviceArray<uint16_t> q_rope_d(k_blk * k_qd), k_rope_d(k_blk * k_kvd), v_rope_d(k_blk * k_kvd);
+
+    dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(qnw_d), bf16_c(knw_d),
+                                          bf16_m(q_nope_d), bf16_m(k_nope_d), bf16_m(v_nope_d),
+                                          k_blk, k_qh, k_kvh, k_hd, k_eps, k_theta, nullptr, k_pos,
+                                          ctx.stream.get(), 1, nullptr, false);
+    dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(qnw_d), bf16_c(knw_d),
+                                          bf16_m(q_rope_d), bf16_m(k_rope_d), bf16_m(v_rope_d),
+                                          k_blk, k_qh, k_kvh, k_hd, k_eps, k_theta, nullptr, k_pos,
+                                          ctx.stream.get(), 1, nullptr, true);
+    ctx.sync();
+
+    const auto q_nope_h = bf16_download(q_nope_d);
+    const auto k_nope_h = bf16_download(k_nope_d);
+    const auto q_rope_h = bf16_download(q_rope_d);
+    double max_rope_diff = 0.0;
+    for (std::size_t i = 0; i < q_nope_h.size(); ++i) {
+        max_rope_diff = std::max(max_rope_diff, std::fabs(static_cast<double>(q_nope_h[i]) -
+                                                          static_cast<double>(q_rope_h[i])));
+    }
+    SEPPIA_TEST_CHECK(max_rope_diff > 0.1);
+
+    std::vector<double> q_ref(static_cast<std::size_t>(k_blk) * k_qd, 0.0);
+    std::vector<double> k_ref(static_cast<std::size_t>(k_blk) * k_kvd, 0.0);
+    for (int t = 0; t < k_blk; ++t) {
+        for (int h = 0; h < k_qh; ++h) {
+            double ss = 0.0;
+            for (int d = 0; d < k_hd; ++d) {
+                const double x = qkv_f[static_cast<std::size_t>(t) * k_qkv_stride + h * k_hd + d];
+                ss += x * x;
+            }
+            const double inv = 1.0 / std::sqrt(ss / k_hd + k_eps);
+            for (int d = 0; d < k_hd; ++d) {
+                const double x = qkv_f[static_cast<std::size_t>(t) * k_qkv_stride + h * k_hd + d];
+                q_ref[static_cast<std::size_t>(t) * k_qd + h * k_hd + d] =
+                    x * inv * static_cast<double>(qnw_f[static_cast<std::size_t>(d)]);
+            }
+        }
+        for (int h = 0; h < k_kvh; ++h) {
+            double ss = 0.0;
+            for (int d = 0; d < k_hd; ++d) {
+                const double x =
+                    qkv_f[static_cast<std::size_t>(t) * k_qkv_stride + k_qd + h * k_hd + d];
+                ss += x * x;
+            }
+            const double inv = 1.0 / std::sqrt(ss / k_hd + k_eps);
+            for (int d = 0; d < k_hd; ++d) {
+                const double x =
+                    qkv_f[static_cast<std::size_t>(t) * k_qkv_stride + k_qd + h * k_hd + d];
+                k_ref[static_cast<std::size_t>(t) * k_kvd + h * k_hd + d] =
+                    x * inv * static_cast<double>(knw_f[static_cast<std::size_t>(d)]);
+            }
+        }
+    }
+    SEPPIA_TEST_CHECK((OracleCheck{"dflash2_qkv_nope_q", 1e-2, 1e-2, 1.0})(q_nope_h, q_ref));
+    SEPPIA_TEST_CHECK((OracleCheck{"dflash2_qkv_nope_k", 1e-2, 1e-2, 1.0})(k_nope_h, k_ref));
+
+    std::vector<float> kv_f(static_cast<std::size_t>(k_blk) * 2 * k_kvd);
+    for (int t = 0; t < k_blk; ++t) {
+        std::copy_n(qkv_f.begin() + static_cast<std::ptrdiff_t>(t * k_qkv_stride + k_qd),
+                    2 * k_kvd, kv_f.begin() + static_cast<std::ptrdiff_t>(t * 2 * k_kvd));
+    }
+    DeviceArray<uint16_t> kv_d(to_bf16(kv_f));
+    constexpr int k_ring_slots = 64;
+    DeviceArray<uint16_t> kr_d(k_ring_slots * k_kvd), vr_d(k_ring_slots * k_kvd);
+    dflash2::kernels::fused_kv_norm_rope_store(bf16_c(kv_d), bf16_c(knw_d), bf16_m(kr_d),
+                                               bf16_m(vr_d), k_blk, k_kvh, k_hd, k_eps, k_theta,
+                                               nullptr, k_pos, k_ring_slots, ctx.stream.get(),
+                                               false);
+    ctx.sync();
+    const auto kr_h = bf16_download(kr_d);
+    for (int t = 0; t < k_blk; ++t) {
+        const int slot = static_cast<int>((k_pos + t) % k_ring_slots);
+        std::vector<float> got(kr_h.begin() + static_cast<std::ptrdiff_t>(slot * k_kvd),
+                               kr_h.begin() + static_cast<std::ptrdiff_t>((slot + 1) * k_kvd));
+        std::vector<double> want(k_ref.begin() + static_cast<std::ptrdiff_t>(t * k_kvd),
+                                 k_ref.begin() + static_cast<std::ptrdiff_t>((t + 1) * k_kvd));
+        SEPPIA_TEST_CHECK((OracleCheck{"dflash2_kv_store_nope", 1e-2, 1e-2, 1.0})(got, want));
+    }
+
+    constexpr int64_t k_prefix = 5000;
+    constexpr int k_swa_ring = 4096;
+    constexpr int k_full_ring = 8192;
+    const int bs = 4, qh = 4, kvh = 2, hd = 128, qd = qh * hd, kvd = kvh * hd;
+    std::vector<float> q_one(static_cast<std::size_t>(bs) * qd, 0.0f);
+    std::vector<float> kb_zero(static_cast<std::size_t>(bs) * kvd, 0.0f);
+    std::vector<float> vb_zero(static_cast<std::size_t>(bs) * kvd, 0.0f);
+    for (int i = 0; i < bs * qd; ++i) q_one[static_cast<std::size_t>(i)] = 1.0f;
+
+    std::vector<float> kr_full(static_cast<std::size_t>(k_full_ring) * kvd, 0.0f);
+    std::vector<float> vr_full(static_cast<std::size_t>(k_full_ring) * kvd, 0.0f);
+    for (int d = 0; d < kvd; ++d) {
+        kr_full[static_cast<std::size_t>(100) * kvd + d] = 4.0f;
+        vr_full[static_cast<std::size_t>(100) * kvd + d] = 7.0f;
+    }
+    std::vector<float> kr_swa(static_cast<std::size_t>(k_swa_ring) * kvd, 0.0f);
+    std::vector<float> vr_swa(static_cast<std::size_t>(k_swa_ring) * kvd, 0.0f);
+    for (int d = 0; d < kvd; ++d) {
+        kr_swa[static_cast<std::size_t>(100) * kvd + d] = 4.0f;
+        vr_swa[static_cast<std::size_t>(100) * kvd + d] = 7.0f;
+    }
+    DeviceArray<uint16_t> q_d(to_bf16(q_one)), kb_d(to_bf16(kb_zero)), vb_d(to_bf16(vb_zero));
+    DeviceArray<uint16_t> krf_d(to_bf16(kr_full)), vrf_d(to_bf16(vr_full));
+    DeviceArray<uint16_t> krs_d(to_bf16(kr_swa)), vrs_d(to_bf16(vr_swa));
+    DeviceArray<uint16_t> out_full_d(bs * qd), out_swa_d(bs * qd);
+    const std::size_t ws_b = dflash2::kernels::block_attention_scratch_bytes(bs, qh, kvh, hd);
+    DeviceArray<float> ws_d(std::max<std::size_t>(ws_b / sizeof(float), 1u));
+
+    dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(krf_d),
+                                      bf16_c(vrf_d), bf16_m(out_full_d), bs, qh, kvh, hd, nullptr,
+                                      k_prefix, k_full_ring, 0, false, ctx.stream.get(), ws_d.get(),
+                                      ws_b);
+    dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(krf_d),
+                                      bf16_c(vrf_d), bf16_m(out_swa_d), bs, qh, kvh, hd, nullptr,
+                                      k_prefix, k_full_ring, k_swa_ring, false, ctx.stream.get(),
+                                      ws_d.get(), ws_b);
+    ctx.sync();
+    const auto out_full_h = bf16_download(out_full_d);
+    const auto out_swa_h = bf16_download(out_swa_d);
+    SEPPIA_TEST_CHECK(out_full_h[0] > 6.5f);
+    SEPPIA_TEST_CHECK(out_swa_h[0] < 0.05f);
+    (void)krs_d;
+    (void)vrs_d;
+}
+
+void test_grouped_conv_k4_3072(GpuContext& ctx) {
+    Rng rng(9102);
+    const int tokens = 16, hidden = 3072, block_size = 16, taps = 4, group_size = 16;
+    const int ng = hidden / group_size, delta_stride = 2 * taps * ng;
+
+    const auto x_f = randn_bf16(rng, tokens * hidden, 0.35);
+    const auto d_f = randn_bf16(rng, tokens * delta_stride, 0.2);
+    const auto b_f = randn_bf16(rng, 2 * taps * hidden, 0.35);
+    const auto res_f = randn_bf16(rng, tokens * hidden, 0.35);
+    const auto nw_f = randn_bf16(rng, hidden, 1.0);
+    constexpr float k_eps = 1e-5f;
+
+    DeviceArray<uint16_t> x_d(to_bf16(x_f)), d_d(to_bf16(d_f)), b_d(to_bf16(b_f));
+    DeviceArray<uint16_t> nw_d(to_bf16(nw_f)), res_d(to_bf16(res_f));
+    DeviceArray<uint16_t> out_d(tokens * hidden), h_out_d(tokens * hidden);
+
+    dflash2::kernels::grouped_conv(bf16_c(x_d), bf16_c(d_d), bf16_c(b_d), bf16_m(out_d), tokens,
+                                   hidden, block_size, taps, group_size, delta_stride, 0, false,
+                                   ctx.stream.get());
+    dflash2::kernels::grouped_conv_add_norm(
+        bf16_c(x_d), bf16_c(d_d), bf16_c(b_d) + static_cast<std::size_t>(taps) * hidden,
+        bf16_c(nw_d), bf16_m(res_d), bf16_m(h_out_d), tokens, hidden, block_size, taps, group_size,
+        delta_stride, taps * ng, k_eps, ctx.stream.get());
+    ctx.sync();
+
+    const auto ref0 = grouped_conv_ref(
+        to_f64(x_f), to_f64(d_f),
+        to_f64(std::vector<float>(b_f.begin(), b_f.begin() + taps * hidden)), tokens, hidden,
+        block_size, taps, group_size, delta_stride, 0);
+    SEPPIA_TEST_CHECK(
+        (OracleCheck{"dflash2_grouped_conv_k4_3072", 1.5e-2, 1.5e-2, 1.0})(bf16_download(out_d),
+                                                                           ref0));
+
+    auto ref1 = grouped_conv_ref(
+        to_f64(x_f), to_f64(d_f),
+        to_f64(std::vector<float>(b_f.begin() + taps * hidden, b_f.end())), tokens, hidden,
+        block_size, taps, group_size, delta_stride, taps * ng);
+    std::vector<double> h_ref(static_cast<std::size_t>(tokens) * hidden, 0.0);
+    for (int t = 0; t < tokens; ++t) {
+        double ss = 0.0;
+        for (int c = 0; c < hidden; ++c) {
+            const std::size_t idx = static_cast<std::size_t>(t) * hidden + c;
+            ref1[idx] += static_cast<double>(res_f[idx]);
+            ss += ref1[idx] * ref1[idx];
+        }
+        const double inv = 1.0 / std::sqrt(ss / hidden + k_eps);
+        for (int c = 0; c < hidden; ++c) {
+            const std::size_t idx = static_cast<std::size_t>(t) * hidden + c;
+            h_ref[idx] = ref1[idx] * inv * static_cast<double>(nw_f[static_cast<std::size_t>(c)]);
+        }
+    }
+    SEPPIA_TEST_CHECK((OracleCheck{"dflash2_grouped_conv_add_norm_k4_3072", 2e-2, 2e-2, 1.0})(
+        bf16_download(h_out_d), h_ref));
+}
+
+void test_gemv_topk_3072_and_q4_top32(GpuContext& ctx) {
+    Rng rng(9103);
+    constexpr int k_cols = 3072;
+    constexpr int k_vocab = 2048;
+    constexpr int k_m = 8;
+    constexpr int k_top_k = 32;
+
+    const auto x_f = randn_bf16(rng, k_m * k_cols, 0.25);
+    const auto w_f = randn_bf16(rng, k_vocab * k_cols, 0.25);
+    DeviceArray<uint16_t> x_d(to_bf16(x_f)), w_bf16_d(to_bf16(w_f));
+    const auto ref_logits = ref_gemv(x_f, to_f64(w_f), k_m, k_vocab, k_cols);
+
+    const gpu::Paths paths{};
+    const int n_blocks = seppia::kernels::dense::gemv_topk_blocks(k_vocab);
+    DeviceArray<float> stage_vals_d(static_cast<std::size_t>(k_m) * n_blocks * k_top_k);
+    DeviceArray<int32_t> stage_ids_d(static_cast<std::size_t>(k_m) * n_blocks * k_top_k);
+    DeviceArray<int32_t> out_ids_d(k_m * k_top_k);
+    DeviceArray<float> out_vals_d(k_m * k_top_k);
+
+    for (weights::DenseFormat fmt :
+         {weights::DenseFormat::bf16, weights::DenseFormat::int8, weights::DenseFormat::fp8}) {
+        if (fmt == weights::DenseFormat::fp8 && !ctx.facts.has_fp8) continue;
+        DeviceArray<uint8_t> q_d(static_cast<std::size_t>(k_vocab) * k_cols);
+        DeviceArray<float> s_d(k_vocab);
+        weights::Dense w_desc{};
+        w_desc.rows = k_vocab;
+        w_desc.cols = k_cols;
+        w_desc.format = fmt;
+        if (fmt == weights::DenseFormat::bf16) {
+            w_desc.data = w_bf16_d.get();
+        } else if (fmt == weights::DenseFormat::int8) {
+            seppia::kernels::dense::quantize_int8_rows(w_bf16_d.get(), k_vocab, k_cols, q_d.get(),
+                                                       s_d.get(), ctx.stream.get());
+            w_desc.data = q_d.get();
+            w_desc.scales = s_d.get();
+        } else {
+            seppia::kernels::dense::quantize_fp8_rows(w_bf16_d.get(), k_vocab, k_cols, q_d.get(),
+                                                      s_d.get(), ctx.stream.get());
+            w_desc.data = q_d.get();
+            w_desc.scales = s_d.get();
+        }
+        std::vector<double> fmt_ref_logits = ref_logits;
+        if (fmt != weights::DenseFormat::bf16) {
+            DeviceArray<uint16_t> w_deq(static_cast<std::size_t>(k_vocab) * k_cols);
+            seppia::kernels::dense::dequant_rows(w_desc, w_deq.get(), ctx.stream.get());
+            ctx.sync();
+            fmt_ref_logits = ref_gemv(x_f, to_f64(bf16_download(w_deq)), k_m, k_vocab, k_cols);
+        }
+        seppia::kernels::dense::gemv_topk(bf16_c(x_d), k_m, k_cols, w_desc, k_vocab, k_top_k,
+                                          stage_vals_d.get(), stage_ids_d.get(), ctx.facts, paths,
+                                          ctx.stream.get());
+        dflash2::kernels::topk_merge(stage_vals_d.get(), stage_ids_d.get(), k_m, n_blocks, k_top_k,
+                                     1.0f, 0.0f, out_ids_d.get(), out_vals_d.get(),
+                                     ctx.stream.get(), nullptr);
+        ctx.sync();
+        const auto got_ids = out_ids_d.download();
+        const auto got_vals = out_vals_d.download();
+        for (int mi = 0; mi < k_m; ++mi) {
+            std::vector<int> order(k_vocab);
+            std::iota(order.begin(), order.end(), 0);
+            std::partial_sort(order.begin(), order.begin() + k_top_k, order.end(),
+                              [&](int a, int b) {
+                                  const double va =
+                                      fmt_ref_logits[static_cast<std::size_t>(mi) * k_vocab + a];
+                                  const double vb =
+                                      fmt_ref_logits[static_cast<std::size_t>(mi) * k_vocab + b];
+                                  return va != vb ? va > vb : a < b;
+                              });
+            SEPPIA_TEST_EQ(got_ids[static_cast<std::size_t>(mi) * k_top_k], order[0]);
+            for (int k = 1; k < k_top_k; ++k) {
+                SEPPIA_TEST_CHECK(got_vals[static_cast<std::size_t>(mi) * k_top_k + k - 1] >=
+                                  got_vals[static_cast<std::size_t>(mi) * k_top_k + k] - 1e-5f);
+            }
+        }
+    }
+
+    for (int hot_count : {32, 600}) {
+        const int prefix_vocab = k_vocab - hot_count;
+        const std::size_t q4_bytes = dflash2::q4_lm_head_bytes(prefix_vocab, k_cols);
+        DeviceArray<uint8_t> q4_tiles_d(q4_bytes);
+        weights::Dense hot_w{w_bf16_d.get(), nullptr, nullptr, nullptr, k_vocab, k_cols, 0,
+                             weights::DenseFormat::bf16};
+        dflash2::kernels::repack_to_q4_tiles(hot_w, prefix_vocab, q4_tiles_d.get(),
+                                             ctx.stream.get());
+        const int n_q4_blocks = dflash2::q4_topk_blocks(prefix_vocab);
+        const int n_hot_blocks = dflash2::q4_hot_tail_blocks(hot_count);
+        const int total_chunks = n_q4_blocks + n_hot_blocks;
+        DeviceArray<int32_t> q8_qs_d(static_cast<std::size_t>(k_m) * (k_cols >> 5) * 8u);
+        DeviceArray<float> q8_d_d(static_cast<std::size_t>(k_m) * (k_cols >> 5));
+        DeviceArray<float> sv_d(static_cast<std::size_t>(k_m) * total_chunks * k_top_k);
+        DeviceArray<int32_t> si_d(static_cast<std::size_t>(k_m) * total_chunks * k_top_k);
+
+        dflash2::kernels::q4_lm_head_topk(bf16_c(x_d), k_m, k_cols, q4_tiles_d.get(), prefix_vocab,
+                                          hot_w, k_vocab, k_top_k, q8_qs_d.get(), q8_d_d.get(),
+                                          sv_d.get(), si_d.get(), ctx.stream.get());
+        dflash2::kernels::topk_merge(sv_d.get(), si_d.get(), k_m, total_chunks, k_top_k, 1.0f, 0.0f,
+                                     out_ids_d.get(), out_vals_d.get(), ctx.stream.get(), nullptr);
+        ctx.sync();
+        const auto got_ids = out_ids_d.download();
+        const auto got_vals = out_vals_d.download();
+        for (int mi = 0; mi < k_m; ++mi) {
+            std::vector<int> order(k_vocab);
+            std::iota(order.begin(), order.end(), 0);
+            std::partial_sort(order.begin(), order.begin() + 5, order.end(), [&](int a, int b) {
+                return ref_logits[static_cast<std::size_t>(mi) * k_vocab + a] >
+                       ref_logits[static_cast<std::size_t>(mi) * k_vocab + b];
+            });
+            bool top1_in_top3 = false;
+            for (int k = 0; k < 3; ++k) {
+                if (got_ids[static_cast<std::size_t>(mi) * k_top_k + k] == order[0]) {
+                    top1_in_top3 = true;
+                }
+            }
+            SEPPIA_TEST_CHECK(top1_in_top3);
+            for (int k = 0; k < k_top_k; ++k) {
+                const int32_t id = got_ids[static_cast<std::size_t>(mi) * k_top_k + k];
+                SEPPIA_TEST_CHECK(id >= 0 && id < k_vocab);
+                SEPPIA_TEST_CHECK(std::isfinite(got_vals[static_cast<std::size_t>(mi) * k_top_k + k]));
+                if (k > 0) {
+                    SEPPIA_TEST_CHECK(got_vals[static_cast<std::size_t>(mi) * k_top_k + k - 1] >=
+                                      got_vals[static_cast<std::size_t>(mi) * k_top_k + k] - 1e-5f);
+                }
+            }
+        }
+    }
+}
+
+void test_selector_tree_top32_and_slots(GpuContext& ctx) {
+    Rng rng(1337);
+    constexpr int k_nodes = seppia::kernels::k_max_tree_nodes;
+    constexpr int k_slots = k_nodes - 1;
+    const int block_slots = 15;
+    const int top_k = 32;
+    const int rank = 256;
+    const int vocab = 512;
+    const int32_t anchor = 17;
+
+    std::vector<int32_t> cand_ids(static_cast<std::size_t>(block_slots) * top_k);
+    std::vector<float> unary_f(static_cast<std::size_t>(block_slots) * top_k, -4.0f);
+    for (int s = 0; s < block_slots; ++s) {
+        for (int c = 0; c < top_k; ++c) {
+            cand_ids[static_cast<std::size_t>(s) * top_k + c] = (s * 41 + c * 13 + 7) % vocab;
+            unary_f[static_cast<std::size_t>(s) * top_k + c] =
+                static_cast<float>(rng.normal() * 0.6);
+        }
+        unary_f[static_cast<std::size_t>(s) * top_k + 25] = 4.2f;
+        unary_f[static_cast<std::size_t>(s) * top_k + 29] = 3.8f;
+        unary_f[static_cast<std::size_t>(s) * top_k + 31] = 3.5f;
+    }
+
+    const auto h_f = randn_bf16(rng, block_slots * rank, 0.15);
+    const auto pred_f = randn_bf16(rng, vocab * rank, 0.15);
+    const auto succ_f = randn_bf16(rng, vocab * rank, 0.15);
+    DeviceArray<int32_t> cand_dev(cand_ids);
+    DeviceArray<float> unary_dev(unary_f);
+    DeviceArray<uint16_t> h_dev(to_bf16(h_f));
+    DeviceArray<uint16_t> pred_dev(to_bf16(pred_f));
+    DeviceArray<uint16_t> succ_dev(to_bf16(succ_f));
+    const weights::Dense pred_w{pred_dev.get(), nullptr, nullptr, nullptr, vocab, rank, 0,
+                                weights::DenseFormat::bf16};
+    const weights::Dense succ_w{succ_dev.get(), nullptr, nullptr, nullptr, vocab, rank, 0,
+                                weights::DenseFormat::bf16};
+
+    const float tree_temp = 1.25f;
+    const float depth_decay = 0.95f;
+    const int max_width = 4;
+    DeviceArray<DeviceParams> p_dev(1);
+    dflash2::kernels::set_params(p_dev.get(), anchor, nullptr, 0, 16, 0, 0.0f, ctx.stream.get(), 0,
+                                 1.0f, 0ULL, tree_temp, depth_decay, max_width);
+    dflash2::kernels::selector_tree(cand_dev.get(), unary_dev.get(), bf16_c(h_dev), pred_w, succ_w,
+                                    p_dev.get(), block_slots, top_k, rank, 0.0f, ctx.stream.get());
+    ctx.sync();
+
+    const DeviceParams got = p_dev.download()[0];
+    SEPPIA_TEST_EQ(got.tree_spec.num_nodes, k_nodes);
+    SEPPIA_TEST_EQ(got.tree_spec.tokens[0], anchor);
+    SEPPIA_TEST_EQ(got.draft_count, k_slots);
+
+    const auto hd = to_f64(h_f), pd = to_f64(pred_f), sd = to_f64(succ_f);
+    std::array<int32_t, k_nodes> raw_tok{};
+    std::array<int, k_nodes> raw_par{}, raw_dep{}, raw_nch{};
+    std::array<double, k_nodes> raw_prob{};
+    std::array<std::array<double, 32>, k_nodes> cand_prob{};
+    std::array<std::array<uint8_t, 32>, k_nodes> cand_used{};
+    for (auto& row : cand_used) row.fill(1);
+    raw_tok[0] = anchor;
+    raw_par[0] = -1;
+    raw_dep[0] = 0;
+    raw_nch[0] = 0;
+    raw_prob[0] = 1.0;
+    int expand_u = 0;
+    bool picked_high_idx = false;
+    for (int step = 0; step < k_slots; ++step) {
+        if (expand_u >= 0) {
+            const int s = raw_dep[expand_u];
+            const int32_t ptok = raw_tok[expand_u];
+            std::array<double, 32> sc{};
+            double mx = -1e30;
+            for (int c = 0; c < top_k; ++c) {
+                const int32_t ctok = cand_ids[static_cast<std::size_t>(s) * top_k + c];
+                double dot = 0.0;
+                for (int r = 0; r < rank; ++r) {
+                    dot += hd[static_cast<std::size_t>(s) * rank + r] *
+                           pd[static_cast<std::size_t>(ptok) * rank + r] *
+                           sd[static_cast<std::size_t>(ctok) * rank + r];
+                }
+                sc[c] = unary_f[static_cast<std::size_t>(s) * top_k + c] + dot;
+                mx = std::max(mx, sc[c]);
+            }
+            double sum_e = 0.0;
+            std::array<double, 32> ev{};
+            for (int c = 0; c < top_k; ++c) {
+                ev[c] = std::exp((sc[c] - mx) / tree_temp);
+                sum_e += ev[c];
+            }
+            for (int c = 0; c < top_k; ++c) {
+                cand_prob[expand_u][c] = ev[c] * ((raw_prob[expand_u] * depth_decay) / sum_e);
+                cand_used[expand_u][c] = 0;
+            }
+        }
+        double best_p = -1.0;
+        int best_u = 0, best_c = 0;
+        for (int u = 0; u <= step; ++u) {
+            if (raw_dep[u] >= k_slots || raw_nch[u] >= max_width) continue;
+            for (int c = 0; c < top_k; ++c) {
+                if (cand_used[u][c] == 0 && cand_prob[u][c] > best_p) {
+                    best_p = cand_prob[u][c];
+                    best_u = u;
+                    best_c = c;
+                }
+            }
+        }
+        if (best_c >= 16) picked_high_idx = true;
+        const int v = step + 1;
+        const int s_par = raw_dep[best_u];
+        cand_used[best_u][best_c] = 1;
+        raw_nch[best_u]++;
+        raw_tok[v] = cand_ids[static_cast<std::size_t>(s_par) * top_k + best_c];
+        raw_par[v] = best_u;
+        raw_dep[v] = s_par + 1;
+        raw_nch[v] = 0;
+        raw_prob[v] = best_p;
+        expand_u = (raw_dep[v] < k_slots && step < k_slots - 1) ? v : -1;
+    }
+    SEPPIA_TEST_CHECK(picked_high_idx);
+    std::vector<int32_t> got_toks(got.tree_spec.tokens, got.tree_spec.tokens + k_nodes);
+    std::vector<int32_t> ref_toks(raw_tok.begin(), raw_tok.end());
+    std::sort(got_toks.begin(), got_toks.end());
+    std::sort(ref_toks.begin(), ref_toks.end());
+    SEPPIA_TEST_CHECK(got_toks == ref_toks);
+
+    const int num_slots = 2;
+    const int b_rows = num_slots * k_slots;
+    std::vector<int32_t> bcand(static_cast<std::size_t>(b_rows) * top_k);
+    std::vector<float> bunary(static_cast<std::size_t>(b_rows) * top_k);
+    for (int bi = 0; bi < num_slots; ++bi) {
+        for (int s = 0; s < k_slots; ++s) {
+            const std::size_t dst = static_cast<std::size_t>(bi * k_slots + s) * top_k;
+            const std::size_t src = static_cast<std::size_t>(s) * top_k;
+            std::copy_n(cand_ids.begin() + src, top_k, bcand.begin() + dst);
+            std::copy_n(unary_f.begin() + src, top_k, bunary.begin() + dst);
+        }
+    }
+    std::vector<float> bh_f(static_cast<std::size_t>(b_rows) * rank);
+    for (int bi = 0; bi < num_slots; ++bi) {
+        std::copy_n(h_f.begin(), static_cast<std::size_t>(k_slots) * rank,
+                    bh_f.begin() + static_cast<std::size_t>(bi * k_slots) * rank);
+    }
+    DeviceArray<int32_t> bcand_dev(bcand);
+    DeviceArray<float> bunary_dev(bunary);
+    DeviceArray<uint16_t> bh_dev(to_bf16(bh_f));
+    BatchDeviceParams bp{};
+    bp.in.num_slots = num_slots;
+    bp.in.block_size = k_nodes;
+    bp.in.anchor_tokens[0] = anchor;
+    bp.in.anchor_tokens[1] = anchor;
+    bp.in.temperatures[0] = 0.0f;
+    bp.in.temperatures[1] = 0.0f;
+    DeviceArray<BatchDeviceParams> bp_dev(std::vector<BatchDeviceParams>{bp});
+    dflash2::kernels::selector_tree_slots(bcand_dev.get(), bunary_dev.get(), bf16_c(bh_dev), pred_w,
+                                          succ_w, bp_dev.get(), num_slots, k_slots, top_k, rank,
+                                          0.0f, ctx.stream.get());
+    ctx.sync();
+    const BatchDeviceParams bgot = bp_dev.download()[0];
+    for (int bi = 0; bi < num_slots; ++bi) {
+        SEPPIA_TEST_EQ(bgot.out.draft_counts[bi], k_slots);
+        SEPPIA_TEST_EQ(bgot.out.slot_trees[bi].num_nodes, k_nodes);
+        for (int n = 0; n < k_nodes; ++n) {
+            SEPPIA_TEST_EQ(bgot.out.slot_trees[bi].tokens[n], got.tree_spec.tokens[n]);
+            SEPPIA_TEST_EQ(bgot.out.slot_trees[bi].parent[n], got.tree_spec.parent[n]);
+        }
+    }
+}
+
+void test_slot_tau_slope_and_f64_residual(GpuContext& ctx) {
+    const int slots = 7;
+    const int top_k = 8;
+    const int rank = 128;
+    const int vocab = 64;
+    std::vector<int32_t> cand_ids(slots * top_k);
+    std::vector<float> unary(slots * top_k, 0.0f);
+    for (int s = 0; s < slots; ++s) {
+        for (int c = 0; c < top_k; ++c) {
+            cand_ids[s * top_k + c] = c + 1;
+            unary[s * top_k + c] = (c == 0) ? 2.0f : (c == 1 ? 1.0f : -10.0f);
+        }
+    }
+    DeviceArray<int32_t> cand_dev(cand_ids), out_toks(slots), out_cnt(1),
+        sp_ids(slots * k_max_top_k), topk_dev(std::vector<int32_t>{top_k});
+    DeviceArray<float> unary_dev(unary), out_conf(slots), sp_probs(slots * k_max_top_k),
+        temp_dev(std::vector<float>{1.0f}), topp_dev(std::vector<float>{1.0f});
+    DeviceArray<uint64_t> seed_dev(std::vector<uint64_t>{42ULL});
+    DeviceArray<uint16_t> zero_h(std::vector<uint16_t>(slots * rank, 0u));
+    DeviceArray<uint16_t> zero_cb(std::vector<uint16_t>(vocab * rank, 0u));
+    const weights::Dense z_w{zero_cb.get(), nullptr, nullptr, nullptr, vocab, rank, 0,
+                             weights::DenseFormat::bf16};
+
+    dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(), bf16_c(zero_h), z_w, z_w,
+                                    nullptr, 1, temp_dev.get(), 0.0f, slots, top_k, rank, 0.0f,
+                                    out_toks.get(), out_cnt.get(), out_conf.get(), 0.0f,
+                                    ctx.stream.get(), topk_dev.get(), topp_dev.get(),
+                                    seed_dev.get(), sp_ids.get(), sp_probs.get());
+    ctx.sync();
+    const auto sp = sp_probs.download();
+    const float p0_first = sp[0];
+    const float p0_last = sp[6 * k_max_top_k];
+    const double exp_first = 1.0 / (1.0 + std::exp(-1.0 / k_draft_temp_scale));
+    const double exp_last =
+        1.0 / (1.0 + std::exp(-1.0 / (k_draft_temp_scale + 6.0 * k_slot_tau_slope)));
+    SEPPIA_TEST_NEAR(p0_first, exp_first, 1e-4);
+    SEPPIA_TEST_NEAR(p0_last, exp_last, 1e-4);
+    SEPPIA_TEST_CHECK(p0_first > p0_last + 0.01f);
+
+    const int k = 4;
+    const std::vector<int32_t> tids = {10, 11, 12, 13, 10, 11, 12, 13};
+    const std::vector<float> tvals = {0.0f, 0.0f, -5.0f, -20.0f, 0.0f, 0.0f, -5.0f, -20.0f};
+    const double e0 = 1.0, e1 = 1.0, e2 = std::exp(-5.0), e3 = std::exp(-20.0);
+    const double z = e0 + e1 + e2 + e3;
+    const float p0 = static_cast<float>(e0 / z);
+    const float p2 = static_cast<float>(e2 / z);
+    const std::vector<int32_t> drafts = {11};
+    const std::vector<int32_t> sids = {10, 11, 12, 13};
+    const std::vector<float> sprobs = {p0 - 2.0e-6f, 1.0f, p2, 0.0f};
+    DeviceArray<int32_t> d_tids(tids), d_drafts(drafts), d_sids(sids);
+    DeviceArray<float> d_tvals(tvals), d_sprobs(sprobs);
+    DeviceArray<seppia::kernels::head::AcceptResult> d_acc(1);
+    draft::Proposal prop{};
+    prop.tokens_dev = d_drafts.get();
+    prop.max_tokens = 1;
+    prop.host_count = 1;
+    prop.sparse_ids_dev = d_sids.get();
+    prop.sparse_probs_dev = d_sprobs.get();
+    prop.sparse_stride_elems = k;
+    prop.sparse_k_elems = k;
+    seppia::kernels::head::SamplingParams sparams{};
+    sparams.temperature = 1.0f;
+    sparams.top_k = k;
+    sparams.top_p = 1.0f;
+    seppia::kernels::head::SamplerRng srng{777ULL, 0ULL};
+    int rejected_count = 0;
+    int hit_tok10 = 0;
+    for (int trial = 0; trial < 128; ++trial) {
+        seppia::kernels::head::verify_accept_topk(d_tids.get(), d_tvals.get(), 2, k, prop, sparams,
+                                                  srng, d_acc.get(), ctx.stream.get());
+        ctx.sync();
+        const auto res = d_acc.download()[0];
+        if (res.accepted == 0) {
+            ++rejected_count;
+            if (res.next == 10) ++hit_tok10;
+        }
+    }
+    SEPPIA_TEST_CHECK(rejected_count >= 30);
+    SEPPIA_TEST_EQ(hit_tok10, rejected_count);
+}
+
 }  // namespace
 
 int main() {
@@ -1842,5 +2433,10 @@ int main() {
         test_selector_tree_suffix_hint_graft(ctx);
         test_fused_norm_rope_and_conv(ctx);
         test_adversarial_sentinel_guards(ctx);
+        test_nope_and_mixed_rings(ctx);
+        test_grouped_conv_k4_3072(ctx);
+        test_gemv_topk_3072_and_q4_top32(ctx);
+        test_selector_tree_top32_and_slots(ctx);
+        test_slot_tau_slope_and_f64_residual(ctx);
     });
 }

@@ -32,6 +32,9 @@ struct LayerWeights {
     nn::RmsNorm<__nv_bfloat16> k_norm{};
     nn::Linear qkv_proj{};
     nn::Linear kv_proj{};
+    nn::Linear q_proj{};
+    nn::Linear k_proj{};
+    nn::Linear v_proj{};
     nn::Linear o_proj{};
     nn::Mlp mlp{};
     nn::Linear attn_conv_proj{};
@@ -40,6 +43,8 @@ struct LayerWeights {
     const __nv_bfloat16* mlp_conv_base = nullptr;
     __nv_bfloat16* k_ring = nullptr;
     __nv_bfloat16* v_ring = nullptr;
+
+    bool has_split_qkv() const noexcept { return q_proj.w.data != nullptr; }
 };
 
 static_assert(std::is_trivially_copyable_v<LayerWeights>);
@@ -147,10 +152,12 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
                                         const weights::Dense& unembed, int valid_vocab = 0,
                                         bool with_strip_map = false, int map_strips = 0,
                                         int batch_num_slots = 0, int batch_block_size = 0,
-                                        bool with_compact_q4 = false);
+                                        bool with_compact_q4 = false,
+                                        const WeightFormatSpec* format_spec = nullptr);
 
 std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
-                                         int max_chunk_rows = k_ctx_chunk_rows);
+                                         int max_chunk_rows = k_ctx_chunk_rows,
+                                         const WeightFormatSpec* format_spec = nullptr);
 
 class DFlash2 final : public draft::Drafter {
   public:
@@ -174,6 +181,9 @@ class DFlash2 final : public draft::Drafter {
                                    std::span<const int16_t> row_indices = {}) noexcept override;
     bool emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream) override;
     int max_tokens() const noexcept override { return max_tokens_; }
+    int max_verify_nodes() const noexcept override {
+        return max_verify_nodes_ > 0 ? max_verify_nodes_ : (max_tokens_ + 1);
+    }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override;
 
@@ -213,11 +223,13 @@ class DFlash2 final : public draft::Drafter {
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
     void set_sampling(int32_t top_k, float top_p) noexcept override;
     bool supports_tree_mode() const noexcept override {
-        return cfg_.block_size == seppia::kernels::k_max_tree_nodes && max_tokens_ == 7 &&
-               cfg_.selector_top_k <= 16;
+        return cfg_.block_size >= seppia::kernels::k_max_tree_nodes &&
+               max_tokens_ >= seppia::kernels::k_max_tree_nodes - 1 &&
+               cfg_.selector_top_k <= k_max_top_k;
     }
     void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
                        int max_width) noexcept override;
+    void set_max_verify_nodes(int max_nodes) noexcept override;
     void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override;
     int cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_offset, float temperature,
                              uint64_t seed, std::span<int32_t> out_tokens,
@@ -274,6 +286,7 @@ class DFlash2 final : public draft::Drafter {
                       float temperature, uint64_t seed, Stream stream);
     void ensure_graph(Stream stream);
     void ensure_tree_graph(Stream stream);
+    void launch_draft_graph(Stream stream);
 
     Config cfg_{};
     gpu::Facts facts_{};
@@ -284,7 +297,13 @@ class DFlash2 final : public draft::Drafter {
     float step_cost_ratio_ = 0.0f;
     float c0_ratio_ = 0.0f;
     int ring_slots_ = 0;
+    int full_ring_cap_ = 0;
+    std::vector<int> layer_ring_slots_;
+    std::vector<std::size_t> layer_kv_bytes_;
+    std::vector<std::size_t> layer_kv_offset_;
     int max_tokens_ = 0;
+    int base_max_tokens_ = 0;
+    int max_verify_nodes_ = 0;
     int valid_vocab_ = 0;
     int vocab_override_ = 0;
     int length_ = 0;
