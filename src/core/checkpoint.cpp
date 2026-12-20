@@ -61,7 +61,13 @@ std::filesystem::path make_gguf_shard_path(const std::filesystem::path& sample_p
                parse::format_numbered_shard(shard, idx_1based, os::path_utf8(sample_path.extension())));
 }
 
-std::vector<std::filesystem::path> discover_split_gguf_all(const std::filesystem::path& path) {
+std::optional<uint64_t> read_gguf_split_count(const std::filesystem::path& path) {
+    const gguf::File gf(path);
+    return gf.kv_u64("split.count");
+}
+
+std::vector<std::filesystem::path> discover_split_gguf_all(const std::filesystem::path& path,
+                                                           bool allow_partial_trailing = false) {
     namespace fs = std::filesystem;
     const std::string fname = os::path_utf8(path.filename());
     const auto shard = parse::numbered_shard(fname, ".gguf");
@@ -69,16 +75,41 @@ std::vector<std::filesystem::path> discover_split_gguf_all(const std::filesystem
 
     std::vector<fs::path> all;
     all.reserve(shard->total);
+    uint32_t first_missing = 0;
+    fs::path first_missing_path;
+    bool has_later_after_missing = false;
     for (uint32_t k = 1; k <= shard->total; ++k) {
         const fs::path cand = make_gguf_shard_path(path, *shard, k);
         std::error_code ec;
-        if (!fs::is_regular_file(cand, ec)) {
-            throw std::runtime_error("missing split GGUF shard " + std::to_string(k) + " of " +
-                                     std::to_string(shard->total) + ": " + os::path_utf8(cand));
+        if (fs::is_regular_file(cand, ec)) {
+            if (first_missing == 0) {
+                all.push_back(cand);
+            } else {
+                has_later_after_missing = true;
+            }
+        } else if (first_missing == 0) {
+            first_missing = k;
+            first_missing_path = cand;
         }
-        all.push_back(cand);
     }
-    return all;
+    if (first_missing == 0) return all;
+
+    const std::optional<uint64_t> split_count = read_gguf_split_count(path);
+    if (!split_count.has_value() || *split_count <= 1) {
+        log::info("checkpoint: " + fname + " has split filename but GGUF split.count=" +
+                  (split_count.has_value() ? std::to_string(*split_count) : std::string("none")) +
+                  "; loading as single-file GGUF");
+        return {path};
+    }
+    if (allow_partial_trailing && first_missing > 1 && !has_later_after_missing) {
+        log::info("checkpoint: " + fname + " missing trailing split GGUF shard(s) starting at " +
+                  std::to_string(first_missing) + " of " + std::to_string(shard->total) +
+                  "; continuing with external override");
+        return all;
+    }
+    throw std::runtime_error("missing split GGUF shard " + std::to_string(first_missing) +
+                             " of " + std::to_string(shard->total) + ": " +
+                             os::path_utf8(first_missing_path));
 }
 
 std::string split_key(const parse::NumberedShard& info) {
@@ -177,20 +208,28 @@ std::size_t checked_numel(const std::vector<int64_t>& shape, const std::string& 
     return n;
 }
 
-void validate_split_gguf_metadata(const std::vector<const gguf::File*>& shards) {
+void validate_split_gguf_metadata(const std::vector<const gguf::File*>& shards,
+                                  bool allow_partial_trailing = false) {
     if (shards.size() <= 1) return;
     const uint64_t expected_count = static_cast<uint64_t>(shards.size());
+    std::optional<uint64_t> declared_split_count;
     uint64_t total_tensors = 0;
     for (std::size_t i = 0; i < shards.size(); ++i) {
         const gguf::File& gf = *shards[i];
         total_tensors += static_cast<uint64_t>(gf.tensors().size());
         if (const auto sc = gf.kv_u64("split.count")) {
-            if (*sc > std::numeric_limits<uint32_t>::max() || *sc != expected_count) {
+            const bool count_ok =
+                allow_partial_trailing
+                    ? (*sc >= expected_count &&
+                       (!declared_split_count.has_value() || *sc == *declared_split_count))
+                    : (*sc == expected_count);
+            if (*sc > std::numeric_limits<uint32_t>::max() || !count_ok) {
                 throw std::runtime_error("split GGUF " + os::path_utf8(gf.path()) +
                                          ": split.count mismatch (expected " +
-                                         std::to_string(expected_count) + ", got " +
-                                         std::to_string(*sc) + ")");
+                                         std::to_string(declared_split_count.value_or(expected_count)) +
+                                         ", got " + std::to_string(*sc) + ")");
             }
+            if (!declared_split_count.has_value()) declared_split_count = *sc;
         }
         if (const auto sn = gf.kv_u64("split.no")) {
             if (*sn > std::numeric_limits<uint32_t>::max() || *sn != static_cast<uint64_t>(i)) {
@@ -201,7 +240,9 @@ void validate_split_gguf_metadata(const std::vector<const gguf::File*>& shards) 
         }
     }
     if (const auto tc = shards.front()->kv_u64("split.tensors.count")) {
-        if (*tc > std::numeric_limits<uint32_t>::max() || *tc != total_tensors) {
+        const bool tensors_ok =
+            allow_partial_trailing ? (*tc >= total_tensors) : (*tc == total_tensors);
+        if (*tc > std::numeric_limits<uint32_t>::max() || !tensors_ok) {
             throw std::runtime_error("split GGUF " + os::path_utf8(shards.front()->path()) +
                                      ": split.tensors.count mismatch (expected " +
                                      std::to_string(total_tensors) + ", got " +
@@ -448,6 +489,8 @@ std::filesystem::path resolve_model_path(const std::filesystem::path& path) {
                 shard && shard->total > 1) {
                 const fs::path shard1 = make_gguf_shard_path(located, *shard, 1);
                 if (!fs::is_regular_file(shard1, ec)) {
+                    const std::optional<uint64_t> split_count = read_gguf_split_count(located);
+                    if (!split_count.has_value() || *split_count <= 1) return located;
                     throw std::runtime_error("missing split GGUF shard 1 of " +
                                              std::to_string(shard->total) + ": " +
                                              os::path_utf8(shard1));
@@ -610,20 +653,27 @@ Bundle::Bundle(const std::filesystem::path& path, const std::filesystem::path& e
 Bundle::Bundle(const std::filesystem::path& path, std::span<const std::filesystem::path> extra_paths,
                BundleOptions options)
     : path_(resolve_model_path(path)) {
+    bool has_extra = false;
+    for (const std::filesystem::path& extra : extra_paths) {
+        if (!extra.empty()) {
+            has_extra = true;
+            break;
+        }
+    }
     std::vector<std::filesystem::path> loaded_sources;
     auto add_once = [&](const std::filesystem::path& p, bool is_primary, bool external,
-                        bool allow_override) {
+                        bool allow_override, bool allow_partial_trailing) {
         const std::filesystem::path key = canonical_file_key(p);
         if (std::find(loaded_sources.begin(), loaded_sources.end(), key) != loaded_sources.end()) {
             return;
         }
-        add_source(p, is_primary, external, allow_override);
+        add_source(p, is_primary, external, allow_override, allow_partial_trailing);
         loaded_sources.push_back(key);
     };
-    add_once(path_, true, false, false);
+    add_once(path_, true, false, false, options.allow_override && has_extra);
     for (const std::filesystem::path& extra : extra_paths) {
         if (extra.empty()) continue;
-        add_once(resolve_model_path(extra), false, true, options.allow_override);
+        add_once(resolve_model_path(extra), false, true, options.allow_override, false);
     }
 }
 
@@ -632,7 +682,7 @@ Bundle::Bundle(Bundle&&) noexcept = default;
 Bundle& Bundle::operator=(Bundle&&) noexcept = default;
 
 void Bundle::add_source(const std::filesystem::path& source_path, bool is_primary, bool external,
-                        bool allow_override) {
+                        bool allow_override, bool allow_partial_trailing) {
     if (pack::is_pack_file(source_path)) {
         auto pf = std::make_unique<pack::PackFile>(source_path);
         const pack::Section* gsec = pf->find_section("gguf");
@@ -652,7 +702,8 @@ void Bundle::add_source(const std::filesystem::path& source_path, bool is_primar
 
     if (is_gguf_file(source_path)) {
         if (is_primary) container_ = weights::Container::gguf;
-        const std::vector<std::filesystem::path> shards = discover_split_gguf_all(source_path);
+        const std::vector<std::filesystem::path> shards =
+            discover_split_gguf_all(source_path, allow_partial_trailing);
         check_shard_headroom(shards.size());
         std::vector<const gguf::File*> opened;
         opened.reserve(shards.size());
@@ -662,7 +713,7 @@ void Bundle::add_source(const std::filesystem::path& source_path, bool is_primar
             opened.push_back(gf.get());
             register_gguf(std::move(gf), external || i > 0, allow_override, seen);
         }
-        validate_split_gguf_metadata(opened);
+        validate_split_gguf_metadata(opened, allow_partial_trailing);
         return;
     }
 

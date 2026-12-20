@@ -1,4 +1,5 @@
 #include "models/qwen4/kernels.h"
+#include "models/qwen4/kernels/ple_dequant.cuh"
 #include "models/common/hybrid/kernels/device.cuh"
 
 #include "core/cuda_check.h"
@@ -543,47 +544,6 @@ dequant_ple_f32_kernel(const float* __restrict__ src, int elems, __nv_bfloat16* 
     dst[idx] = __float2bfloat16_rn(src[idx]);
 }
 
-template <weights::Storage k_fmt>
-__device__ __forceinline__ constexpr int ple_block_bytes() {
-    static_assert(k_fmt == weights::Storage::iq4_nl || k_fmt == weights::Storage::q4_1 ||
-                  k_fmt == weights::Storage::q8_0 || k_fmt == weights::Storage::fp8_e4m3 ||
-                  k_fmt == weights::Storage::bf16);
-    if constexpr (k_fmt == weights::Storage::bf16) return 64;
-    if constexpr (k_fmt == weights::Storage::fp8_e4m3) return 32;
-    if constexpr (k_fmt == weights::Storage::q8_0) return 34;
-    if constexpr (k_fmt == weights::Storage::q4_1) return 20;
-    return 18;
-}
-
-template <weights::Storage k_fmt>
-__device__ __forceinline__ __nv_bfloat16 ple_dequant_elem(const uint8_t* bp, int off,
-                                                          float fp8_scale = 1.0f) {
-    if constexpr (k_fmt == weights::Storage::fp8_e4m3) {
-        const float2 v = kernels::fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(bp[off]));
-        return __float2bfloat16_rn(v.x * fp8_scale);
-    } else if constexpr (k_fmt == weights::Storage::bf16) {
-        (void)fp8_scale;
-        return __ushort_as_bfloat16(kernels::load_u16_unaligned(bp + off * 2));
-    } else {
-        (void)fp8_scale;
-        const float d = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp));
-        if constexpr (k_fmt == weights::Storage::q8_0) {
-            return __float2bfloat16_rn(static_cast<float>(static_cast<int8_t>(bp[2 + off])) * d);
-        } else if constexpr (k_fmt == weights::Storage::q4_1) {
-            const float m = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp + 2));
-            const uint8_t qb = bp[4 + (off & 15)];
-            const uint8_t nib =
-                (off >= 16) ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
-            return __float2bfloat16_rn(static_cast<float>(nib) * d + m);
-        } else {
-            const uint8_t qb = bp[2 + (off & 15)];
-            const uint8_t nib =
-                (off >= 16) ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
-            return __float2bfloat16_rn(static_cast<float>(kernels::iq4nl_value(nib)) * d);
-        }
-    }
-}
-
 __global__ void __launch_bounds__(k_threads)
 dequant_ple_q4_1_kernel(const uint8_t* __restrict__ src, int elems,
                         __nv_bfloat16* __restrict__ dst) {
@@ -967,6 +927,27 @@ void launch_ple_uva_gather_dequant(const uint8_t* table_u8, const PleDeviceParam
     }
 }
 
+namespace {
+
+struct PleUvaLauncher {
+    const uint8_t* table_u8;
+    const PleDeviceParams& params;
+    const int32_t* tokens_dev;
+    const int32_t* prev_tokens_dev;
+    const int8_t* tree_parent_dev;
+    int tokens;
+    __nv_bfloat16* out_bf16;
+    cudaStream_t stream;
+
+    template <weights::Storage k_fmt>
+    void operator()() const {
+        launch_ple_uva_gather_dequant<k_fmt>(table_u8, params, tokens_dev, prev_tokens_dev,
+                                             tree_parent_dev, tokens, out_bf16, stream);
+    }
+};
+
+}  // namespace
+
 void ple_uva_gather_dequant(weights::Storage storage, const void* table_dev,
                             const PleDeviceParams& params, const int32_t* tokens_dev,
                             const int32_t* prev_tokens_dev, const int8_t* tree_parent_dev,
@@ -979,38 +960,14 @@ void ple_uva_gather_dequant(weights::Storage storage, const void* table_dev,
                      params.heads_per_ngram > 0 && params.head_dim > 0 &&
                      (params.head_dim % 32) == 0,
                  "qwen4::ple_uva_gather_dequant: invalid PleDeviceParams");
-    const auto* table_u8 = static_cast<const uint8_t*>(table_dev);
-    switch (storage) {
-        case weights::Storage::iq4_nl:
-            launch_ple_uva_gather_dequant<weights::Storage::iq4_nl>(
-                table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16,
-                stream);
-            break;
-        case weights::Storage::q4_1:
-            launch_ple_uva_gather_dequant<weights::Storage::q4_1>(
-                table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16,
-                stream);
-            break;
-        case weights::Storage::q8_0:
-            launch_ple_uva_gather_dequant<weights::Storage::q8_0>(
-                table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16,
-                stream);
-            break;
-        case weights::Storage::fp8_e4m3:
-            SEPPIA_CHECK(std::isfinite(params.fp8_scale) && params.fp8_scale > 0.0f,
-                         "qwen4::ple_uva_gather_dequant: invalid fp8_scale");
-            launch_ple_uva_gather_dequant<weights::Storage::fp8_e4m3>(
-                table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16,
-                stream);
-            break;
-        case weights::Storage::bf16:
-            launch_ple_uva_gather_dequant<weights::Storage::bf16>(
-                table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16,
-                stream);
-            break;
-        default:
-            SEPPIA_CHECK(false, "qwen4::ple_uva_gather_dequant: unsupported PLE storage");
+    if (storage == weights::Storage::fp8_e4m3) {
+        SEPPIA_CHECK(std::isfinite(params.fp8_scale) && params.fp8_scale > 0.0f,
+                     "qwen4::ple_uva_gather_dequant: invalid fp8_scale");
     }
+    const bool dispatched = dispatch_ple_uva_storage(
+        storage, PleUvaLauncher{static_cast<const uint8_t*>(table_dev), params, tokens_dev,
+                                prev_tokens_dev, tree_parent_dev, tokens, out_bf16, stream});
+    SEPPIA_CHECK(dispatched, "qwen4::ple_uva_gather_dequant: unsupported PLE storage");
 }
 
 void dequant_ple_scalar(const void* src, weights::Storage storage, float scale, int elems,
