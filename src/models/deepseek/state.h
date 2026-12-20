@@ -196,6 +196,10 @@ struct RuntimeState {
     std::vector<int32_t> host_top_idx_fallback;
     cuda::PinnedHost host_slot_idx_pinned;
     std::vector<int32_t> host_slot_idx_fallback;
+    cuda::PinnedHost nvme_wave_stage_pinned;
+    cuda::Event nvme_wave_stage_done;
+    bool nvme_wave_stage_busy = false;
+    bool nvme_wave_stage_tried = false;
     cuda::DeviceBuffer nvme_slot_idx_dev;
     GraphCache graphs;
     model::PrunedHead pruned_head;
@@ -215,6 +219,8 @@ struct RuntimeState {
     void rollback_draft_checkpoint(int start_pos, int total_verified, int n_accepted, Stream stream);
     int32_t* host_top_idx_buf(std::size_t count);
     int32_t* host_slot_idx_buf(std::size_t count);
+    void stage_nvme_wave_h2d(void* dev_dst, const void* host_src, std::size_t bytes,
+                             Stream stream);
 
     void reset(Stream stream);
     void clear_graphs() noexcept { graphs.clear(); }

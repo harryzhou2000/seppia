@@ -282,12 +282,12 @@ std::size_t fp8_a16_scratch_bytes(int rows, int cols, int m, const gpu::Facts& f
                                   bool pair_rows) noexcept {
     if (rows <= 0 || cols <= 0 || m <= 1) return 0;
     const int eff_m = std::min(m, k_fp8_a16_max_m);
-    return split_k_bytes(rows, cols, eff_m, facts.sms, pair_rows, false);
+    return split_k_bytes(rows, cols, eff_m, facts.sms, pair_rows, false, facts.has_clusters);
 }
 
 void fp8_a16_bf16(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16, int out_ld,
                   const Fp8A16Workspace& ws, const gpu::Facts& facts, const gpu::Paths& paths,
-                  Stream stream) {
+                  Stream stream, DenseEpilogue epi) {
     SEPPIA_CHECK(x_bf16 != nullptr && out_bf16 != nullptr && m > 0,
                  "dense::fp8_a16_bf16: invalid argument");
     validate_fp8_dense(w, true);
@@ -299,9 +299,18 @@ void fp8_a16_bf16(const void* x_bf16, int m, const weights::Dense& w, void* out_
     if (m > k_fp8_a16_max_m) note_fallback_once("m_gt_32_chunked");
     for (int off = 0; off < m; off += k_fp8_a16_max_m) {
         const int cur = std::min(k_fp8_a16_max_m, m - off);
-        StoreBf16 epi{dst + static_cast<std::size_t>(off) * ld, ld};
-        launch_epilogue(xp + static_cast<std::size_t>(off) * w.cols, cur, wv, w.rows, epi, ws,
-                        facts, paths, stream);
+        uint16_t* dst_off = dst + static_cast<std::size_t>(off) * ld;
+        const __nv_bfloat16* x_off = xp + static_cast<std::size_t>(off) * w.cols;
+        if (epi.kind == DenseEpilogueKind::add_residual) {
+            StoreBf16<DenseEpilogueKind::add_residual> out_epi{dst_off, ld, 0.0f};
+            launch_epilogue(x_off, cur, wv, w.rows, out_epi, ws, facts, paths, stream);
+        } else if (epi.kind == DenseEpilogueKind::squared_relu_tanh) {
+            StoreBf16<DenseEpilogueKind::squared_relu_tanh> out_epi{dst_off, ld, epi.act_clamp};
+            launch_epilogue(x_off, cur, wv, w.rows, out_epi, ws, facts, paths, stream);
+        } else {
+            StoreBf16<DenseEpilogueKind::none> out_epi{dst_off, ld, 0.0f};
+            launch_epilogue(x_off, cur, wv, w.rows, out_epi, ws, facts, paths, stream);
+        }
     }
 }
 

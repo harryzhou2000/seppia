@@ -138,6 +138,9 @@ NemochonkRuntime::~NemochonkRuntime() noexcept {
         if (state_->prefetch_stream_.get() != nullptr) {
             cuda::drain_teardown(state_->prefetch_stream_.get());
         }
+        if (state_->shared_stream_.get() != nullptr) {
+            cuda::drain_teardown(state_->shared_stream_.get());
+        }
         if (stream_.get() != nullptr) {
             cuda::clear_l2_access_window(stream_.get());
         }

@@ -1051,10 +1051,11 @@ void test_issue445_kv_grow_admits_reserved_ctx_above_initial_floor() {
         const plan::PoolPlanResult pres = plan::pool(pin);
         const models::ElasticCtxBounds b = models::resolve_elastic_ctx_bounds(
             pres.pool, bspec.page_tokens, mp.fitted_ctx_tokens);
-        SEPPIA_TEST_CHECK(b.initial_mapped_ctx_tokens <= 2048);
+        SEPPIA_TEST_CHECK(b.initial_mapped_ctx_tokens <= gpu::k_kv_grow_steady_tokens);
+        SEPPIA_TEST_CHECK(b.initial_mapped_ctx_tokens < b.reserved_ctx_tokens);
         SEPPIA_TEST_CHECK(b.reserved_ctx_tokens >= 65536);
 
-        for (int prompt_len : {4194, 65536}) {
+        for (int prompt_len : {4194, 16384, 65536}) {
             std::vector<int32_t> toks(static_cast<std::size_t>(prompt_len), 42);
             plan::validate(Prompt{toks, {}}, 32, Sampling{}, b.reserved_ctx_tokens, 2048, false, {},
                            false);

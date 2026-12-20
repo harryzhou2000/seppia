@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/blas/blas.h"
+#include "kernels/dense/dense.h"
 #include "nn/ctx.h"
 #include "nn/norm.h"
 #include "nn/tensor.h"
@@ -77,6 +78,9 @@ struct Linear {
     }
     void forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y,
                  const QuantAct* prefill_act = nullptr) const;
+    void forward_with_epilogue(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y,
+                               kernels::dense::DenseEpilogue epi,
+                               const QuantAct* prefill_act = nullptr) const;
 
     Tensor<__nv_bfloat16> operator()(Ctx& c, const RmsNorm<__nv_bfloat16>& norm,
                                      Tensor<const __nv_bfloat16> x) const {

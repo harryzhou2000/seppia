@@ -108,32 +108,43 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
             act_in = act_buf;
         } else {
             auto fc1_out = c.alloc<__nv_bfloat16>(n, hidden);
-            mlp.fc1.forward(c, in, fc1_out);
             const bool fuse_sqrelu_q8 =
                 mlp.act == Activation::squared_relu_tanh &&
                 out_kind == detail::OutKind::write_y && !mlp.fc2.has_bias() &&
                 n <= kernels::dense::k_max_decode_m && (hidden & 31) == 0 &&
                 kernels::dense::can_prepare_q8_1(mlp.fc2.w, n);
-            if (fuse_sqrelu_q8) {
-                auto q8_sc = c.scope();
-                const std::size_t q8_bytes = kernels::dense::q8_1_scratch_bytes(n, hidden);
-                auto q8_ws = c.alloc_ws(q8_bytes);
-                if (!c.is_measuring()) {
-                    const kernels::dense::Q8Scratch q8 =
-                        kernels::dense::bind_q8_1_scratch(q8_ws.data, q8_ws.bytes, n, hidden);
-                    const bool needs_sum = kernels::dense::q8_1_needs_sum(mlp.fc2.w.format);
-                    kernels::norm::squared_relu_tanh_to_q8_1(
-                        fc1_out.data, n, hidden, mlp.act_clamp, q8.qs, q8.ds, needs_sum, c.stream);
-                    const gpu::Facts& facts = detail::resolve_facts(mlp.fc2.facts);
-                    const gpu::Paths& paths = detail::resolve_paths(mlp.fc2.paths);
-                    kernels::dense::gemv_bf16_prepared(fc1_out.data, n, hidden, mlp.fc2.w,
-                                                       dst_buf.slice(r0, n).data, q8, facts, paths,
-                                                       c.stream);
+            if (mlp.act == Activation::squared_relu_tanh && !fuse_sqrelu_q8) {
+                mlp.fc1.forward_with_epilogue(
+                    c, in, fc1_out,
+                    kernels::dense::DenseEpilogue{
+                        kernels::dense::DenseEpilogueKind::squared_relu_tanh, mlp.act_clamp});
+                act_in = fc1_out;
+            } else {
+                mlp.fc1.forward(c, in, fc1_out);
+                if (fuse_sqrelu_q8) {
+                    auto q8_sc = c.scope();
+                    const std::size_t q8_bytes = kernels::dense::q8_1_scratch_bytes(n, hidden);
+                    auto q8_ws = c.alloc_ws(q8_bytes);
+                    if (!c.is_measuring()) {
+                        const kernels::dense::Q8Scratch q8 = kernels::dense::bind_q8_1_scratch(
+                            q8_ws.data, q8_ws.bytes, n, hidden);
+                        const bool needs_sum = kernels::dense::q8_1_needs_sum(mlp.fc2.w.format);
+                        kernels::norm::squared_relu_tanh_to_q8_1(
+                            fc1_out.data, n, hidden, mlp.act_clamp, q8.qs, q8.ds, needs_sum,
+                            c.stream);
+                        const gpu::Facts& facts = detail::resolve_facts(mlp.fc2.facts);
+                        const gpu::Paths& paths = detail::resolve_paths(mlp.fc2.paths);
+                        kernels::dense::gemv_bf16_prepared(fc1_out.data, n, hidden, mlp.fc2.w,
+                                                           dst_buf.slice(r0, n).data, q8, facts,
+                                                           paths, c.stream);
+                    }
+                    continue;
                 }
-                continue;
+                if (!c.is_measuring()) {
+                    run_activation_inplace(mlp.act, mlp.act_clamp, fc1_out, c.stream);
+                }
+                act_in = fc1_out;
             }
-            if (!c.is_measuring()) run_activation_inplace(mlp.act, mlp.act_clamp, fc1_out, c.stream);
-            act_in = fc1_out;
         }
 
         if (out_kind == detail::OutKind::write_y) mlp.fc2.forward(c, act_in, dst_buf.slice(r0, n));

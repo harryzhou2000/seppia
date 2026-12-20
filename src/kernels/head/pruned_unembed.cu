@@ -3213,6 +3213,8 @@ void dispatch_fmt_layout(const weights::Dense& w, Fn&& fn) {
         case F::iq4_xs: fn(std::integral_constant<F, F::iq4_xs>{}, LTag{}); return;
         case F::mxfp4: fn(std::integral_constant<F, F::mxfp4>{}, LTag{}); return;
         case F::nvfp4: fn(std::integral_constant<F, F::nvfp4>{}, LTag{}); return;
+        case F::mxfp8: fn(std::integral_constant<F, F::mxfp8>{}, LTag{}); return;
+        case F::mxfp8_block32: fn(std::integral_constant<F, F::mxfp8_block32>{}, LTag{}); return;
         default: SEPPIA_CHECK(false, "head::pruned: unsupported format");
     }
 }

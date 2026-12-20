@@ -124,6 +124,28 @@ __device__ __forceinline__ uint4 norm_pack_bf16_u4(const uint4& xv, float rs, co
                       pack_bf16x2(bf16_lo_to_f32(xv.w) * rs * h[6], bf16_hi_to_f32(xv.w) * rs * h[7]));
 }
 
+template <l2::Evict Evict>
+__device__ __forceinline__ uint4 ld_hc_state_u4(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 r;
+    if constexpr (l2::k_hinted<Evict>) {
+        asm volatile("ld.global.ca.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr), "l"(pol)
+                     : "memory");
+    } else {
+        asm volatile("ld.global.ca.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr)
+                     : "memory");
+    }
+    return r;
+#else
+    (void)pol;
+    return *static_cast<const uint4*>(ptr);
+#endif
+}
+
 template <InjectMode Mode, int Chunk, int FuseRows, l2::Evict Evict>
 __global__ void __launch_bounds__(k_fuse_threads)
 hc_norm_down_cluster_kernel(const __nv_bfloat16* __restrict__ hc_state, int tokens,
@@ -137,6 +159,8 @@ hc_norm_down_cluster_kernel(const __nv_bfloat16* __restrict__ hc_state, int toke
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     constexpr bool k_has_inject = (Mode != InjectMode::none);
     constexpr int k_rows_all = FuseRows + (k_has_inject ? 1 : 0);
+    constexpr int k_tok_pad = k_hc_norm_down_max_tokens + 1;
+    constexpr int k_chunk_pad = (Chunk == 1) ? 1 : (Chunk + 1);
     static_assert(Chunk == 1 || Chunk == 2 || Chunk == 4);
     static_assert(FuseRows * k_hc_norm_down_max_tokens <= k_fuse_threads);
 
@@ -154,13 +178,15 @@ hc_norm_down_cluster_kernel(const __nv_bfloat16* __restrict__ hc_state, int toke
         return k_has_inject ? (group == 4 + (t & 3)) : (group == (t & 3));
     };
 
-    __shared__ float s_ss[k_fuse_warps][k_hc_norm_down_max_tokens];
-    __shared__ float s_part[k_fuse_warps][k_rows_all][Chunk];
-    __shared__ float s_cta[k_fuse_streams][k_rows_all][k_hc_norm_down_max_tokens];
+    __shared__ float s_ss[k_fuse_warps][k_tok_pad];
+    __shared__ float s_part[k_fuse_warps][k_rows_all][k_chunk_pad];
+    __shared__ float s_cta[k_fuse_streams][k_rows_all][k_tok_pad];
 
     asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
 
     const uint64_t wpol = l2::policy<Evict>();
+    const uint64_t xpol =
+        (Evict != l2::Evict::none) ? l2::policy<l2::Evict::last>() : uint64_t{0};
     uint2 wq[FuseRows];
 #pragma unroll
     for (int j = 0; j < FuseRows; ++j) {
@@ -205,8 +231,8 @@ hc_norm_down_cluster_kernel(const __nv_bfloat16* __restrict__ hc_state, int toke
 
     const __nv_bfloat16* const xs = fp8::pdl_coherent(hc_state);
     auto load_x_u4 = [&](int t) -> uint4 {
-        return *reinterpret_cast<const uint4*>(
-            xs + (static_cast<std::size_t>(t) * k_fuse_streams + s) * k_fuse_hidden + d0);
+        return ld_hc_state_u4<Evict>(
+            xs + (static_cast<std::size_t>(t) * k_fuse_streams + s) * k_fuse_hidden + d0, xpol);
     };
 
     uint4 xv0[Chunk];
@@ -599,15 +625,28 @@ void dispatch_cluster_mode(const __nv_bfloat16* hc_state, int tokens, const floa
                            const void* inject_data, const float* inject_scales,
                            const uint8_t* down_codes, const float* down_scales, float eps,
                            __nv_bfloat16* xn_out, __nv_bfloat16* lo_out, float* inject_out,
-                           bool use_pdl, cudaStream_t stream) {
+                           int sms, bool use_pdl, cudaStream_t stream) {
+    const bool prefer_8 = (sms > 0 && k_fuse_down_rows > sms * 2);
     if (tokens == 1) {
-        launch_cluster<Mode, 1, 4, Evict>(hc_state, 1, hc_norm, inject_data, inject_scales,
-                                          down_codes, down_scales, eps, xn_out, lo_out, inject_out,
-                                          use_pdl, stream);
+        if (prefer_8) {
+            launch_cluster<Mode, 1, 8, Evict>(hc_state, 1, hc_norm, inject_data, inject_scales,
+                                              down_codes, down_scales, eps, xn_out, lo_out,
+                                              inject_out, use_pdl, stream);
+        } else {
+            launch_cluster<Mode, 1, 4, Evict>(hc_state, 1, hc_norm, inject_data, inject_scales,
+                                              down_codes, down_scales, eps, xn_out, lo_out,
+                                              inject_out, use_pdl, stream);
+        }
     } else if (tokens == 2) {
-        launch_cluster<Mode, 2, 4, Evict>(hc_state, 2, hc_norm, inject_data, inject_scales,
-                                          down_codes, down_scales, eps, xn_out, lo_out, inject_out,
-                                          use_pdl, stream);
+        if (prefer_8) {
+            launch_cluster<Mode, 2, 8, Evict>(hc_state, 2, hc_norm, inject_data, inject_scales,
+                                              down_codes, down_scales, eps, xn_out, lo_out,
+                                              inject_out, use_pdl, stream);
+        } else {
+            launch_cluster<Mode, 2, 4, Evict>(hc_state, 2, hc_norm, inject_data, inject_scales,
+                                              down_codes, down_scales, eps, xn_out, lo_out,
+                                              inject_out, use_pdl, stream);
+        }
     } else {
         launch_cluster<Mode, 4, 8, Evict>(hc_state, tokens, hc_norm, inject_data, inject_scales,
                                           down_codes, down_scales, eps, xn_out, lo_out, inject_out,
@@ -653,18 +692,19 @@ void dispatch_fused_evict(const __nv_bfloat16* hc_state, int tokens, const float
                           const void* inject_data, const float* inject_scales,
                           const uint8_t* down_codes, const float* down_scales, float eps,
                           __nv_bfloat16* xn_out, __nv_bfloat16* lo_out, float* inject_out,
-                          bool use_clusters, bool use_pdl, bool use_l2, cudaStream_t stream) {
+                          int sms, bool use_clusters, bool use_pdl, bool use_l2,
+                          cudaStream_t stream) {
     if (use_clusters) {
         if (use_l2) {
             dispatch_cluster_mode<Mode, l2::Evict::first>(hc_state, tokens, hc_norm, inject_data,
                                                           inject_scales, down_codes, down_scales,
-                                                          eps, xn_out, lo_out, inject_out, use_pdl,
-                                                          stream);
+                                                          eps, xn_out, lo_out, inject_out, sms,
+                                                          use_pdl, stream);
         } else {
             dispatch_cluster_mode<Mode, l2::Evict::none>(hc_state, tokens, hc_norm, inject_data,
                                                          inject_scales, down_codes, down_scales,
-                                                         eps, xn_out, lo_out, inject_out, use_pdl,
-                                                         stream);
+                                                         eps, xn_out, lo_out, inject_out, sms,
+                                                         use_pdl, stream);
         }
         return;
     }
@@ -1571,25 +1611,26 @@ void hc_norm_down_fp8(const __nv_bfloat16* hc_state, int tokens, int hidden, int
         if (inject_out == nullptr) {
             dispatch_fused_evict<InjectMode::none>(hc_state, tokens, hc_norm, nullptr, nullptr,
                                                    down_codes, down_scales, eps, xn_out, lo_out,
-                                                   nullptr, facts.has_clusters, use_pdl, use_l2,
-                                                   stream);
+                                                   nullptr, facts.sms, facts.has_clusters, use_pdl,
+                                                   use_l2, stream);
         } else if (inject != nullptr && inject->data != nullptr) {
             if (inject->format == weights::DenseFormat::bf16) {
                 dispatch_fused_evict<InjectMode::separate_bf16>(
                     hc_state, tokens, hc_norm, inject->data, nullptr, down_codes, down_scales, eps,
-                    xn_out, lo_out, inject_out, facts.has_clusters, use_pdl, use_l2, stream);
+                    xn_out, lo_out, inject_out, facts.sms, facts.has_clusters, use_pdl, use_l2,
+                    stream);
             } else {
                 dispatch_fused_evict<InjectMode::separate_fp8>(
                     hc_state, tokens, hc_norm, inject->data,
                     static_cast<const float*>(inject->scales), down_codes, down_scales, eps, xn_out,
-                    lo_out, inject_out, facts.has_clusters, use_pdl, use_l2, stream);
+                    lo_out, inject_out, facts.sms, facts.has_clusters, use_pdl, use_l2, stream);
             }
         } else {
             SEPPIA_CHECK(down.rows == hc_lowrank + k_fuse_streams,
                          "qwen4::hc_norm_down_fp8: inject_out requires merged down_inject or inject");
             dispatch_fused_evict<InjectMode::merged_fp8>(
                 hc_state, tokens, hc_norm, nullptr, nullptr, down_codes, down_scales, eps, xn_out,
-                lo_out, inject_out, facts.has_clusters, use_pdl, use_l2, stream);
+                lo_out, inject_out, facts.sms, facts.has_clusters, use_pdl, use_l2, stream);
         }
         return;
     }

@@ -163,7 +163,8 @@ class KvPool {
 
     KvCheckpointResult attach_checkpoint(int32_t slot_id, std::span<const int32_t> prefix_tokens,
                                          std::span<const tier::ImageDigest> images = {},
-                                         bool is_intermediate = false);
+                                         bool is_intermediate = false,
+                                         bool pin_as_prompt_end = false);
 
     void discard_checkpoint(int32_t checkpoint_slot);
 
@@ -263,6 +264,7 @@ class KvPool {
         uint64_t admit_order = 0;
         uint64_t tenant_ns = 0;
         int32_t sealed_pages = 0;
+        int32_t prompt_end_ckpt_slot = -1;
         std::vector<int32_t> pages;
     };
 
@@ -304,7 +306,10 @@ class KvPool {
     KvCheckpointResult attach_seal_checkpoint_locked(int32_t slot_id,
                                                      std::span<const int32_t> prefix_tokens,
                                                      std::span<const tier::ImageDigest> images,
-                                                     bool is_intermediate);
+                                                     bool is_intermediate,
+                                                     bool pin_as_prompt_end);
+    bool is_checkpoint_pinned_by_active_slot_locked(int32_t ckpt_slot) const noexcept;
+    void clear_prompt_end_pin_locked(int32_t ckpt_slot) noexcept;
     int32_t split_node_locked(int32_t node_id, int32_t split_pages);
     void schedule_evict_if_eligible_locked(int32_t node_id);
     void pin_page_locked(int32_t page_id);

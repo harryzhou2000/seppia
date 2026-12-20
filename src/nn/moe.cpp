@@ -330,16 +330,6 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
         logits = logits_buf.data;
     }
 
-    kernels::moe::RouteWork work{};
-    if (!c.is_measuring()) {
-        work = kernels::moe::bind_route_work(route_ws, tokens, self.shape);
-        const RouterScore active_score = score.value_or(self.router_score);
-        kernels::moe::topk(logits, self.router_bias, tokens, idx_ptr, wts_out.data, work.counts,
-                           c.stream, self.shape, active_score, self.routed_scaling_factor,
-                           self.router_bias_alt, alt_bias_mask);
-        kernels::moe::route(idx_ptr, tokens, work, c.stream);
-    }
-
     const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
     auto* down_u16 = reinterpret_cast<std::uint16_t*>(down_out.data);
     const bool use_exl3_v2 = !use_stage && !use_cache && !has_lora_up &&
@@ -354,6 +344,18 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
         kernels::moe::wgemm_mxfp4_w4a8_supported(self.experts.w2_format,
                                                  weights::GateUpLayout::nongated, false, pol,
                                                  self.shape);
+
+    kernels::moe::RouteWork work{};
+    if (!c.is_measuring()) {
+        work = kernels::moe::bind_route_work(route_ws, tokens, self.shape);
+        if (use_mxfp4_w4a8 && tokens > 512) work.tile_rows = 96;
+        const RouterScore active_score = score.value_or(self.router_score);
+        kernels::moe::topk(logits, self.router_bias, tokens, idx_ptr, wts_out.data, work.counts,
+                           c.stream, self.shape, active_score, self.routed_scaling_factor,
+                           self.router_bias_alt, alt_bias_mask);
+        kernels::moe::route(idx_ptr, tokens, work, c.stream);
+    }
+
     Tensor<__nv_bfloat16> act{};
     if (!use_mxfp4_w4a8) {
         act = c.alloc<__nv_bfloat16>(tokens * self.shape.top_k, self.shape.inter);

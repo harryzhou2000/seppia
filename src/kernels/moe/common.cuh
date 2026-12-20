@@ -147,13 +147,7 @@ __device__ __forceinline__ uint64_t slot_mask(int e, int lo, int hi) {
     return static_cast<uint64_t>(m0) | (static_cast<uint64_t>(m1) << 32);
 }
 
-__device__ __forceinline__ float squared_relu_tanh_act(float x_f32, float clamp) {
-    const float x = round_bf16(x_f32);
-    if (x <= 0.0f) return 0.0f;
-    const float t = clamp > 0.0f ? (clamp * tanhf(x / clamp)) : x;
-    const float r = t > 0.0f ? t : 0.0f;
-    return isnan(x_f32) ? x_f32 : (r * r);
-}
+using kernels::squared_relu_tanh_act;
 
 template <bool k_softcap = true>
 __device__ __forceinline__ float swiglu_act(float gate_f32, float up_f32,

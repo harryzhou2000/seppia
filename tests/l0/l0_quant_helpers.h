@@ -422,16 +422,19 @@ inline DenseMat make_dense(Rng& rng, int rows, int cols, weights::DenseFormat fm
         m.data.emplace(as_bytes_vec(words));
         m.scales.emplace(as_bytes_vec(scales));
         if (with_zeros) m.zeros.emplace(zeros);
-    } else if (fmt == weights::DenseFormat::mxfp8) {
+    } else if (fmt == weights::DenseFormat::mxfp8 || fmt == weights::DenseFormat::mxfp8_block32) {
+        const bool blk32 = (fmt == weights::DenseFormat::mxfp8_block32);
+        const int sc_rows = blk32 ? ((rows + 31) / 32) : rows;
         const int sc_cols = (cols + 31) / 32;
         std::vector<uint8_t> codes(sz(rows, cols));
-        std::vector<uint8_t> sc(sz(rows, sc_cols));
+        std::vector<uint8_t> sc(sz(sc_rows, sc_cols));
         for (uint8_t& s : sc) s = static_cast<uint8_t>(124 + (rng.next() % 5));
         for (int r = 0; r < rows; ++r) {
+            const int sr = blk32 ? (r >> 5) : r;
             for (int c = 0; c < cols; ++c) {
                 const uint8_t code = f32_to_e4m3(static_cast<float>(rng.normal() * 1.2));
                 codes[sz(r, cols) + sz(c)] = code;
-                const float s = ue8m0_to_f32(sc[sz(r, sc_cols) + sz(c >> 5)]);
+                const float s = ue8m0_to_f32(sc[sz(sr, sc_cols) + sz(c >> 5)]);
                 m.ref_vals[sz(r, cols) + sz(c)] =
                     static_cast<double>(fp8_e4m3_to_f32(code)) * static_cast<double>(s);
             }

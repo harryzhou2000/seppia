@@ -1,16 +1,113 @@
 #include "nn/embedding.h"
 
+#include "core/memory.h"
+#include "core/os.h"
 #include "core/perf.h"
+#include "core/stream.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "nn/nn_internal.h"
 
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstring>
+#include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace seppia::nn {
+namespace {
+
+constexpr std::size_t k_host_embed_stage_bytes = std::size_t{2} << 20;
+constexpr int k_max_stage_devices = 16;
+
+struct HostEmbedStageSlot {
+    cuda::PinnedHost buf;
+    cuda::Event done;
+    bool in_flight = false;
+};
+
+struct HostEmbedStageRing {
+    std::mutex mu;
+    std::array<HostEmbedStageSlot, 2> slots{};
+    int active_slots = 0;
+    int cursor = 0;
+    std::size_t failed_pin_limit = 0;
+    bool pin_failed = false;
+
+    bool ensure_pinned() {
+        if (active_slots > 0) return true;
+        const std::size_t cur_limit = os::host_pin_limit_bytes();
+        if (pin_failed && cur_limit <= failed_pin_limit) return false;
+        pin_failed = false;
+        auto p0 = cuda::try_pin(k_host_embed_stage_bytes, cuda::k_default_pin_headroom_bytes);
+        if (!p0 || !p0->is_pinned()) {
+            pin_failed = true;
+            failed_pin_limit = cur_limit;
+            return false;
+        }
+        slots[0].buf = std::move(*p0);
+        slots[0].done = cuda::Event::create(cudaEventDisableTiming);
+        slots[0].in_flight = false;
+        active_slots = 1;
+        if (auto p1 = cuda::try_pin(k_host_embed_stage_bytes, cuda::k_default_pin_headroom_bytes);
+            p1 && p1->is_pinned()) {
+            slots[1].buf = std::move(*p1);
+            slots[1].done = cuda::Event::create(cudaEventDisableTiming);
+            slots[1].in_flight = false;
+            active_slots = 2;
+        }
+        cursor = 0;
+        return true;
+    }
+
+    HostEmbedStageSlot& acquire_slot() {
+        const int idx = cursor;
+        if (active_slots > 1) cursor ^= 1;
+        HostEmbedStageSlot& s = slots[static_cast<std::size_t>(idx)];
+        if (s.in_flight) {
+            cuda::sync_stage(s.done);
+            s.in_flight = false;
+        }
+        return s;
+    }
+};
+
+HostEmbedStageRing& host_embed_stage_ring() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        dev = 0;
+    }
+    dev = std::clamp(dev, 0, k_max_stage_devices - 1);
+    static std::array<HostEmbedStageRing, k_max_stage_devices> rings{};
+    return rings[static_cast<std::size_t>(dev)];
+}
+
+bool is_host_ptr_pinned(const void* ptr) noexcept {
+    cudaPointerAttributes attr{};
+    const cudaError_t err = cudaPointerGetAttributes(&attr, ptr);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return attr.type == cudaMemoryTypeHost;
+}
+
+bool stream_is_capturing(Stream stream) noexcept {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    const cudaError_t err = cudaStreamIsCapturing(stream, &status);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return status == cudaStreamCaptureStatusActive;
+}
+
+}  // namespace
 
 void Embedding::forward(Ctx& c, const std::int32_t* token_ids, int tokens,
                         Tensor<__nv_bfloat16> out) const {
@@ -60,15 +157,6 @@ void Embedding::forward_host(Ctx& c, std::span<const std::int32_t> host_token_id
         throw std::invalid_argument("Embedding::forward_host: null pointer");
     }
 
-    cudaPointerAttributes attr{};
-    const cudaError_t attr_err = cudaPointerGetAttributes(&attr, table.data);
-    if (attr_err != cudaSuccess) {
-        (void)cudaGetLastError();
-        perf::state().note("pageable_h2d", "Embedding::forward_host: unpinned host table");
-    } else if (attr.type != cudaMemoryTypeHost) {
-        perf::state().note("pageable_h2d", "Embedding::forward_host: pageable host table");
-    }
-
     const auto* base = static_cast<const __nv_bfloat16*>(table.data);
     const std::size_t row_bytes = std::size_t(dim()) * sizeof(__nv_bfloat16);
     for (int t = 0; t < tokens; ++t) {
@@ -76,8 +164,71 @@ void Embedding::forward_host(Ctx& c, std::span<const std::int32_t> host_token_id
         if (id < 0 || id >= vocab_size()) {
             throw std::out_of_range("Embedding::forward_host: token id out of range");
         }
-        CUDA_CHECK(cudaMemcpyAsync(out.row(t), base + std::size_t(id) * std::size_t(dim()),
+    }
+
+    const bool table_pinned = is_host_ptr_pinned(table.data);
+    bool copied = false;
+    const char* fallback_note = nullptr;
+    if (tokens == 1 && table_pinned) {
+        const std::int32_t id = host_token_ids[0];
+        CUDA_CHECK(cudaMemcpyAsync(out.row(0), base + std::size_t(id) * std::size_t(dim()),
                                    row_bytes, cudaMemcpyHostToDevice, c.stream));
+        copied = true;
+    } else if (!stream_is_capturing(c.stream)) {
+        HostEmbedStageRing& ring = host_embed_stage_ring();
+        std::lock_guard<std::mutex> lk(ring.mu);
+        if (ring.ensure_pinned()) {
+            const std::size_t slab_bytes = ring.slots[0].buf.bytes();
+            if (row_bytes <= slab_bytes) {
+                const int rows_per_chunk = static_cast<int>(slab_bytes / row_bytes);
+                for (int t0 = 0; t0 < tokens; t0 += rows_per_chunk) {
+                    const int chunk = std::min(rows_per_chunk, tokens - t0);
+                    HostEmbedStageSlot& slot = ring.acquire_slot();
+                    auto* dst = reinterpret_cast<__nv_bfloat16*>(slot.buf.data());
+                    for (int i = 0; i < chunk; ++i) {
+                        const std::int32_t id = host_token_ids[static_cast<std::size_t>(t0 + i)];
+                        std::memcpy(dst + std::size_t(i) * std::size_t(dim()),
+                                    base + std::size_t(id) * std::size_t(dim()), row_bytes);
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(out.row(t0), dst,
+                                               std::size_t(chunk) * row_bytes,
+                                               cudaMemcpyHostToDevice, c.stream));
+                    slot.done.record(c.stream);
+                    slot.in_flight = true;
+                }
+            } else {
+                const auto* base_bytes = static_cast<const std::byte*>(table.data);
+                for (int t = 0; t < tokens; ++t) {
+                    const std::int32_t id = host_token_ids[static_cast<std::size_t>(t)];
+                    const std::byte* row_src = base_bytes + std::size_t(id) * row_bytes;
+                    auto* row_dst = reinterpret_cast<std::byte*>(out.row(t));
+                    for (std::size_t off = 0; off < row_bytes; off += slab_bytes) {
+                        const std::size_t chunk_bytes = std::min(slab_bytes, row_bytes - off);
+                        HostEmbedStageSlot& slot = ring.acquire_slot();
+                        std::memcpy(slot.buf.data(), row_src + off, chunk_bytes);
+                        CUDA_CHECK(cudaMemcpyAsync(row_dst + off, slot.buf.data(), chunk_bytes,
+                                                   cudaMemcpyHostToDevice, c.stream));
+                        slot.done.record(c.stream);
+                        slot.in_flight = true;
+                    }
+                }
+            }
+            copied = true;
+        } else {
+            fallback_note = "Embedding::forward_host: pinned staging unavailable";
+        }
+    } else {
+        fallback_note = "Embedding::forward_host: unpinned table during stream capture";
+    }
+    if (!copied) {
+        if (!table_pinned && fallback_note != nullptr) {
+            perf::state().note("pageable_h2d", fallback_note);
+        }
+        for (int t = 0; t < tokens; ++t) {
+            const std::int32_t id = host_token_ids[static_cast<std::size_t>(t)];
+            CUDA_CHECK(cudaMemcpyAsync(out.row(t), base + std::size_t(id) * std::size_t(dim()),
+                                       row_bytes, cudaMemcpyHostToDevice, c.stream));
+        }
     }
     if (has_norm()) {
         kernels::norm::rms_norm(out.data, norm_w, tokens, dim(), norm_eps, out.data, c.stream);

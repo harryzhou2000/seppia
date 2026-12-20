@@ -127,8 +127,10 @@ constexpr int max_tiles(int tokens, const Shape& shape = {}) noexcept {
 
 constexpr int tiles_capacity(int max_prefill_tokens, const Shape& shape = {}) noexcept {
     if (max_prefill_tokens <= 0) return 0;
-    const int small = max_tiles(max_prefill_tokens < 512 ? max_prefill_tokens : 512, shape);
-    const int full = max_tiles(max_prefill_tokens, shape);
+    const int small_tok = max_prefill_tokens < 512 ? max_prefill_tokens : 512;
+    const int small = math::ceil_div(small_tok * shape.top_k, 32) + shape.experts;
+    const int full_tr = max_prefill_tokens <= 512 ? 32 : 96;
+    const int full = math::ceil_div(max_prefill_tokens * shape.top_k, full_tr) + shape.experts;
     return small > full ? small : full;
 }
 

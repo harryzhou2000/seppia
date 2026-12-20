@@ -857,17 +857,23 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
         return false;
     };
     constexpr int k_min_implicit_checkpoint_tokens = 64;
-    constexpr int k_min_implicit_split_tokens = 512;
+    constexpr int k_min_prompt_end_pin_tokens = 1024;
     constexpr int k_mid_prefill_min_stride = 4096;
+    constexpr int k_hybrid_stride_pivot = 16384;
+    constexpr int k_hybrid_high_stride = 16384;
+    constexpr int k_hybrid_high_scale_threshold = 131072;
     const int min_ckpt_tokens =
         (active_req.req->max_new_tokens == 0)
             ? align
             : std::max(align, k_min_implicit_checkpoint_tokens);
+    const int full_aligned = (active_req.target_prefill_tokens / align) * align;
+    const int replay_aligned =
+        (std::max(0, active_req.target_prefill_tokens - 1) / align) * align;
     const int aligned_end =
-        (active_req.req->max_new_tokens > 0 &&
-         active_req.target_prefill_tokens >= k_min_implicit_split_tokens)
-            ? (std::max(0, active_req.target_prefill_tokens - 1) / align) * align
-            : (active_req.target_prefill_tokens / align) * align;
+        (active_req.req->max_new_tokens > 0 && replay_aligned >= min_ckpt_tokens)
+            ? replay_aligned
+            : full_aligned;
+    bool split_is_prompt_end = false;
     while (can_checkpoint && next_split_idx < active_req.req->checkpoint_split_count) {
         const int raw_split =
             active_req.req->checkpoint_splits[static_cast<std::size_t>(next_split_idx)];
@@ -890,25 +896,42 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
     }
     if (can_checkpoint && split_to_save == 0 && !active_req.req->prefill_notified &&
         active_req.req->max_new_tokens > 0 && batch_spec_.checkpoint_slots >= 2) {
-        const int min_stride = math::align_up(k_mid_prefill_min_stride, align);
-        if (aligned_end >= min_stride * 2) {
-            const int max_mid = std::clamp(batch_spec_.checkpoint_slots - 1, 1, 4);
-            int stride = min_stride;
-            while (stride < (1 << 20) &&
-                   static_cast<int64_t>(stride) * (max_mid + 1) < aligned_end) {
-                stride <<= 1;
+        int low_stride = math::align_up(k_mid_prefill_min_stride, align);
+        if (aligned_end >= low_stride * 2) {
+            const int pivot = math::align_up(k_hybrid_stride_pivot, low_stride);
+            int high_stride = math::align_up(k_hybrid_high_stride, align);
+            if (batch_spec_.checkpoint_slots <= 2) {
+                while (low_stride < (1 << 20) && static_cast<int64_t>(low_stride) * 2 < aligned_end) {
+                    low_stride <<= 1;
+                }
+                high_stride = low_stride;
+            } else if (aligned_end > pivot && aligned_end <= pivot * 2) {
+                low_stride = math::align_up(k_mid_prefill_min_stride * 2, align);
+                high_stride = low_stride;
+            } else if (aligned_end > k_hybrid_high_scale_threshold) {
+                const int max_mid = std::clamp(batch_spec_.checkpoint_slots - 1, 1, 4);
+                while (high_stride < (1 << 20) &&
+                       static_cast<int64_t>(high_stride) * (max_mid + 1) < aligned_end) {
+                    high_stride <<= 1;
+                }
             }
-            const int tail_margin = std::max(align * 2, stride / 4);
-            const int next_ladder = ((active_req.prefill_pos / stride) + 1) * stride;
+            const bool use_low =
+                (low_stride == high_stride) || (active_req.prefill_pos < pivot);
+            const int local_stride = use_low ? low_stride : high_stride;
+            const int next_ladder =
+                use_low
+                    ? ((active_req.prefill_pos / low_stride) + 1) * low_stride
+                    : pivot + (((active_req.prefill_pos - pivot) / high_stride) + 1) * high_stride;
+            const int tail_margin = std::max(align * 2, local_stride / 4);
             const int end_next = active_req.prefill_pos + std::min(chunk, remaining_tokens);
             const bool near_saved = active_req.highest_saved_split > 0 &&
-                                    (next_ladder - active_req.highest_saved_split) <= stride / 4;
+                                    (next_ladder - active_req.highest_saved_split) <= local_stride / 4;
             bool near_upcoming_explicit = false;
             if (next_split_idx < active_req.req->checkpoint_split_count) {
                 const int raw =
                     active_req.req->checkpoint_splits[static_cast<std::size_t>(next_split_idx)];
                 const int upcoming = (raw / align) * align;
-                if (upcoming >= next_ladder && (upcoming - next_ladder) <= stride / 4) {
+                if (upcoming >= next_ladder && (upcoming - next_ladder) <= local_stride / 4) {
                     near_upcoming_explicit = true;
                 }
             }
@@ -922,10 +945,7 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
         }
     }
     if (can_checkpoint && split_to_save == 0 && !active_req.req->prefill_notified) {
-        const bool worth_implicit_split =
-            (aligned_end >= min_ckpt_tokens) &&
-            ((aligned_end == active_req.target_prefill_tokens) ||
-             (active_req.target_prefill_tokens >= k_min_implicit_split_tokens));
+        const bool worth_implicit_split = (aligned_end >= min_ckpt_tokens);
         const bool not_near_saved =
             active_req.highest_saved_split == 0 ||
             (aligned_end - active_req.highest_saved_split) > align;
@@ -935,6 +955,8 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
             if (aligned_end <= end_next) {
                 if (aligned_end < end_next) chunk = aligned_end - active_req.prefill_pos;
                 split_to_save = aligned_end;
+                split_is_prompt_end =
+                    (active_req.req->max_new_tokens > 0 && aligned_end >= k_min_prompt_end_pin_tokens);
             }
         }
     }
@@ -946,6 +968,7 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
         .split_to_save = split_to_save,
         .next_split_idx = next_split_idx,
         .split_is_intermediate = split_is_intermediate,
+        .split_is_prompt_end = split_is_prompt_end,
         .is_final = (next_pos >= active_req.target_prefill_tokens),
     };
 }
@@ -1009,7 +1032,7 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
             active_req.all_tokens.data(), static_cast<std::size_t>(split.split_to_save));
         const auto ck = kv_pool_.attach_checkpoint(
             active_req.slot_id, split_prefix, active_req.req->image_digests,
-            split.split_is_intermediate);
+            split.split_is_intermediate, split.split_is_prompt_end);
         if (ck.is_newly_attached) {
             try {
                 if (ck.evicted.has_value()) {

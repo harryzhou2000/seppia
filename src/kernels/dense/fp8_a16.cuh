@@ -83,14 +83,23 @@ struct WeightView {
     int cols = 0;
 };
 
+template <DenseEpilogueKind Kind = DenseEpilogueKind::none>
 struct StoreBf16 {
     static constexpr bool k_pair = false;
     static constexpr bool k_gated_mix = false;
     uint16_t* dst = nullptr;
     int ld = 0;
+    float act_clamp = 0.0f;
 
     __device__ __forceinline__ void store(int row, int token, float v) const {
-        dst[static_cast<std::size_t>(token) * ld + row] = f32_to_bf16_bits(v);
+        const std::size_t off = static_cast<std::size_t>(token) * ld + row;
+        if constexpr (Kind == DenseEpilogueKind::add_residual) {
+            dst[off] = f32_to_bf16_bits(bf16_bits_to_f32(dst[off]) + v);
+        } else if constexpr (Kind == DenseEpilogueKind::squared_relu_tanh) {
+            dst[off] = f32_to_bf16_bits(squared_relu_tanh_act(v, act_clamp));
+        } else {
+            dst[off] = f32_to_bf16_bits(v);
+        }
     }
 };
 
@@ -537,11 +546,56 @@ fp8_a16_gemv_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, Output ou
     }
 }
 
-template <int KWarps, int TokenMmas, l2::Evict Evict, class Output, bool SplitKOut>
+template <int KWarps, int TokenMmas>
+struct Fp8KsplitSmemBase {
+    static constexpr int k_tile_k = 64;
+    static constexpr int k_group_k = KWarps * k_tile_k;
+    static constexpr int k_tile_tokens = TokenMmas * 8;
+    union {
+        struct {
+            uint8_t codes[2][16][k_group_k];
+            __nv_bfloat16 acts[2][KWarps][k_tile_tokens * k_tile_k];
+        } staging;
+        float partial[KWarps * TokenMmas * 32 * 4];
+    };
+};
+
+template <int KWarps, int TokenMmas, int SplitMode>
+struct Fp8KsplitSmem : Fp8KsplitSmemBase<KWarps, TokenMmas> {};
+
+template <int KWarps, int TokenMmas>
+struct Fp8KsplitSmem<KWarps, TokenMmas, 2> : Fp8KsplitSmemBase<KWarps, TokenMmas> {
+    alignas(16) float4 cluster_partial[1][TokenMmas][32];
+};
+
+template <int KWarps, int TokenMmas>
+struct Fp8KsplitSmem<KWarps, TokenMmas, 4> : Fp8KsplitSmemBase<KWarps, TokenMmas> {
+    alignas(16) float4 cluster_partial[3][TokenMmas][32];
+};
+
+template <int KWarps, int TokenMmas, l2::Evict Evict, class Output, int SplitMode>
 __global__ void __launch_bounds__(KWarps * 32,
                                   (KWarps == 8) ? 2 : ((TokenMmas <= 2) ? 4 : ((TokenMmas == 3) ? 3 : 2)))
 fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int active_m,
                           float* __restrict__ split_partial, Output output, uint32_t zero_opaque) {
+    constexpr bool k_cluster = (SplitMode == 2 || SplitMode == 4);
+    constexpr bool k_splitk_out = (SplitMode == 1);
+    constexpr bool k_is_split = (SplitMode != 0);
+    static_assert(SplitMode == 0 || SplitMode == 1 || SplitMode == 2 || SplitMode == 4);
+    static_assert(KWarps == 4 || KWarps == 8);
+    static_assert(TokenMmas >= 1 && TokenMmas <= 4);
+    static_assert(KWarps == 4 || (TokenMmas <= 2 && SplitMode == 0));
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 900
+    if constexpr (k_cluster) {
+        (void)x;
+        (void)w;
+        (void)active_m;
+        (void)split_partial;
+        (void)output;
+        (void)zero_opaque;
+        return;
+    }
+#endif
     constexpr bool k_pair = Output::k_pair;
     constexpr bool k_gated_mix = Output::k_gated_mix;
     constexpr int k_tile_k = 64;
@@ -549,33 +603,41 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
     constexpr int k_tile_tokens = TokenMmas * 8;
     constexpr int k_chunks_per_row = k_group_k / 16;
     constexpr int k_rows_per_warp = 16 / KWarps;
-    static_assert(KWarps == 4 || KWarps == 8);
-    static_assert(TokenMmas >= 1 && TokenMmas <= 4);
-    static_assert(KWarps == 4 || TokenMmas == 1);
 
-    union SharedStorage {
-        struct {
-            uint8_t codes[2][16][k_group_k];
-            __nv_bfloat16 acts[2][KWarps][k_tile_tokens * k_tile_k];
-        } staging;
-        float partial[KWarps * TokenMmas * 32 * 4];
-    };
-    __shared__ __align__(16) SharedStorage shared;
+    __shared__ __align__(16) Fp8KsplitSmem<KWarps, TokenMmas, SplitMode> shared;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if constexpr (k_cluster) {
+        asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+    }
+#endif
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int gid = lane >> 2;
     const int lid = lane & 3;
-    const int bx = static_cast<int>(blockIdx.x);
-    const int sk = SplitKOut ? static_cast<int>(blockIdx.y) : 0;
-    const int split_k = SplitKOut ? static_cast<int>(gridDim.y) : 1;
+    int bx = static_cast<int>(blockIdx.x);
+    int sk = 0;
+    int split_k = 1;
+    if constexpr (k_splitk_out) {
+        sk = static_cast<int>(blockIdx.y);
+        split_k = static_cast<int>(gridDim.y);
+    } else if constexpr (k_cluster) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        uint32_t sk_u32 = 0;
+        asm volatile("mov.u32 %0, %%cluster_ctaid.x;" : "=r"(sk_u32));
+        sk = static_cast<int>(sk_u32);
+        bx = static_cast<int>(blockIdx.x) / SplitMode;
+        split_k = SplitMode;
+#endif
+    }
 
     const int out_rows = resolve_out_rows(output, w);
     const int row0 = k_pair ? (bx * 8) : (k_gated_mix ? (bx * 4) : (bx * 16));
     const int total_groups = w.cols / k_group_k;
-    const int g_beg = SplitKOut ? ((total_groups * sk) / split_k) : 0;
-    const int g_end = SplitKOut ? ((total_groups * (sk + 1)) / split_k) : total_groups;
+    const int g_beg = k_is_split ? ((total_groups * sk) / split_k) : 0;
+    const int g_end = k_is_split ? ((total_groups * (sk + 1)) / split_k) : total_groups;
     const uint64_t wpol = l2::policy<Evict>();
     const std::size_t row_bytes = static_cast<std::size_t>(w.cols);
 
@@ -700,7 +762,7 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
 
     if (g_beg < g_end) stage_codes(0, g_beg * k_group_k);
     pdl_wait_fenced(zero_opaque);
-    pdl_launch_dependents();
+    if constexpr (!k_cluster) pdl_launch_dependents();
     const __nv_bfloat16* const act_coh = pdl_coherent(x);
 
     if (g_beg < g_end) {
@@ -751,9 +813,60 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
     }
     __syncthreads();
 
-    if (warp != 0) return;
+    if constexpr (k_cluster) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+        if (warp == 0) {
+#pragma unroll
+            for (int tm = 0; tm < TokenMmas; ++tm) {
+                float4 sum = make_float4(acc[tm][0], acc[tm][1], acc[tm][2], acc[tm][3]);
+#pragma unroll
+                for (int sp = 2; sp < KWarps; sp += 2) {
+                    const float4 p = *reinterpret_cast<const float4*>(
+                        partial + ((sp * TokenMmas + tm) * 32 + lane) * 4);
+                    sum.x += p.x;
+                    sum.y += p.y;
+                    sum.z += p.z;
+                    sum.w += p.w;
+                }
+                acc[tm][0] = sum.x;
+                acc[tm][1] = sum.y;
+                acc[tm][2] = sum.z;
+                acc[tm][3] = sum.w;
+                if (sk > 0) {
+                    const uint32_t local_addr =
+                        seppia::kernels::smem_addr(&shared.cluster_partial[sk - 1][tm][lane]);
+                    uint32_t remote_addr = 0;
+                    asm volatile("mapa.shared::cluster.u32 %0, %1, 0;"
+                                 : "=r"(remote_addr)
+                                 : "r"(local_addr));
+                    asm volatile("st.shared::cluster.v4.f32 [%0], {%1, %2, %3, %4};"
+                                 :
+                                 : "r"(remote_addr), "f"(sum.x), "f"(sum.y), "f"(sum.z), "f"(sum.w)
+                                 : "memory");
+                }
+            }
+        }
+        asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+        asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+        if (sk != 0 || warp != 0) return;
+#pragma unroll
+        for (int tm = 0; tm < TokenMmas; ++tm) {
+#pragma unroll
+            for (int c = 0; c < SplitMode - 1; ++c) {
+                const float4 p = shared.cluster_partial[c][tm][lane];
+                acc[tm][0] += p.x;
+                acc[tm][1] += p.y;
+                acc[tm][2] += p.z;
+                acc[tm][3] += p.w;
+            }
+        }
+#endif
+    } else {
+        if (warp != 0) return;
+    }
 
-    if constexpr (SplitKOut) {
+    if constexpr (k_splitk_out) {
         const std::size_t tile_stride = static_cast<std::size_t>(TokenMmas) * 128u;
         float* const dst_tile =
             split_partial + (static_cast<std::size_t>(bx) * split_k + sk) * tile_stride;
@@ -794,14 +907,16 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
         float s1 = acc[tm][1];
         float s2 = acc[tm][2];
         float s3 = acc[tm][3];
+        if constexpr (!k_cluster) {
 #pragma unroll
-        for (int sp = 2; sp < KWarps; sp += 2) {
-            const float4 p = *reinterpret_cast<const float4*>(
-                partial + ((sp * TokenMmas + tm) * 32 + lane) * 4);
-            s0 += p.x;
-            s1 += p.y;
-            s2 += p.z;
-            s3 += p.w;
+            for (int sp = 2; sp < KWarps; sp += 2) {
+                const float4 p = *reinterpret_cast<const float4*>(
+                    partial + ((sp * TokenMmas + tm) * 32 + lane) * 4);
+                s0 += p.x;
+                s1 += p.y;
+                s2 += p.z;
+                s3 += p.w;
+            }
         }
         const int tok0 = tm * 8 + 2 * lid;
 
@@ -1015,28 +1130,51 @@ fp8_a16_simt_fallback_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, 
     pdl_launch_dependents();
 }
 
-inline int pick_split_k(int out_rows, int cols, int sms, bool pair_rows, bool gated_mix) noexcept {
-    if (cols < 512 || (cols % 256) != 0) return 1;
+struct SplitKPlan {
+    int kwarps = 4;
+    int split_mode = 0;
+    int sk = 1;
+};
+
+inline SplitKPlan pick_split_k_plan(int out_rows, int cols, int m, int sms, bool has_clusters,
+                                    bool pair_rows, bool gated_mix) noexcept {
+    if (cols < 512 || (cols % 256) != 0) return {};
     const int row_tiles = pair_rows ? ((out_rows + 7) / 8)
                                     : (gated_mix ? ((out_rows + 3) / 4) : ((out_rows + 15) / 16));
     const int target = (sms > 0) ? sms : 128;
-    if (row_tiles <= 0 || row_tiles >= target) return 1;
+    if (row_tiles <= 0 || row_tiles >= target) return {};
+    const int tm = (m + 7) / 8;
+    if (row_tiles * 2 >= target && tm <= 2 && (cols % 512) == 0) {
+        return SplitKPlan{.kwarps = 8, .split_mode = 0, .sk = 1};
+    }
     const int total_groups = cols / 256;
+    if (has_clusters && tm <= 2) {
+        if (row_tiles * 2 < target && total_groups >= 4) {
+            return SplitKPlan{.kwarps = 4, .split_mode = 4, .sk = 4};
+        }
+        if (total_groups >= 2) {
+            return SplitKPlan{.kwarps = 4, .split_mode = 2, .sk = 2};
+        }
+        return {};
+    }
     const int max_sk = std::min(total_groups, 16);
     int sk = 1;
     while (sk * 2 <= max_sk && row_tiles * sk < target) sk *= 2;
-    return sk;
+    if (sk <= 1) return {};
+    return SplitKPlan{.kwarps = 4, .split_mode = 1, .sk = sk};
 }
 
 inline std::size_t split_k_bytes(int out_rows, int cols, int m, int sms, bool pair_rows,
-                                 bool gated_mix) noexcept {
+                                 bool gated_mix, bool has_clusters = false) noexcept {
     if (m <= 1 || m > k_fp8_a16_max_m) return 0;
-    const int sk = pick_split_k(out_rows, cols, sms, pair_rows, gated_mix);
-    if (sk <= 1) return 0;
+    const SplitKPlan plan =
+        pick_split_k_plan(out_rows, cols, m, sms, has_clusters, pair_rows, gated_mix);
+    if (plan.split_mode != 1 || plan.sk <= 1) return 0;
     const int row_tiles = pair_rows ? ((out_rows + 7) / 8)
                                     : (gated_mix ? ((out_rows + 3) / 4) : ((out_rows + 15) / 16));
     const int token_mmas = (m + 7) / 8;
-    const std::size_t floats = static_cast<std::size_t>(row_tiles) * static_cast<std::size_t>(sk) *
+    const std::size_t floats = static_cast<std::size_t>(row_tiles) *
+                               static_cast<std::size_t>(plan.sk) *
                                static_cast<std::size_t>(token_mmas) * 128u;
     return math::align_up(floats * sizeof(float), std::size_t{256});
 }
@@ -1096,62 +1234,100 @@ void launch_m1_evict(const __nv_bfloat16* x, const WeightView& w, int out_rows, 
     }
 }
 
+template <int TokenMmas, l2::Evict Evict, class Output, int ClusterK>
+void launch_cluster_mma(const __nv_bfloat16* x, int m, const WeightView& w, int row_tiles,
+                        const Output& output, bool use_pdl, cudaStream_t stream) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(static_cast<unsigned>(row_tiles * ClusterK));
+    cfg.blockDim = dim3(128);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cudaLaunchAttribute attrs[2]{};
+    attrs[0].id = cudaLaunchAttributeClusterDimension;
+    attrs[0].val.clusterDim = {static_cast<unsigned>(ClusterK), 1, 1};
+    int nattrs = 1;
+    if (use_pdl) {
+        attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attrs[1].val.programmaticStreamSerializationAllowed = 1;
+        nattrs = 2;
+    }
+    cfg.attrs = attrs;
+    cfg.numAttrs = nattrs;
+    CUDA_CHECK(cudaLaunchKernelEx(
+        &cfg, fp8_a16_ksplit_mma_kernel<4, TokenMmas, Evict, Output, ClusterK>, x, w, m,
+        static_cast<float*>(nullptr), output, 0u));
+}
+
 template <int TokenMmas, l2::Evict Evict, class Output>
 void launch_mma_tm_evict(const __nv_bfloat16* x, int m, const WeightView& w, int out_rows,
-                         const Output& output, const Fp8A16Workspace& ws, int sms, bool use_pdl,
-                         cudaStream_t stream) {
+                         const Output& output, const Fp8A16Workspace& ws, int sms,
+                         bool has_clusters, bool use_pdl, cudaStream_t stream) {
     constexpr bool k_pair = Output::k_pair;
     constexpr bool k_gated_mix = Output::k_gated_mix;
     const int row_tiles = k_pair ? ((out_rows + 7) / 8)
                                  : (k_gated_mix ? ((out_rows + 3) / 4) : ((out_rows + 15) / 16));
-    int sk = pick_split_k(out_rows, w.cols, sms, k_pair, k_gated_mix);
-    if (sk > 1) {
+    SplitKPlan plan =
+        pick_split_k_plan(out_rows, w.cols, m, sms, has_clusters, k_pair, k_gated_mix);
+    if (plan.split_mode == 4) {
+        launch_cluster_mma<TokenMmas, Evict, Output, 4>(x, m, w, row_tiles, output, use_pdl,
+                                                        stream);
+        return;
+    }
+    if (plan.split_mode == 2) {
+        launch_cluster_mma<TokenMmas, Evict, Output, 2>(x, m, w, row_tiles, output, use_pdl,
+                                                        stream);
+        return;
+    }
+    if (plan.split_mode == 1 && plan.sk > 1) {
         const std::size_t need =
-            split_k_bytes(out_rows, w.cols, m, sms, k_pair, k_gated_mix);
+            split_k_bytes(out_rows, w.cols, m, sms, k_pair, k_gated_mix, has_clusters);
         if (ws.scratch == nullptr || ws.scratch_bytes < need) {
             if (ws.scratch != nullptr && ws.scratch_bytes < need) {
                 note_fallback_once("splitk_workspace_too_small");
             }
-            sk = 1;
+            plan = {};
         }
     }
-    if (sk > 1) {
+    if (plan.split_mode == 1 && plan.sk > 1) {
         auto* partial = static_cast<float*>(ws.scratch);
-        const dim3 grid(static_cast<unsigned>(row_tiles), static_cast<unsigned>(sk), 1u);
-        CUDA_CHECK(pdl_launch(fp8_a16_ksplit_mma_kernel<4, TokenMmas, Evict, Output, true>, grid,
+        const dim3 grid(static_cast<unsigned>(row_tiles), static_cast<unsigned>(plan.sk), 1u);
+        CUDA_CHECK(pdl_launch(fp8_a16_ksplit_mma_kernel<4, TokenMmas, Evict, Output, 1>, grid,
                               dim3(128), 0, stream, use_pdl, x, w, m, partial, output, 0u));
         CUDA_CHECK(pdl_launch(fp8_a16_splitk_reduce_kernel<TokenMmas, Output>,
                               dim3(static_cast<unsigned>(row_tiles)), dim3(128), 0, stream, use_pdl,
-                              partial, sk, w, m, output));
+                              partial, plan.sk, w, m, output));
         return;
     }
-    if constexpr (TokenMmas == 1) {
-        const int target = (sms > 0) ? sms : 128;
-        if (row_tiles < target && (w.cols % 512) == 0) {
-            CUDA_CHECK(pdl_launch(fp8_a16_ksplit_mma_kernel<8, 1, Evict, Output, false>,
+    if constexpr (TokenMmas <= 2) {
+        if (plan.kwarps == 8 && (w.cols % 512) == 0) {
+            CUDA_CHECK(pdl_launch(fp8_a16_ksplit_mma_kernel<8, TokenMmas, Evict, Output, 0>,
                                   dim3(static_cast<unsigned>(row_tiles)), dim3(256), 0, stream,
                                   use_pdl, x, w, m, static_cast<float*>(nullptr), output, 0u));
             return;
         }
     }
-    CUDA_CHECK(pdl_launch(fp8_a16_ksplit_mma_kernel<4, TokenMmas, Evict, Output, false>,
+    CUDA_CHECK(pdl_launch(fp8_a16_ksplit_mma_kernel<4, TokenMmas, Evict, Output, 0>,
                           dim3(static_cast<unsigned>(row_tiles)), dim3(128), 0, stream, use_pdl, x,
                           w, m, static_cast<float*>(nullptr), output, 0u));
 }
 
 template <l2::Evict Evict, class Output>
 void launch_mma_evict(const __nv_bfloat16* x, int m, const WeightView& w, int out_rows,
-                      const Output& output, const Fp8A16Workspace& ws, int sms, bool use_pdl,
-                      cudaStream_t stream) {
+                      const Output& output, const Fp8A16Workspace& ws, int sms, bool has_clusters,
+                      bool use_pdl, cudaStream_t stream) {
     const int tm = (m + 7) / 8;
     if (tm <= 1) {
-        launch_mma_tm_evict<1, Evict, Output>(x, m, w, out_rows, output, ws, sms, use_pdl, stream);
+        launch_mma_tm_evict<1, Evict, Output>(x, m, w, out_rows, output, ws, sms, has_clusters,
+                                              use_pdl, stream);
     } else if (tm == 2) {
-        launch_mma_tm_evict<2, Evict, Output>(x, m, w, out_rows, output, ws, sms, use_pdl, stream);
+        launch_mma_tm_evict<2, Evict, Output>(x, m, w, out_rows, output, ws, sms, has_clusters,
+                                              use_pdl, stream);
     } else if (tm == 3) {
-        launch_mma_tm_evict<3, Evict, Output>(x, m, w, out_rows, output, ws, sms, use_pdl, stream);
+        launch_mma_tm_evict<3, Evict, Output>(x, m, w, out_rows, output, ws, sms, has_clusters,
+                                              use_pdl, stream);
     } else {
-        launch_mma_tm_evict<4, Evict, Output>(x, m, w, out_rows, output, ws, sms, use_pdl, stream);
+        launch_mma_tm_evict<4, Evict, Output>(x, m, w, out_rows, output, ws, sms, has_clusters,
+                                              use_pdl, stream);
     }
 }
 
@@ -1188,10 +1364,10 @@ void launch_epilogue(const __nv_bfloat16* x, int m, const WeightView& w, int out
     }
     if (use_l2) {
         launch_mma_evict<l2::Evict::first, Output>(x, m, w, out_rows, output, ws, facts.sms,
-                                                   use_pdl, stream);
+                                                   facts.has_clusters, use_pdl, stream);
     } else {
-        launch_mma_evict<l2::Evict::none, Output>(x, m, w, out_rows, output, ws, facts.sms, use_pdl,
-                                                  stream);
+        launch_mma_evict<l2::Evict::none, Output>(x, m, w, out_rows, output, ws, facts.sms,
+                                                  facts.has_clusters, use_pdl, stream);
     }
 }
 

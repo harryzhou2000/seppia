@@ -102,10 +102,10 @@ constexpr bool supports_format(
         case F::iq4_xs:
         case F::mxfp4:
         case F::nvfp4:
-            return true;
-        case F::exl3:
         case F::mxfp8:
         case F::mxfp8_block32:
+            return true;
+        case F::exl3:
         case F::fp8_block:
         case F::q4_1:
         case F::q5_1:

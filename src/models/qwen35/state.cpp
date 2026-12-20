@@ -66,6 +66,10 @@ void drain_prefill_tok_ring(State& st) {
             st.prefill_tok_in_flight[i] = false;
         }
     }
+    if (st.prefill_embed_in_flight && st.ev_prefill_embed_done) {
+        cuda::sync_stage(st.ev_prefill_embed_done);
+        st.prefill_embed_in_flight = false;
+    }
     st.prefill_tok_ring_slot = 0;
 }
 

@@ -946,13 +946,14 @@ void launch_dp4a_or_tile_head(const weights::Dense& w, int m, const void* x_bf16
 
 void launch_dp4a_or_tile_gemv(const weights::Dense& w, int m, const void* x_bf16,
                               float* out_f32, uint16_t* out_bf16, int sms, bool use_pdl,
-                              bool use_l2, Stream stream) {
+                              bool use_l2, Stream stream, DenseEpilogue epi) {
     dispatch_bool(w.row_map != nullptr, [&](auto gather_tag) {
         dispatch_m(m, "dense: m must be in 1..8", [&](auto mc) {
             constexpr int k_m = std::decay_t<decltype(mc)>::value;
             constexpr bool k_gather = std::decay_t<decltype(gather_tag)>::value;
-            GemvEpi<k_m> epi{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16};
-            launch_tile_format<k_m, GemvEpi<k_m>, k_gather>(w, sms, use_pdl, use_l2, stream, epi);
+            GemvEpi<k_m> ge{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16,
+                            epi};
+            launch_tile_format<k_m, GemvEpi<k_m>, k_gather>(w, sms, use_pdl, use_l2, stream, ge);
         });
     });
 }

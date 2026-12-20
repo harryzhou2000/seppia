@@ -401,6 +401,10 @@ struct State {
     cuda::Event ev_pre_moe_ready_;
     cuda::Event ev_prefetch_done_;
 
+    cuda::OwnedStream shared_stream_;
+    cuda::Event ev_shared_start_;
+    cuda::Event ev_shared_done_;
+
     int max_slots = 1;
     int max_kv_pages = 0;
     int mapped_kv_pages = 0;

@@ -3514,6 +3514,144 @@ int main() {
             std::printf("PASS test_scale_bf16_unpad_and_small_gemm_gated_mix\n");
         }
 
+        {
+            const Stream s = ctx.stream.get();
+            const int rows = 256;
+            const int k = 512;
+            const auto bf16_u16_to_f32 = [](uint16_t bits) {
+                return __bfloat162float(__ushort_as_bfloat16(bits));
+            };
+            const auto f32_to_bf16_u16 = [](float v) {
+                return __bfloat16_as_ushort(__float2bfloat16_rn(v));
+            };
+            const auto check_sqrelu_bits = [&](const std::vector<uint16_t>& unfused_u16,
+                                               const std::vector<uint16_t>& fused_u16,
+                                               float clamp, const char* tag) {
+                SEPPIA_TEST_EQ(unfused_u16.size(), fused_u16.size());
+                int max_ulp = 0;
+                for (std::size_t i = 0; i < unfused_u16.size(); ++i) {
+                    const float x = bf16_u16_to_f32(unfused_u16[i]);
+                    float exp_f = 0.0f;
+                    if (std::isnan(x)) {
+                        exp_f = x;
+                    } else if (x > 0.0f) {
+                        const float t = clamp > 0.0f ? (clamp * std::tanh(x / clamp)) : x;
+                        const float r = t > 0.0f ? t : 0.0f;
+                        exp_f = r * r;
+                    }
+                    const uint16_t exp_u16 = f32_to_bf16_u16(exp_f);
+                    if (std::isnan(exp_f)) {
+                        SEPPIA_TEST_CHECK(std::isnan(bf16_u16_to_f32(fused_u16[i])));
+                    } else {
+                        const int ulp = std::abs(static_cast<int>(fused_u16[i]) -
+                                                 static_cast<int>(exp_u16));
+                        max_ulp = std::max(max_ulp, ulp);
+                    }
+                }
+                if (max_ulp > 1) {
+                    std::fprintf(stderr, "FAIL %s: max_ulp=%d\n", tag, max_ulp);
+                    ok = false;
+                }
+            };
+
+            const auto check_add_res = [&](const std::vector<uint16_t>& base_u16,
+                                           const std::vector<uint16_t>& delta_u16,
+                                           const std::vector<uint16_t>& fused_u16,
+                                           const char* tag) {
+                double max_ratio = 0.0;
+                for (std::size_t i = 0; i < base_u16.size(); ++i) {
+                    const double b = static_cast<double>(bf16_u16_to_f32(base_u16[i]));
+                    const double d = static_cast<double>(bf16_u16_to_f32(delta_u16[i]));
+                    const double g = static_cast<double>(bf16_u16_to_f32(fused_u16[i]));
+                    const double tol = std::max(1e-3, (std::abs(b) + std::abs(d)) / 64.0);
+                    max_ratio = std::max(max_ratio, std::abs(g - (b + d)) / tol);
+                }
+                if (max_ratio > 1.0) {
+                    std::fprintf(stderr, "FAIL %s: max_err/tol=%.3f\n", tag, max_ratio);
+                    ok = false;
+                }
+            };
+
+            const std::vector<float> h_base_f = randn_bf16(rng, sz(4, rows), 0.7);
+            const std::vector<uint16_t> h_base_u16 = to_bf16(h_base_f);
+
+            for (const F fmt : {F::bf16, F::fp8, F::q4_k}) {
+                const DenseMat mat = make_dense(rng, rows, k, fmt, 0.15);
+                DeviceArray<uint8_t> s8_tiles;
+                const weights::Dense w_s8 =
+                    (fmt == F::q4_k) ? repack_s8tc(ctx, mat, s8_tiles) : weights::Dense{};
+                for (const int m : {1, 4}) {
+                    std::vector<float> x = randn_bf16(rng, sz(m, k), 1.5);
+                    if (m == 1) x[0] = std::numeric_limits<float>::quiet_NaN();
+                    DeviceArray<uint16_t> dx(to_bf16(x));
+                    const std::size_t n_out = sz(m, rows);
+                    std::vector<uint16_t> base_slice(h_base_u16.begin(),
+                                                     h_base_u16.begin() + static_cast<std::ptrdiff_t>(n_out));
+                    auto run_one = [&](const weights::Dense& w, const char* tag) {
+                        DeviceArray<uint16_t> d_plain(n_out), d_res(base_slice), d_sq16(n_out),
+                            d_sq0(n_out);
+                        dense::gemv_bf16(dx.get(), m, k, w, d_plain.get(), ctx.facts, ctx.paths, s);
+                        dense::gemv_bf16(dx.get(), m, k, w, d_res.get(), ctx.facts, ctx.paths, s,
+                                         dense::DenseEpilogue{dense::DenseEpilogueKind::add_residual,
+                                                              0.0f});
+                        dense::gemv_bf16(
+                            dx.get(), m, k, w, d_sq16.get(), ctx.facts, ctx.paths, s,
+                            dense::DenseEpilogue{dense::DenseEpilogueKind::squared_relu_tanh,
+                                                 16.0f});
+                        dense::gemv_bf16(
+                            dx.get(), m, k, w, d_sq0.get(), ctx.facts, ctx.paths, s,
+                            dense::DenseEpilogue{dense::DenseEpilogueKind::squared_relu_tanh,
+                                                 0.0f});
+                        ctx.sync();
+                        const auto plain_u16 = d_plain.download();
+                        if (m != 1) check_add_res(base_slice, plain_u16, d_res.download(), tag);
+                        check_sqrelu_bits(plain_u16, d_sq16.download(), 16.0f, tag);
+                        check_sqrelu_bits(plain_u16, d_sq0.download(), 0.0f, tag);
+                    };
+                    run_one(mat.desc(), "dense_epilogue gemv");
+                    if (fmt == F::q4_k) run_one(w_s8, "dense_epilogue s8tc");
+                }
+            }
+
+            for (const F fmt : {F::nvfp4, F::mxfp8}) {
+                const DenseMat mat = make_dense(rng, rows, k, fmt, 0.2);
+                for (const int m : {1, 4}) {
+                    if (!dense::supports_mx_mma(mat.desc(), m, ctx.facts, ctx.paths)) continue;
+                    std::vector<float> x = randn_bf16(rng, sz(m, k), 1.5);
+                    if (m == 1) {
+                        for (int j = 0; j < k; ++j) x[sz(j)] *= 3.0f;
+                    }
+                    DeviceArray<uint16_t> dx(to_bf16(x));
+                    const std::size_t n_out = sz(m, rows);
+                    std::vector<uint16_t> base_slice(h_base_u16.begin(),
+                                                     h_base_u16.begin() + static_cast<std::ptrdiff_t>(n_out));
+                    const std::size_t ws_b =
+                        dense::mx_mma_scratch_bytes(rows, k, m, ctx.facts, false);
+                    DeviceArray<uint8_t> d_ws(std::max<std::size_t>(ws_b, 256));
+                    const dense::MxMmaWorkspace mws{ws_b > 0 ? d_ws.get() : nullptr, ws_b};
+                    DeviceArray<uint16_t> d_plain(n_out), d_res(base_slice), d_sq16(n_out),
+                        d_sq0(n_out);
+                    dense::mx_mma_bf16(dx.get(), m, mat.desc(), d_plain.get(), ctx.facts, ctx.paths,
+                                       s, mws);
+                    dense::mx_mma_bf16(
+                        dx.get(), m, mat.desc(), d_res.get(), ctx.facts, ctx.paths, s, mws,
+                        dense::DenseEpilogue{dense::DenseEpilogueKind::add_residual, 0.0f});
+                    dense::mx_mma_bf16(
+                        dx.get(), m, mat.desc(), d_sq16.get(), ctx.facts, ctx.paths, s, mws,
+                        dense::DenseEpilogue{dense::DenseEpilogueKind::squared_relu_tanh, 16.0f});
+                    dense::mx_mma_bf16(
+                        dx.get(), m, mat.desc(), d_sq0.get(), ctx.facts, ctx.paths, s, mws,
+                        dense::DenseEpilogue{dense::DenseEpilogueKind::squared_relu_tanh, 0.0f});
+                    ctx.sync();
+                    const auto plain_u16 = d_plain.download();
+                    check_add_res(base_slice, plain_u16, d_res.download(), "dense_epilogue mx_mma");
+                    check_sqrelu_bits(plain_u16, d_sq16.download(), 16.0f, "dense_epilogue mx_mma");
+                    check_sqrelu_bits(plain_u16, d_sq0.download(), 0.0f, "dense_epilogue mx_mma");
+                }
+            }
+            std::printf("PASS test_dense_epilogue_fused\n");
+        }
+
         SEPPIA_TEST_CHECK(ok);
     });
 }

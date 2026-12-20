@@ -2,6 +2,7 @@
 
 #include "kernels/common/arch.cuh"
 #include "kernels/common/fp8x.cuh"
+#include "kernels/common/l2.cuh"
 #include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/moe/wgemm_common.cuh"
@@ -94,6 +95,26 @@ __device__ __forceinline__ void store_wgemm_mx_epilogue(unsigned char* smem,
     }
     flush_wgemm_smem_epilogue<k_mode, k_nongated>(epi, k_epi_stride, n, pb, n0, tid, g.hidden,
                                                   g.inter, g.w, g.out);
+}
+
+__device__ __forceinline__ void discard_down_tile_a_codes(unsigned char* smem, TileDesc* tiles,
+                                                          int tile_idx, int ntiles_n,
+                                                          const uint8_t* a_codes, int pb, int n,
+                                                          std::size_t row_bytes, int tid,
+                                                          int stride_threads) {
+    __syncthreads();
+    auto* s_last = reinterpret_cast<uint32_t*>(smem);
+    if (tid == 0) {
+        const int prev = atomicAdd(&tiles[tile_idx].pad, 1);
+        const bool last = (prev + 1 == ntiles_n);
+        if (last) tiles[tile_idx].pad = 0;
+        s_last[0] = last ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_last[0] != 0u) {
+        l2::discard_range_128b(a_codes + static_cast<std::size_t>(pb) * row_bytes,
+                               static_cast<std::size_t>(n) * row_bytes, tid, stride_threads);
+    }
 }
 
 }  // namespace seppia::kernels::moe::detail

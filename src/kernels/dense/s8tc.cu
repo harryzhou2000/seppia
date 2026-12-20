@@ -139,7 +139,7 @@ template <weights::DenseFormat Fmt, int BT, int Warps, bool OutF32, l2::Evict Ev
 __global__ void __launch_bounds__(Warps * 32)
 s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
                         const float2* __restrict__ q8_ds, void* __restrict__ out, int rows,
-                        int cols, int active_m) {
+                        int cols, int active_m, DenseEpilogue epi) {
     const int m_off = static_cast<int>(blockIdx.x) * (BT * 8);
     if (m_off >= active_m) return;
     const int loc_m = min(BT * 8, active_m - m_off);
@@ -193,7 +193,8 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
                 if constexpr (OutF32) {
                     static_cast<float*>(out)[gr] = round_bf16(s);
                 } else {
-                    static_cast<uint16_t*>(out)[gr] = f32_to_bf16_bits(s);
+                    store_dense_bf16(static_cast<uint16_t*>(out), static_cast<std::size_t>(gr), s,
+                                     epi);
                 }
             }
         }
@@ -224,7 +225,10 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
                         static_cast<std::size_t>(gr);
                     if constexpr (OutF32) {
                         static_cast<float*>(out)[idx] = round_bf16(s);
+                    } else if constexpr (BT == 1) {
+                        store_dense_bf16(static_cast<uint16_t*>(out), idx, s, epi);
                     } else {
+                        (void)epi;
                         static_cast<uint16_t*>(out)[idx] = f32_to_bf16_bits(s);
                     }
                 }
@@ -239,7 +243,7 @@ template <bool OutF32, l2::Evict Evict>
 __global__ void __launch_bounds__(128)
 s8tc_gemv_q8_m1_4r_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
                           const float2* __restrict__ q8_ds, void* __restrict__ out, int rows,
-                          int cols) {
+                          int cols, DenseEpilogue epi) {
     const int cta = static_cast<int>(blockIdx.x);
     const int tile_idx = cta >> 2;
     const int pair_in_tile = cta & 3;
@@ -303,7 +307,7 @@ s8tc_gemv_q8_m1_4r_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
             if constexpr (OutF32) {
                 static_cast<float*>(out)[gr] = round_bf16(s);
             } else {
-                static_cast<uint16_t*>(out)[gr] = f32_to_bf16_bits(s);
+                store_dense_bf16(static_cast<uint16_t*>(out), static_cast<std::size_t>(gr), s, epi);
             }
         }
     }
@@ -317,7 +321,7 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
                                   const float2* __restrict__ q8_ds,
                                   float* __restrict__ split_partial,
                                   uint32_t* __restrict__ split_done, void* __restrict__ out,
-                                  int rows, int cols, int active_m) {
+                                  int rows, int cols, int active_m, DenseEpilogue epi) {
     static_assert(!IsM1 || BT == 1);
     const int tile_idx = static_cast<int>(blockIdx.x);
     const int sk = static_cast<int>(blockIdx.y);
@@ -443,7 +447,10 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
                     static_cast<std::size_t>(gr);
                 if constexpr (OutF32) {
                     static_cast<float*>(out)[idx] = round_bf16(total);
+                } else if constexpr (BT == 1) {
+                    store_dense_bf16(static_cast<uint16_t*>(out), idx, total, epi);
                 } else {
+                    (void)epi;
                     static_cast<uint16_t*>(out)[idx] = f32_to_bf16_bits(total);
                 }
             }
@@ -456,7 +463,7 @@ template <weights::DenseFormat Fmt, int BT, bool OutF32, l2::Evict Evict>
 __global__ void __launch_bounds__(128)
 s8tc_gemv_64r_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
                      const float2* __restrict__ q8_ds, void* __restrict__ out, int rows, int cols,
-                     int active_m) {
+                     int active_m, DenseEpilogue epi) {
     const int m_off = static_cast<int>(blockIdx.x) * (BT * 8);
     if (m_off >= active_m) return;
     const int loc_m = min(BT * 8, active_m - m_off);
@@ -501,7 +508,11 @@ s8tc_gemv_64r_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restr
                 static_cast<std::size_t>(m_off + lm) * static_cast<std::size_t>(rows) +
                 static_cast<std::size_t>(r);
             if constexpr (OutF32) static_cast<float*>(out)[idx] = round_bf16(v);
-            else static_cast<uint16_t*>(out)[idx] = f32_to_bf16_bits(v);
+            else if constexpr (BT == 1) store_dense_bf16(static_cast<uint16_t*>(out), idx, v, epi);
+            else {
+                (void)epi;
+                static_cast<uint16_t*>(out)[idx] = f32_to_bf16_bits(v);
+            }
         };
         store1(r0, lm0, acc[bt][0]);
         store1(r0, lm1, acc[bt][1]);
@@ -513,7 +524,8 @@ s8tc_gemv_64r_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restr
 
 template <weights::DenseFormat Fmt, int BT, bool OutF32, l2::Evict Evict>
 void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
-                         void* out, int sms, bool use_pdl, cudaStream_t stream) {
+                         void* out, int sms, bool use_pdl, DenseEpilogue epi,
+                         cudaStream_t stream) {
     const int n_tiles = (w.rows + 15) >> 4;
     const int n_blks = w.cols >> 5;
     const int eff_sms = std::max(1, sms);
@@ -525,7 +537,7 @@ void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, c
         if (n_blks <= 8 && ((n_tiles + 3) / 4) * static_cast<int>(gm) >= eff_sms) {
             const dim3 grid(gm, static_cast<unsigned>((n_tiles + 3) / 4));
             CUDA_CHECK(pdl_launch(s8tc_gemv_64r_kernel<Fmt, BT, OutF32, k_ev>, grid, dim3(128), 0,
-                                  stream, pdl, w_bytes, q8_qs, q8_ds, out, w.rows, w.cols, m));
+                                  stream, pdl, w_bytes, q8_qs, q8_ds, out, w.rows, w.cols, m, epi));
         } else {
             const dim3 grid(gm, static_cast<unsigned>(n_tiles));
             if constexpr (BT == 1) {
@@ -535,11 +547,11 @@ void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, c
                     if (wide && n_blks >= 32) {
                         CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, 1, 8, OutF32, k_ev, true>,
                                               grid, dim3(256), 0, stream, pdl, w_bytes, q8_qs,
-                                              q8_ds, out, w.rows, w.cols, m));
+                                              q8_ds, out, w.rows, w.cols, m, epi));
                     } else {
                         CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, 1, 4, OutF32, k_ev, true>,
                                               grid, dim3(128), 0, stream, pdl, w_bytes, q8_qs,
-                                              q8_ds, out, w.rows, w.cols, m));
+                                              q8_ds, out, w.rows, w.cols, m, epi));
                     }
                     return;
                 }
@@ -548,12 +560,13 @@ void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, c
                 if (n_tiles * static_cast<int>(gm) <= eff_sms && n_blks >= 16) {
                     CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, BT, 16, OutF32, k_ev>, grid,
                                           dim3(512), 0, stream, pdl, w_bytes, q8_qs, q8_ds, out,
-                                          w.rows, w.cols, m));
+                                          w.rows, w.cols, m, epi));
                     return;
                 }
             }
             CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, BT, 4, OutF32, k_ev>, grid, dim3(128),
-                                  0, stream, pdl, w_bytes, q8_qs, q8_ds, out, w.rows, w.cols, m));
+                                  0, stream, pdl, w_bytes, q8_qs, q8_ds, out, w.rows, w.cols, m,
+                                  epi));
         }
     };
     if (gm > 1u) {
@@ -566,7 +579,8 @@ void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, c
 template <weights::DenseFormat Fmt, l2::Evict Evict>
 void launch_s8tc_gemv_fmt(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
                           void* out_bf16, float* out_f32, int sms, bool use_pdl,
-                          float* split_partial, uint32_t* split_done, cudaStream_t stream) {
+                          float* split_partial, uint32_t* split_done, DenseEpilogue epi,
+                          cudaStream_t stream) {
     void* out = (out_f32 != nullptr) ? static_cast<void*>(out_f32) : out_bf16;
     const int n_tiles = (w.rows + 15) >> 4;
     const int n_blks = w.cols >> 5;
@@ -578,10 +592,12 @@ void launch_s8tc_gemv_fmt(const weights::Dense& w, int m, const int32_t* q8_qs, 
             const auto* w_bytes = static_cast<const uint8_t*>(w.data);
             if (out_f32 != nullptr) {
                 CUDA_CHECK(pdl_launch(s8tc_gemv_q8_m1_4r_kernel<true, Evict>, grid, dim3(128), 0,
-                                      stream, use_pdl, w_bytes, q8_qs, q8_ds, out, w.rows, w.cols));
+                                      stream, use_pdl, w_bytes, q8_qs, q8_ds, out, w.rows, w.cols,
+                                      epi));
             } else {
                 CUDA_CHECK(pdl_launch(s8tc_gemv_q8_m1_4r_kernel<false, Evict>, grid, dim3(128), 0,
-                                      stream, use_pdl, w_bytes, q8_qs, q8_ds, out, w.rows, w.cols));
+                                      stream, use_pdl, w_bytes, q8_qs, q8_ds, out, w.rows, w.cols,
+                                      epi));
             }
             return;
         }
@@ -620,7 +636,7 @@ void launch_s8tc_gemv_fmt(const weights::Dense& w, int m, const int32_t* q8_qs, 
                                                       decltype(out_c)::value,
                                                       decltype(m1_c)::value, Evict>,
                     grid, dim3(128), 0, stream, use_pdl, w_bytes, q8_qs, q8_ds, split_partial,
-                    split_done, out, w.rows, w.cols, m));
+                    split_done, out, w.rows, w.cols, m, epi));
             };
             if (m == 1) {
                 for_bools(
@@ -658,25 +674,34 @@ void launch_s8tc_gemv_fmt(const weights::Dense& w, int m, const int32_t* q8_qs, 
     }
     if (out_f32 != nullptr) {
         if (m <= 8) {
-            launch_s8tc_gemv_bt<Fmt, 1, true, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, stream);
+            launch_s8tc_gemv_bt<Fmt, 1, true, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, epi,
+                                                     stream);
         } else if (m <= 16) {
-            launch_s8tc_gemv_bt<Fmt, 2, true, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, stream);
+            launch_s8tc_gemv_bt<Fmt, 2, true, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, epi,
+                                                     stream);
         } else if (m <= 24) {
-            launch_s8tc_gemv_bt<Fmt, 3, true, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, stream);
+            launch_s8tc_gemv_bt<Fmt, 3, true, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, epi,
+                                                     stream);
         } else {
-            launch_s8tc_gemv_bt<Fmt, 4, true, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, stream);
+            launch_s8tc_gemv_bt<Fmt, 4, true, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, epi,
+                                                     stream);
         }
     } else {
         if (m <= 8) {
-            launch_s8tc_gemv_bt<Fmt, 1, false, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, stream);
+            launch_s8tc_gemv_bt<Fmt, 1, false, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, epi,
+                                                      stream);
         } else if (m <= 16) {
-            launch_s8tc_gemv_bt<Fmt, 2, false, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, stream);
+            launch_s8tc_gemv_bt<Fmt, 2, false, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, epi,
+                                                      stream);
         } else if (m <= 24) {
-            launch_s8tc_gemv_bt<Fmt, 3, false, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, stream);
+            launch_s8tc_gemv_bt<Fmt, 3, false, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, epi,
+                                                      stream);
         } else if (m > 64 && n_tiles >= sms && n_tiles <= 256) {
-            launch_s8tc_gemv_bt<Fmt, 8, false, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, stream);
+            launch_s8tc_gemv_bt<Fmt, 8, false, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, epi,
+                                                      stream);
         } else {
-            launch_s8tc_gemv_bt<Fmt, 4, false, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, stream);
+            launch_s8tc_gemv_bt<Fmt, 4, false, Evict>(w, m, q8_qs, q8_ds, out, sms, use_pdl, epi,
+                                                      stream);
         }
     }
 }
@@ -685,10 +710,11 @@ template <weights::DenseFormat Fmt>
 void launch_s8tc_gemv_evict(const weights::Dense& w, int m, const int32_t* q8_qs,
                             const float2* q8_ds, void* out_bf16, float* out_f32, int sms,
                             bool use_pdl, bool use_l2, float* split_partial, uint32_t* split_done,
-                            cudaStream_t stream) {
+                            DenseEpilogue epi, cudaStream_t stream) {
     l2::dispatch_evict(use_l2, [&](auto ev_c) {
         launch_s8tc_gemv_fmt<Fmt, std::decay_t<decltype(ev_c)>::value>(
-            w, m, q8_qs, q8_ds, out_bf16, out_f32, sms, use_pdl, split_partial, split_done, stream);
+            w, m, q8_qs, q8_ds, out_bf16, out_f32, sms, use_pdl, split_partial, split_done, epi,
+            stream);
     });
 }
 
@@ -698,14 +724,16 @@ namespace detail {
 
 void s8tc_gemv_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
                   void* out_bf16, float* out_f32, int sms, bool use_pdl, bool use_l2, Stream stream,
-                  float* split_partial, uint32_t* split_done) {
+                  float* split_partial, uint32_t* split_done, DenseEpilogue epi) {
     SEPPIA_CHECK(w.layout == weights::DenseLayout::s8tc_16x32 && w.row_map == nullptr &&
                      s8tc_matrix_bytes(w.format, w.rows, w.cols) > 0,
                  "dense::s8tc_gemv_q8: invalid descriptor");
+    SEPPIA_CHECK(m <= 8 || epi.kind == DenseEpilogueKind::none,
+                 "dense::s8tc_gemv_q8: fused epilogue requires m <= 8");
     dispatch_s8tc_fmt(w.format, "dense::s8tc_gemv_q8: unsupported format", [&](auto fmt_c) {
         launch_s8tc_gemv_evict<std::decay_t<decltype(fmt_c)>::value>(
             w, m, q8_qs, q8_ds, out_bf16, out_f32, sms, use_pdl, use_l2, split_partial, split_done,
-            stream);
+            epi, stream);
     });
 }
 

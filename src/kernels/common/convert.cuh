@@ -35,6 +35,14 @@ __device__ __forceinline__ float round_bf16(float x) {
     return __bfloat162float(__float2bfloat16_rn(x));
 }
 
+__device__ __forceinline__ float squared_relu_tanh_act(float x_f32, float clamp) {
+    const float x = round_bf16(x_f32);
+    if (x <= 0.0f) return 0.0f;
+    const float t = clamp > 0.0f ? (clamp * tanhf(x / clamp)) : x;
+    const float r = t > 0.0f ? t : 0.0f;
+    return isnan(x_f32) ? x_f32 : (r * r);
+}
+
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
     const __nv_bfloat162 b = __floats2bfloat162_rn(lo, hi);
     return *reinterpret_cast<const uint32_t*>(&b);

@@ -62,11 +62,21 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept;
 
 bool supports_native_wide_gemv(const weights::Dense& w, int rows) noexcept;
 
+enum class DenseEpilogueKind : uint8_t { none = 0, add_residual = 1, squared_relu_tanh = 2 };
+
+struct DenseEpilogue {
+    DenseEpilogueKind kind = DenseEpilogueKind::none;
+    float act_clamp = 0.0f;
+};
+static_assert(std::is_trivially_copyable_v<DenseEpilogue>);
+static_assert(!std::is_polymorphic_v<DenseEpilogue>);
+
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
-               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+               DenseEpilogue epi = {});
 
 void gemv_bf16_wide(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
                     const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
@@ -118,7 +128,7 @@ std::size_t mx_mma_scratch_bytes(int rows, int cols, int m, const gpu::Facts& fa
 
 void mx_mma_bf16(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16,
                  const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-                 const MxMmaWorkspace& ws = {});
+                 const MxMmaWorkspace& ws = {}, DenseEpilogue epi = {});
 
 void mx_mma_gate_up_bf16(const void* x_bf16, int m, const weights::Dense& w_gate,
                          const weights::Dense& w_up, void* out_bf16, const gpu::Facts& facts,
@@ -132,7 +142,7 @@ std::size_t block_gemm_120a_scratch_bytes(const weights::Dense& w, int m) noexce
 
 void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16, void* ws,
                      std::size_t ws_bytes, const gpu::Facts& facts, const gpu::Paths& paths,
-                     Stream stream);
+                     Stream stream, DenseEpilogue epi = {});
 
 struct Q8Scratch {
     int32_t* qs = nullptr;
@@ -271,7 +281,7 @@ std::size_t fp8_a16_scratch_bytes(int rows, int cols, int m, const gpu::Facts& f
 
 void fp8_a16_bf16(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16, int out_ld,
                   const Fp8A16Workspace& ws, const gpu::Facts& facts, const gpu::Paths& paths,
-                  Stream stream);
+                  Stream stream, DenseEpilogue epi = {});
 
 void fp8_a16_f32(const void* x_bf16, int m, const weights::Dense& w, float* out_f32, int out_ld,
                  bool round_to_bf16, float logit_softcap, const Fp8A16Workspace& ws,

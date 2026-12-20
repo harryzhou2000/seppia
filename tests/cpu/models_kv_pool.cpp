@@ -1236,6 +1236,47 @@ void test_checkpoint_ancestry_ladder_and_evict_queue_skip() {
         pool.release_slot(s3);
         pool.verify_invariants();
     }
+
+    for (kv::Format fmt : {kv::Format::fp8, kv::Format::seal2}) {
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = 512;
+        cfg.mapped_pages = 512;
+        cfg.checkpoint_slots = 2;
+        cfg.branch_mode = models::BranchMode::checkpointed;
+        cfg.kv_format = fmt;
+        KvPool pool(cfg);
+
+        const auto prompt_a = make_tokens(1024, 100);
+        const auto inter_b = make_tokens(1024, 5000);
+        const auto prompt_c = make_tokens(1024, 9000);
+
+        const int32_t s0 = pool.admit_slot(1, {}, 64, 0);
+        SEPPIA_TEST_CHECK(s0 >= 0);
+        (void)pool.seal_pages(s0, prompt_a);
+        const auto ck_a = pool.attach_checkpoint(s0, prompt_a, {}, false, true);
+        SEPPIA_TEST_CHECK(ck_a.checkpoint_slot >= 0);
+
+        const int32_t s1 = pool.admit_slot(2, {}, 64, 0);
+        SEPPIA_TEST_CHECK(s1 >= 0);
+        (void)pool.seal_pages(s1, inter_b);
+        const auto ck_b = pool.attach_checkpoint(s1, inter_b, {}, false, false);
+        SEPPIA_TEST_CHECK(ck_b.checkpoint_slot >= 0);
+        pool.release_slot(s1);
+
+        const int32_t s2 = pool.admit_slot(3, {}, 64, 0);
+        SEPPIA_TEST_CHECK(s2 >= 0);
+        (void)pool.seal_pages(s2, prompt_c);
+        const auto ck_c = pool.attach_checkpoint(s2, prompt_c, {}, false, false);
+        SEPPIA_TEST_CHECK(ck_c.evicted.has_value());
+        SEPPIA_TEST_EQ(ck_c.evicted->checkpoint_slot, ck_b.checkpoint_slot);
+        SEPPIA_TEST_EQ(pool.find_checkpoint_slot(prompt_a, {}, 0), ck_a.checkpoint_slot);
+        pool.release_slot(s2);
+        pool.release_slot(s0);
+        pool.verify_invariants();
+    }
 }
 
 }  // namespace

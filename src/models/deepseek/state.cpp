@@ -259,6 +259,41 @@ int32_t* RuntimeState::host_slot_idx_buf(std::size_t count) {
     return host_slot_idx_fallback.data();
 }
 
+void RuntimeState::stage_nvme_wave_h2d(void* dev_dst, const void* host_src, std::size_t bytes,
+                                       Stream stream) {
+    if (bytes == 0) return;
+    if (!nvme_wave_stage_tried) {
+        nvme_wave_stage_tried = true;
+        constexpr std::size_t k_nvme_wave_stage_bytes = std::size_t{256} << 10;
+        if (auto p = cuda::try_pin(k_nvme_wave_stage_bytes, cuda::k_default_pin_headroom_bytes);
+            p && p->is_pinned()) {
+            nvme_wave_stage_pinned = std::move(*p);
+            nvme_wave_stage_done = cuda::Event::create(cudaEventDisableTiming);
+        }
+    }
+    if (!nvme_wave_stage_pinned || !nvme_wave_stage_pinned.is_pinned()) {
+        perf::state().note("pageable_h2d",
+                           "deepseek::run_layer_moe: NVMe wave staging fell back to pageable H2D");
+        CUDA_CHECK(cudaMemcpyAsync(dev_dst, host_src, bytes, cudaMemcpyHostToDevice, stream));
+        return;
+    }
+    const std::size_t cap = nvme_wave_stage_pinned.bytes();
+    const auto* src_bytes = static_cast<const std::byte*>(host_src);
+    auto* dst_bytes = static_cast<std::byte*>(dev_dst);
+    for (std::size_t off = 0; off < bytes; off += cap) {
+        const std::size_t chunk = std::min(cap, bytes - off);
+        if (nvme_wave_stage_busy) {
+            cuda::sync_stage(nvme_wave_stage_done);
+            nvme_wave_stage_busy = false;
+        }
+        std::memcpy(nvme_wave_stage_pinned.data(), src_bytes + off, chunk);
+        CUDA_CHECK(cudaMemcpyAsync(dst_bytes + off, nvme_wave_stage_pinned.data(), chunk,
+                                   cudaMemcpyHostToDevice, stream));
+        nvme_wave_stage_done.record(stream);
+        nvme_wave_stage_busy = true;
+    }
+}
+
 void RuntimeState::reset(Stream stream) {
     pos = 0;
     recent_tokens.clear();
