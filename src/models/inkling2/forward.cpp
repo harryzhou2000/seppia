@@ -1429,6 +1429,8 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
             }
             return;
         }
+        perf::state().note("inkling2_fp8_prefill_fallback",
+                           "inkling2 prefill fp8_gemm unsupported; using bf16");
     } else if (try_i8) {
         auto sc = c.scope();
         auto w_ws =
@@ -1473,6 +1475,10 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
     auto bf_scope = c.scope();
     const void* w_bf16 = w.data;
     if (w.format != weights::DenseFormat::bf16) {
+        if (!try_fp8) {
+            perf::state().note("inkling2_dense_dequant_fallback",
+                               "inkling2 prefill quantized dense fell back to bf16 dequant");
+        }
         auto w_tmp = c.alloc<uint16_t>(w.rows, w.cols);
         dense::dequant_rows(w, w_tmp.data, c.stream);
         w_bf16 = w_tmp.data;

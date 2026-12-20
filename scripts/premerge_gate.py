@@ -96,6 +96,7 @@ def step_lint() -> None:
         "scripts/test_new_model.py",
         "scripts/test_check_refactor_parity.py",
         "scripts/test_check_spills.py",
+        "scripts/test_check_dead_kernels.py",
         "scripts/test_check_cuda_sanitizers.py",
         "scripts/test_check_nsys_budget.py",
         "scripts/test_check_serve_identity.py",
@@ -119,6 +120,8 @@ def _spills_cmd(build_dir: Path, baseline: str | None) -> list[str]:
 def step_gpu(build_dir: Path, filt: str | None, baseline: str | None) -> None:
     py = sys.executable
     _run(_spills_cmd(build_dir, baseline))
+    if sys.platform.startswith("linux") and (build_dir / "CMakeFiles" / "seppia.dir").is_dir():
+        _run([py, "scripts/check_dead_kernels.py", "--build", str(build_dir)])
     cfg = _ctest_cfg_flags(build_dir)
     l0_cmd = ["ctest", "--test-dir", str(build_dir), *cfg, "-L", "l0", "--no-tests=error", "--output-on-failure"]
     if filt:
@@ -142,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=("lint", "cpu", "gpu", "auto"), default="auto")
     ap.add_argument(
         "--step",
-        choices=("lint", "ctest-cpu", "ctest-mt", "spills", "ctest-l0", "gpu", "release-gpu"),
+        choices=("lint", "ctest-cpu", "ctest-mt", "spills", "dead-kernels", "ctest-l0", "gpu", "release-gpu"),
         default=None,
     )
     ap.add_argument("--build", default="build", help="CMake build directory (default: build)")
@@ -192,6 +195,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.step == "spills":
         _run(_spills_cmd(build_dir, args.baseline))
+        return 0
+    if args.step == "dead-kernels":
+        _run([sys.executable, "scripts/check_dead_kernels.py", "--build", str(build_dir)])
         return 0
     if args.step == "ctest-l0":
         cfg = _ctest_cfg_flags(build_dir)

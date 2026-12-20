@@ -152,7 +152,10 @@ BatchSpec Qwen35Runtime::batch_spec() const noexcept {
         state_->host_prefill_tokens[0] != nullptr && state_->host_prefill_tokens[1] != nullptr) {
         s.packed_prefill_cap_tokens = std::min(prefill_chunk_cap(), state_->prefill_tok_cap);
     }
-    s.has_offloaded_experts = (weights_ != nullptr && weights_->moe_host_layers > 0);
+    s.has_offloaded_experts =
+        (weights_ != nullptr &&
+         (cfg_.memory_plan.has_spilled_experts || weights_->moe_cache.is_degraded() ||
+          (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0)));
     s.supports_device_drafts = (weights_ != nullptr && !weights_->embed_on_host);
     const int gdn_hd = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
     const int gdn_ck = model_.gdn_conv_k > 0 ? model_.gdn_conv_k : k_gdn_conv_k;

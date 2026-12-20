@@ -281,7 +281,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
     flush_pending_gdn_if_needed(stream_.get());
     set_l2_window_suspended(false);
     if (!solo_draft_policy_.is_configured()) {
-        solo_draft_policy_.configure(weights_->moe_host_layers > 0);
+        const bool has_offloaded =
+            cfg_.memory_plan.has_spilled_experts || weights_->moe_cache.is_degraded() ||
+            (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0);
+        solo_draft_policy_.configure(has_offloaded);
     }
     state_->cur_pos = start_pos;
     if (!state_->host_slot_pos.empty()) state_->host_slot_pos[0] = start_pos;

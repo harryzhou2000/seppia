@@ -75,7 +75,7 @@ Paths default_paths(const Facts& facts, const ModelConfig& model) noexcept {
     paths.moe_mma = facts.has_block_scaled_mma ? MoeMmaPath::block_scaled_120a
                                                : MoeMmaPath::bf16_dequant;
     paths.prefill_gemm =
-        (facts.cc() == 89) ? PrefillGemmPath::pinned_algo : PrefillGemmPath::heuristic;
+        prefers_pinned_prefill_gemm(facts) ? PrefillGemmPath::pinned_algo : PrefillGemmPath::heuristic;
     paths.sliding_prefill = (facts.l2_bytes >= slide_bias_1024_bytes(model))
                                 ? SlidingPrefillPath::split_1024_l2
                                 : SlidingPrefillPath::whole_chunk;

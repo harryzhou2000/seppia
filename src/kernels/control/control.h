@@ -83,12 +83,6 @@ static_assert(std::is_trivially_copyable_v<VerifyRecord>);
 void set_step_inputs(const int32_t* tokens_host, int m, int position, int64_t* token_dev,
                      int64_t* pos_dev, Stream stream);
 
-void chain_advance(const int32_t* sampled_dev, int64_t* token_dev, int64_t* pos_dev, int position,
-                   int32_t* host_token_mapped, const StatePtrs& state, const StepUndo& undo,
-                   Stream stream);
-
-void chain_undo(const StatePtrs& state, const StepUndo& undo, int position, Stream stream);
-
 void verify_save(const StatePtrs& state, const VerifyBackup& backup, const int64_t* pos_dev,
                  int pos_host, int m, Stream stream);
 

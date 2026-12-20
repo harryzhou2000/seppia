@@ -1,5 +1,6 @@
 #include "kernels/attn/qsa_prefill_u16.cuh"
 #include "kernels/attn/qsa_radix.cuh"
+#include "seppia/gpu_facts.h"
 
 #include <algorithm>
 #include <array>
@@ -579,7 +580,7 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
             bpp_mask = bpp - 1;
         }
 #ifdef SEPPIA_HAS_SM120A
-        if (cached_device_cc() >= 120) {
+        if (gpu::has_sm120a_image(cached_device_cc())) {
             launch_qsa_prefill_u16_120a(args, max_blocks, grid_blocks, top_blocks, bpp_shift,
                                         bpp_mask, s);
             return;

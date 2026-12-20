@@ -67,9 +67,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
         if (split) {
             const gpu::Facts& facts = detail::resolve_facts(mlp.fc1.facts);
             const gpu::Paths& paths = detail::resolve_paths(mlp.fc1.paths);
-            if (!mlp.fc1.has_bias() && !mlp.up.has_bias() &&
-                !kernels::dense::supports_block_gemm_120a(mlp.fc1.w, n, facts, paths) &&
-                kernels::dense::supports_mx_mma_pair(mlp.fc1.w, mlp.up.w, n, facts, paths)) {
+            if (pick_split_mlp_path(mlp, n, facts, paths) == SplitMlpPath::fused_mx_mma_pair) {
                 auto act_buf = c.alloc<__nv_bfloat16>(n, hidden);
                 auto mx_sc = c.scope();
                 const std::size_t mx_ws_bytes =
@@ -152,6 +150,15 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
     }
 }
 
+}
+
+SplitMlpPath pick_split_mlp_path(const Mlp& mlp, int rows, const gpu::Facts& facts,
+                                 const gpu::Paths& paths) noexcept {
+    if (!mlp.fc1.has_bias() && !mlp.up.has_bias() &&
+        kernels::dense::supports_mx_mma_pair(mlp.fc1.w, mlp.up.w, rows, facts, paths)) {
+        return SplitMlpPath::fused_mx_mma_pair;
+    }
+    return SplitMlpPath::separate_linear_swiglu;
 }
 
 void Mlp::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y) const {

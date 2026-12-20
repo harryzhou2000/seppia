@@ -12,6 +12,16 @@ namespace seppia::nn {
 
 enum class Activation : std::uint8_t { swiglu, gelu_tanh, gelu_exact, silu, squared_relu_tanh };
 
+enum class SplitMlpPath : std::uint8_t {
+    fused_mx_mma_pair,
+    separate_linear_swiglu,
+};
+
+struct Mlp;
+
+SplitMlpPath pick_split_mlp_path(const Mlp& mlp, int rows, const gpu::Facts& facts,
+                                 const gpu::Paths& paths) noexcept;
+
 struct Mlp {
     Linear fc1{};
     Linear up{};

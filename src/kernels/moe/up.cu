@@ -154,9 +154,10 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
         }
     }
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        if constexpr (is_fast_expert_format(std::decay_t<decltype(fmt_tag)>::value)) {
+        constexpr ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
+        if constexpr (is_fast_expert_format(k_f) || k_f == ExpertFormat::nvfp4) {
             SEPPIA_UNREACHABLE();
-        } else if constexpr (kH % expert_block_qk(std::decay_t<decltype(fmt_tag)>::value) == 0) {
+        } else if constexpr (kH % expert_block_qk(k_f) == 0) {
             const auto* w = static_cast<const uint8_t*>(expert.w13);
             dispatch_bool(split, [&](auto split_c) {
                 dispatch_bool(loop, [&](auto loop_c) {
@@ -390,14 +391,7 @@ void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
     });
 }
 
-enum class UpPath : std::uint8_t {
-    s8tc,
-    nvfp4_bf16tc,
-    mxfp4_decode,
-    iq_dp4a,
-    fast_tile,
-    runtime,
-};
+}  // namespace
 
 UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float2* delta_gu,
                     const Workspace* ws) noexcept {
@@ -418,13 +412,11 @@ UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float
     if (detail::supports_iq_dp4a_up_decode(expert, m, shape, delta_gu, ws)) {
         return UpPath::iq_dp4a;
     }
-    if (gated_swiglu && shape.has_fast_tile()) {
+    if (gated_swiglu && expert.w13_format != ExpertFormat::nvfp4 && shape.has_fast_tile()) {
         return UpPath::fast_tile;
     }
     return UpPath::runtime;
 }
-
-}  // namespace
 
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
         uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,

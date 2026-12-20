@@ -275,10 +275,34 @@ inline RouteWork bind_route_work(const Workspace& ws, int max_prefill_tokens,
     return w;
 }
 
+enum class UpPath : std::uint8_t {
+    s8tc,
+    nvfp4_bf16tc,
+    mxfp4_decode,
+    iq_dp4a,
+    fast_tile,
+    runtime,
+};
+
+UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float2* delta_gu,
+                    const Workspace* ws) noexcept;
+
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
         uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
         const Shape& shape = {}, const float2* delta_gu = nullptr,
         const Workspace* ws = nullptr);
+
+enum class DownPath : std::uint8_t {
+    s8tc,
+    nvfp4_bf16tc,
+    mxfp4_decode,
+    iq_dp4a,
+    fast_tile,
+    runtime,
+};
+
+DownPath pick_down_path(const Expert& expert, int m, const Shape& shape, const float* conv_w,
+                        const Workspace& ws) noexcept;
 
 bool supports_fused_s8tc_decode(const Expert& expert, int m, const Shape& shape) noexcept;
 

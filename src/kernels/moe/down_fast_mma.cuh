@@ -9,26 +9,10 @@
 namespace seppia::kernels::moe::detail {
 namespace SEPPIA_MOE_KERNEL_NS {
 
-__device__ __forceinline__ void accum_weighted_mask2(
-    uint64_t mask, int n, int m, float s0, float s2, const float* swts, float& acc0, float& acc2) {
-    if (n >= m) return;
-    uint32_t km = static_cast<uint32_t>((mask >> (8 * n)) & 0xFFu);
-    if (km == 0u) return;
-    const float b0 = round_bf16(s0);
-    const float b2 = round_bf16(s2);
-    while (km != 0u) {
-        const int k = __ffs(km) - 1;
-        km &= km - 1u;
-        const float wt = swts[n * k_topk + k];
-        acc0 = __fadd_rn(acc0, __fmul_rn(wt, b0));
-        acc2 = __fadd_rn(acc2, __fmul_rn(wt, b2));
-    }
-}
-
 template <int k_fmt, l2::Evict E, int kH = k_h, int kI = k_i>
 __device__ __forceinline__ void load_down_weights_16(
     int e, int tile, int g, int c, uint64_t wpol, const uint8_t* w, const uint8_t* ws,
-    const float* wfactor, FastWeights<k_fmt>& fw) {
+    FastWeights<k_fmt>& fw) {
     constexpr int k_cb = FastLayout<k_fmt>::code_bytes(kI);
     const std::size_t row0 =
         static_cast<std::size_t>(e) * kH + static_cast<std::size_t>(tile) * k_tile + g;
@@ -37,14 +21,13 @@ __device__ __forceinline__ void load_down_weights_16(
                                       FastLayout<k_fmt>::scale_row_ptr(ws, row0, kI), c, wpol);
     fw.r1 = load_fast_chunk<k_fmt, E>(w + row1 * k_cb,
                                       FastLayout<k_fmt>::scale_row_ptr(ws, row1, kI), c, wpol);
-    fw.factor = (k_fmt == 0) ? wfactor[e] : 1.0f;
 }
 
 template <int kH, int kI, int kExperts, int k_fmt, l2::Evict E, bool Tree = false>
 __global__ void __launch_bounds__((kI / 128) * 32, 3)
 moe_down_fused_compact_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                               const float* __restrict__ wts, const uint8_t* __restrict__ w,
-                              const uint8_t* __restrict__ ws, const float* __restrict__ wfactor,
+                              const uint8_t* __restrict__ ws,
                               int m, const float* __restrict__ conv_w,
                               float* __restrict__ conv_state, float* __restrict__ out,
                               float* __restrict__ conv_hist,
@@ -77,7 +60,7 @@ moe_down_fused_compact_kernel(const uint16_t* __restrict__ act, const int32_t* _
     const int u_count = nuniq;
 
     auto load_w = [&](int u, FastWeights<k_fmt>& fw) {
-        load_down_weights_16<k_fmt, E, kH, kI>(uexp[u], tile, g, c, wpol, w, ws, wfactor, fw);
+        load_down_weights_16<k_fmt, E, kH, kI>(uexp[u], tile, g, c, wpol, w, ws, fw);
     };
 
     FastWeights<k_fmt> nxt;
@@ -141,101 +124,12 @@ moe_down_fused_compact_kernel(const uint16_t* __restrict__ act, const int32_t* _
     apply_down_epilogue<k_tile, Tree, kH>(tile, m, sbuf, conv_w, conv_state, out, conv_hist, tree_mask);
 }
 
-
-template <int kH, int kI, int kExperts, int k_fmt, l2::Evict E, bool Tree = false>
-__global__ void __launch_bounds__((kI / 128) * 32, 3)
-moe_down_fused16_direct_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
-                               const float* __restrict__ wts, const uint8_t* __restrict__ w,
-                               const uint8_t* __restrict__ ws, const float* __restrict__ wfactor,
-                               int m, const float* __restrict__ conv_w,
-                               float* __restrict__ conv_state, float* __restrict__ out,
-                               float* __restrict__ conv_hist,
-                               const uint8_t* __restrict__ tree_mask = nullptr) {
-    using D = MoeDims<kH, kI, kExperts>;
-    __shared__ float part[2][D::k_split_warps][32][4];
-    __shared__ float sbuf[k_max_m][k_tile];
-    __shared__ int uexp[k_topk * k_max_m];
-    __shared__ uint64_t umask[k_topk * k_max_m];
-    __shared__ float swts[k_topk * k_max_m];
-    __shared__ uint8_t first_lo_slot[kExperts];
-    __shared__ uint32_t hi_for_lo[32];
-    __shared__ int nuniq;
-
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int tile = blockIdx.x;
-    const int c = 4 * warp + t;
-    const int nslots = m * k_topk;
-    const uint64_t wpol = l2::policy<E>();
-
-    if (warp == 0) {
-        load_wts_and_compact_warp0<kExperts>(idx, wts, nslots, uexp, umask, swts, &nuniq,
-                                             first_lo_slot, hi_for_lo);
-    }
-    __syncthreads();
-    const int u_count = nuniq;
-
-    auto load_w = [&](int u, FastWeights<k_fmt>& fw) {
-        load_down_weights_16<k_fmt, E, kH, kI>(uexp[u], tile, g, c, wpol, w, ws, wfactor, fw);
-    };
-
-    FastWeights<k_fmt> nxt{};
-    if (u_count > 0) load_w(0, nxt);
-    pdl_wait();
-
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    float acc2 = 0.0f;
-    float acc3 = 0.0f;
-    const int n0 = 2 * t;
-    const int n1 = 2 * t + 1;
-
-#pragma unroll 1
-    for (int u = 0; u < u_count; ++u) {
-        const FastWeights<k_fmt> cur = nxt;
-        if (u + 1 < u_count) load_w(u + 1, nxt);
-        const uint64_t mask = umask[u];
-        const uint16_t* xrow = xrow_for_mask<kI>(act, mask, g, m);
-        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        mma_fast_weights<k_fmt>(cur, xrow, c, d);
-        const int buf = u & 1;
-#pragma unroll
-        for (int v = 0; v < 4; ++v) part[buf][warp][lane][v] = d[v];
-        __syncthreads();
-        if (warp == 0) {
-            float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-            for (int j = 0; j < D::k_split_warps; ++j) {
-#pragma unroll
-                for (int v = 0; v < 4; ++v) s[v] += part[buf][j][lane][v];
-            }
-            accum_weighted_mask2(mask, n0, m, s[0], s[2], swts, acc0, acc2);
-            accum_weighted_mask2(mask, n1, m, s[1], s[3], swts, acc1, acc3);
-        }
-    }
-    pdl_trigger();
-    if (warp != 0) return;
-
-    if (n0 < m) {
-        sbuf[n0][g] = round_bf16(acc0);
-        sbuf[n0][g + 8] = round_bf16(acc2);
-    }
-    if (n1 < m) {
-        sbuf[n1][g] = round_bf16(acc1);
-        sbuf[n1][g + 8] = round_bf16(acc3);
-    }
-    __syncwarp();
-    apply_down_epilogue<16, Tree, kH>(tile, m, sbuf, conv_w, conv_state, out, conv_hist, tree_mask);
-}
-
 template <int kH, int kI, int kExperts, int k_fmt, bool k_streamk, l2::Evict E,
           bool Tree = false>
 __global__ void __launch_bounds__((kI / 128) * 32, 3)
 moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                          const float* __restrict__ wts, const uint8_t* __restrict__ w,
-                         const uint8_t* __restrict__ ws, const float* __restrict__ wfactor, int m,
+                         const uint8_t* __restrict__ ws, int m,
                          const float* __restrict__ conv_w, float* __restrict__ conv_state,
                          float* __restrict__ out, float* __restrict__ conv_hist,
                          float* __restrict__ scratch, uint32_t* __restrict__ arrived,
@@ -314,7 +208,7 @@ moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
         const int u_stop = k_streamk ? (ph == 0 ? sched[3] : sched[5]) : u_count;
 
         auto load_w = [&](int u, FastWeights<k_fmt>& fw) {
-            load_down_weights_16<k_fmt, E, kH, kI>(uexp[u], tile, g, c, wpol, w, ws, wfactor, fw);
+            load_down_weights_16<k_fmt, E, kH, kI>(uexp[u], tile, g, c, wpol, w, ws, fw);
         };
 
         FastWeights<k_fmt> nxt{};
@@ -419,37 +313,14 @@ inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx
                                   float* out, float* conv_hist, const uint8_t* tree_mask,
                                   const Workspace& ws, const LaunchPolicy& policy, bool evict_first,
                                   bool enable_pdl, cudaStream_t stream) {
+    static_assert(k_fmt == 1 || k_fmt == 2);
     using D = MoeDims<kH, kI, kExperts>;
     const auto* w = static_cast<const uint8_t*>(expert.w2);
     const auto* sc = static_cast<const uint8_t*>(expert.w2_scale);
-    const float* wf = k_fmt == 0 ? expert.w2_factor : nullptr;
-
-    if constexpr (k_fmt == 0) {
-        if (m > 1) {
-            dispatch_evict(evict_first, [&](auto evict_c) {
-                CUDA_CHECK(pdl_launch(
-                    moe_down_fused16_direct_kernel<kH, kI, kExperts, 0,
-                                                   std::decay_t<decltype(evict_c)>::value, Tree>,
-                    dim3(D::k_down_tiles), dim3(D::k_split_warps * 32), 0, stream, enable_pdl, act,
-                    idx, wts, w, sc, wf, m, conv_w, conv_state, out, conv_hist, tree_mask));
-            });
-            return;
-        }
-    }
 
     dispatch_evict(evict_first, [&](auto evict_c) {
         if (m == 1) {
-            if constexpr (k_fmt == 0) {
-                const bool use_pipe = (policy.sms > 0 && policy.sms < 100);
-                dispatch_bool(use_pipe, [&](auto pipe_c) {
-                    CUDA_CHECK(pdl_launch(
-                        moe_down_m1_stream_nvfp4_kernel<kH, kI, 4,
-                                                        std::decay_t<decltype(evict_c)>::value,
-                                                        std::decay_t<decltype(pipe_c)>::value>,
-                        dim3(kH / 4), dim3(128), 0, stream, false,
-                        act, idx, wts, w, sc, wf, conv_w, conv_state, out, conv_hist));
-                });
-            } else if constexpr (k_fmt == 1 && kI == 1152) {
+            if constexpr (k_fmt == 1 && kI == 1152) {
                 CUDA_CHECK(pdl_launch(
                     moe_down_m1_stream2_mxfp8_kernel<std::decay_t<decltype(evict_c)>::value>,
                     dim3(kH / 2), dim3(128), 0, stream, false, act, idx, wts, w, sc, conv_w,
@@ -507,45 +378,43 @@ inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx
             }
         }
 
-        if constexpr (k_fmt != 0) {
-            auto launch_16 = [&](auto streamk_c, int grid_n, float* scr, uint32_t* cnt, int max_sh) {
-                const bool pdl = std::decay_t<decltype(streamk_c)>::value ? false : enable_pdl;
-                CUDA_CHECK(pdl_launch(
-                    moe_down_16_4wred_kernel<kH, kI, kExperts, k_fmt,
-                                             std::decay_t<decltype(streamk_c)>::value,
-                                             std::decay_t<decltype(evict_c)>::value, Tree>,
-                    dim3(grid_n), dim3(D::k_split_warps * 32), 0, stream, pdl, act, idx, wts, w, sc,
-                    wf, m, conv_w, conv_state, out, conv_hist, scr, cnt, max_sh, tree_mask));
-            };
-
-            if (policy.sms > 0) {
-                const bool want_streamk = (policy.sms >= 100) || (m >= 5);
-                if (want_streamk) {
-                    const int grid_n = std::max(D::k_down_tiles + 1, 2 * policy.sms);
-                    const int max_sharers = (grid_n + D::k_down_tiles - 1) / D::k_down_tiles + 1;
-                    const std::size_t need_scratch_bytes =
-                        static_cast<std::size_t>(D::k_down_tiles) *
-                        static_cast<std::size_t>(max_sharers) * static_cast<std::size_t>(m) *
-                        static_cast<std::size_t>(k_tile) * sizeof(float);
-                    const std::size_t need_counter_bytes =
-                        static_cast<std::size_t>(D::k_down_tiles) * sizeof(uint32_t);
-                    if (ws.scratch != nullptr && ws.counters != nullptr &&
-                        ws.scratch_bytes >= need_scratch_bytes &&
-                        ws.counter_bytes >= need_counter_bytes) {
-                        launch_16(std::true_type{}, grid_n, static_cast<float*>(ws.scratch),
-                                  ws.counters, max_sharers);
-                        return;
-                    }
-                }
-                launch_16(std::false_type{}, D::k_down_tiles, nullptr, nullptr, 1);
-                return;
-            }
+        auto launch_16 = [&](auto streamk_c, int grid_n, float* scr, uint32_t* cnt, int max_sh) {
+            const bool pdl = std::decay_t<decltype(streamk_c)>::value ? false : enable_pdl;
             CUDA_CHECK(pdl_launch(
-                moe_down_fused_compact_kernel<kH, kI, kExperts, k_fmt,
-                                              std::decay_t<decltype(evict_c)>::value, Tree>,
-                dim3(D::k_down_tiles), dim3(D::k_split_warps * 32), 0, stream, enable_pdl, act, idx,
-                wts, w, sc, wf, m, conv_w, conv_state, out, conv_hist, tree_mask));
+                moe_down_16_4wred_kernel<kH, kI, kExperts, k_fmt,
+                                         std::decay_t<decltype(streamk_c)>::value,
+                                         std::decay_t<decltype(evict_c)>::value, Tree>,
+                dim3(grid_n), dim3(D::k_split_warps * 32), 0, stream, pdl, act, idx, wts, w, sc, m,
+                conv_w, conv_state, out, conv_hist, scr, cnt, max_sh, tree_mask));
+        };
+
+        if (policy.sms > 0) {
+            const bool want_streamk = (policy.sms >= 100) || (m >= 5);
+            if (want_streamk) {
+                const int grid_n = std::max(D::k_down_tiles + 1, 2 * policy.sms);
+                const int max_sharers = (grid_n + D::k_down_tiles - 1) / D::k_down_tiles + 1;
+                const std::size_t need_scratch_bytes =
+                    static_cast<std::size_t>(D::k_down_tiles) *
+                    static_cast<std::size_t>(max_sharers) * static_cast<std::size_t>(m) *
+                    static_cast<std::size_t>(k_tile) * sizeof(float);
+                const std::size_t need_counter_bytes =
+                    static_cast<std::size_t>(D::k_down_tiles) * sizeof(uint32_t);
+                if (ws.scratch != nullptr && ws.counters != nullptr &&
+                    ws.scratch_bytes >= need_scratch_bytes &&
+                    ws.counter_bytes >= need_counter_bytes) {
+                    launch_16(std::true_type{}, grid_n, static_cast<float*>(ws.scratch),
+                              ws.counters, max_sharers);
+                    return;
+                }
+            }
+            launch_16(std::false_type{}, D::k_down_tiles, nullptr, nullptr, 1);
+            return;
         }
+        CUDA_CHECK(pdl_launch(
+            moe_down_fused_compact_kernel<kH, kI, kExperts, k_fmt,
+                                          std::decay_t<decltype(evict_c)>::value, Tree>,
+            dim3(D::k_down_tiles), dim3(D::k_split_warps * 32), 0, stream, enable_pdl, act, idx,
+            wts, w, sc, m, conv_w, conv_state, out, conv_hist, tree_mask));
     });
 }
 

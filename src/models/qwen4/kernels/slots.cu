@@ -37,60 +37,6 @@ __device__ __forceinline__ float select_slot9(int slot, float o0, float o1, floa
     return o8;
 }
 
-
-__global__ void __launch_bounds__(k_threads)
-ple_dilated_conv_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
-                              const __nv_bfloat16* __restrict__ gated_val,
-                              const float* __restrict__ conv_w, float* state_base,
-                              int64_t state_slot_stride_elems, __nv_bfloat16* __restrict__ hc_state,
-                              const kernels::SlotInput* __restrict__ slots, int channels,
-                              uint32_t zero_opaque) {
-    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
-    const int b = static_cast<int>(blockIdx.y);
-
-    kernels::pdl_wait_fenced(zero_opaque);
-    const kernels::SlotInput s = slots[b];
-    if (s.slot_id < 0 || c >= channels) {
-        kernels::pdl_launch_dependents();
-        return;
-    }
-
-    const int64_t ch = static_cast<int64_t>(channels);
-    float* const st = state_base + static_cast<int64_t>(s.slot_id) * state_slot_stride_elems;
-    const float w0 = conv_w[static_cast<int64_t>(c) * 4 + 0];
-    const float w1 = conv_w[static_cast<int64_t>(c) * 4 + 1];
-    const float w2 = conv_w[static_cast<int64_t>(c) * 4 + 2];
-    const float w3 = conv_w[static_cast<int64_t>(c) * 4 + 3];
-
-    float s0 = st[0 * ch + c];
-    float s1 = st[1 * ch + c];
-    float s2 = st[2 * ch + c];
-    float s3 = st[3 * ch + c];
-    float s4 = st[4 * ch + c];
-    float s5 = st[5 * ch + c];
-    float s6 = st[6 * ch + c];
-    float s7 = st[7 * ch + c];
-    float s8 = st[8 * ch + c];
-
-    const int64_t off = static_cast<int64_t>(s.offset_rows) * ch + c;
-    const float xt = __bfloat162float(x_norm[off]);
-    const float acc = fmaf(w3, xt, fmaf(w2, s6, fmaf(w1, s3, w0 * s0)));
-    const float gv = __bfloat162float(gated_val[off]);
-    const float h = __bfloat162float(hc_state[off]);
-    hc_state[off] = __float2bfloat16_rn(h + gv + kernels::silu_f32(acc));
-
-    st[0 * ch + c] = s1;
-    st[1 * ch + c] = s2;
-    st[2 * ch + c] = s3;
-    st[3 * ch + c] = s4;
-    st[4 * ch + c] = s5;
-    st[5 * ch + c] = s6;
-    st[6 * ch + c] = s7;
-    st[7 * ch + c] = s8;
-    st[8 * ch + c] = xt;
-    kernels::pdl_launch_dependents();
-}
-
 template <bool k_tree>
 __global__ void __launch_bounds__(k_threads)
 ple_dilated_conv_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
@@ -407,22 +353,6 @@ qsa_idx_prep_slots_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
 }
 
 }  // namespace
-
-void ple_dilated_conv1d_slots(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
-                              const float* conv_w, float* state_base,
-                              int64_t state_slot_stride_elems, __nv_bfloat16* hc_state,
-                              const kernels::SlotInput* slots_dev, int bucket_slots, int channels,
-                              int conv_k, int dilation, cudaStream_t stream) {
-    if (bucket_slots <= 0 || channels <= 0) return;
-    SEPPIA_CHECK(conv_k == 4 && dilation == 3,
-                 "qwen4::ple_dilated_conv1d_slots: requires conv_k=4, dilation=3");
-    const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_threads)),
-                    static_cast<unsigned>(bucket_slots));
-    CUDA_CHECK(kernels::pdl_launch(ple_dilated_conv_slots_kernel, grid, dim3(k_threads), 0, stream,
-                                   kernels::pdl_device_enabled(), x_norm, gated_val, conv_w,
-                                   state_base, state_slot_stride_elems, hc_state, slots_dev,
-                                   channels, 0u));
-}
 
 void ple_dilated_conv1d_deferred_slots(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
                                        const float* conv_w, const float* state_base,

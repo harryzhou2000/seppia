@@ -162,10 +162,9 @@ struct FastChunk<2> {
 
 template <int k_fmt>
 struct FastLayout {
-    static_assert(k_fmt == 0 || k_fmt == 1 || k_fmt == 2);
-    __host__ __device__ static constexpr int code_bytes(int k) { return k_fmt == 0 ? k / 2 : k; }
+    static_assert(k_fmt == 1 || k_fmt == 2);
+    __host__ __device__ static constexpr int code_bytes(int k) { return k; }
     __host__ __device__ static constexpr int scale_bytes(int k) {
-        if constexpr (k_fmt == 0) return k / 16;
         if constexpr (k_fmt == 1) return k / 32;
         return (k >> 7) * 4;
     }
@@ -183,16 +182,13 @@ template <int k_fmt, l2::Evict E>
 __device__ __forceinline__ FastChunk<k_fmt> load_fast_chunk(const uint8_t* codes,
                                                             const uint8_t* scales, int c,
                                                             uint64_t pol) {
+    static_assert(k_fmt == 1 || k_fmt == 2);
     FastChunk<k_fmt> ch;
-    if constexpr (k_fmt == 0) {
-        ch.q = l2::ld_stream_256b<E>(codes + 16 * c, pol);
-        ch.s = l2::ld_u16_hinted<E>(scales + 2 * c, pol);
-    } else if constexpr (k_fmt == 1) {
+    if constexpr (k_fmt == 1) {
         ch.q0 = l2::ld_stream_256b<E>(codes + 32 * c, pol);
         ch.q1 = l2::ld_stream_256b<E>(codes + 32 * c + 16, pol);
         ch.s = l2::ld_u8_hinted<E>(scales + c, pol);
     } else {
-        static_assert(k_fmt == 2);
         ch.q0 = l2::ld_stream_256b<E>(codes + 32 * c, pol);
         ch.q1 = l2::ld_stream_256b<E>(codes + 32 * c + 16, pol);
         ch.s = load_ro_f32(reinterpret_cast<const float*>(scales) + (c >> 2));
@@ -259,43 +255,10 @@ __device__ __forceinline__ void decode_fast_chunk(const FastChunk<1>& ch, float,
 
 template <int k_fmt>
 __device__ __forceinline__ void mma_fast_chunks(const FastChunk<k_fmt>& r0,
-                                                const FastChunk<k_fmt>& r1, float factor,
+                                                const FastChunk<k_fmt>& r1,
                                                 const uint32_t (&x)[16], float (&d)[4]) {
-    if constexpr (k_fmt == 0) {
-        __nv_bfloat162 s0_lo;
-        __nv_bfloat162 s0_hi;
-        __nv_bfloat162 s1_lo;
-        __nv_bfloat162 s1_hi;
-        nvfp4::e4m3x2_to_bf16x2_splat(r0.s, s0_lo, s0_hi);
-        nvfp4::e4m3x2_to_bf16x2_splat(r1.s, s1_lo, s1_hi);
-        const uint32_t w0[4] = {r0.q.x, r0.q.y, r0.q.z, r0.q.w};
-        const uint32_t w1[4] = {r1.q.x, r1.q.y, r1.q.z, r1.q.w};
-        float ld[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            const __nv_bfloat162 sc0 = w < 2 ? s0_lo : s0_hi;
-            const __nv_bfloat162 sc1 = w < 2 ? s1_lo : s1_hi;
-            uint32_t a[4];
-            uint32_t b[4];
-            nvfp4::bf16x2_from_e2m1x4(w0[w], a);
-            nvfp4::bf16x2_from_e2m1x4(w1[w], b);
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const __nv_bfloat162 ca = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a[k]), sc0);
-                const __nv_bfloat162 cb = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b[k]), sc1);
-                a[k] = *reinterpret_cast<const uint32_t*>(&ca);
-                b[k] = *reinterpret_cast<const uint32_t*>(&cb);
-            }
-            const uint32_t am0[4] = {a[0], b[0], a[1], b[1]};
-            mma_m16n8k16_bf16(ld, am0, x[4 * w + 0], x[4 * w + 1]);
-            const uint32_t am1[4] = {a[2], b[2], a[3], b[3]};
-            mma_m16n8k16_bf16(ld, am1, x[4 * w + 2], x[4 * w + 3]);
-        }
-        d[0] = fmaf(ld[0], factor, d[0]);
-        d[1] = fmaf(ld[1], factor, d[1]);
-        d[2] = fmaf(ld[2], factor, d[2]);
-        d[3] = fmaf(ld[3], factor, d[3]);
-    } else if constexpr (k_fmt == 1) {
+    static_assert(k_fmt == 1 || k_fmt == 2);
+    if constexpr (k_fmt == 1) {
         const uint32_t w0[8] = {r0.q0.x, r0.q0.y, r0.q0.z, r0.q0.w,
                                 r0.q1.x, r0.q1.y, r0.q1.z, r0.q1.w};
         const uint32_t w1[8] = {r1.q0.x, r1.q0.y, r1.q0.z, r1.q0.w,
@@ -780,7 +743,6 @@ template <int k_fmt>
 struct FastWeights {
     FastChunk<k_fmt> r0;
     FastChunk<k_fmt> r1;
-    float factor;
 };
 
 template <int k_fmt>
@@ -788,7 +750,7 @@ __device__ __forceinline__ void mma_fast_weights(const FastWeights<k_fmt>& fw,
                                                  const uint16_t* xrow, int c, float (&d)[4]) {
     uint32_t x[16];
     load_x_chunk_or_zero(xrow, c, x);
-    mma_fast_chunks<k_fmt>(fw.r0, fw.r1, fw.factor, x, d);
+    mma_fast_chunks<k_fmt>(fw.r0, fw.r1, x, d);
 }
 
 
@@ -841,22 +803,6 @@ __device__ __forceinline__ float dot_e2m1x8_bf16u4(uint32_t w, uint4 xv, float a
     float wf[8];
     unpack_e2m1x8_f32(w, wf);
     return dot_f32x8_bf16u4(wf, xv, acc);
-}
-
-__device__ __forceinline__ float dot_nvfp4_chunk_u4(uint4 q, uint16_t s16, uint4 x0, uint4 x1,
-                                                    uint4 x2, uint4 x3) {
-    const float2 sf = fp8x::e4m3x2_to_f32x2(s16);
-    float acc0 = dot_e2m1x8_bf16u4(q.x, x0, 0.0f);
-    acc0 = dot_e2m1x8_bf16u4(q.y, x1, acc0);
-    float acc1 = dot_e2m1x8_bf16u4(q.z, x2, 0.0f);
-    acc1 = dot_e2m1x8_bf16u4(q.w, x3, acc1);
-    return fmaf(sf.x, acc0, sf.y * acc1);
-}
-
-__device__ __forceinline__ float dot_nvfp4_chunk_const(uint4 q, uint16_t s16,
-                                                       const uint16_t* xptr) {
-    const auto* xp = reinterpret_cast<const uint4*>(xptr);
-    return dot_nvfp4_chunk_u4(q, s16, __ldg(xp + 0), __ldg(xp + 1), __ldg(xp + 2), __ldg(xp + 3));
 }
 
 __device__ __forceinline__ void unpack_e4m3x8_f32(uint2 q, float (&wf)[8]) {

@@ -354,9 +354,7 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     const ExpertFormat fmt = expert.w2_format;
 
     bool use_split = false;
-    if (fmt == ExpertFormat::nvfp4) {
-        use_split = false;
-    } else if (fmt == ExpertFormat::mxfp8) {
+    if (fmt == ExpertFormat::mxfp8) {
         use_split = policy.split_down_mxfp8;
     } else if (fmt == ExpertFormat::fp8_block || fmt == ExpertFormat::mxfp8_block32) {
         use_split = false;
@@ -407,9 +405,10 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
         }
     }
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        if constexpr (is_fast_expert_format(std::decay_t<decltype(fmt_tag)>::value)) {
+        constexpr ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
+        if constexpr (is_fast_expert_format(k_f) || k_f == ExpertFormat::nvfp4) {
             SEPPIA_UNREACHABLE();
-        } else if constexpr (kI % expert_block_qk(std::decay_t<decltype(fmt_tag)>::value) == 0) {
+        } else if constexpr (kI % expert_block_qk(k_f) == 0) {
             dispatch_bool(use_tree, [&](auto tree_c) {
                 launch_down_generic<kH, kI, kExperts, std::decay_t<decltype(fmt_tag)>::value,
                                     std::decay_t<decltype(tree_c)>::value>(
@@ -519,43 +518,6 @@ void down_runtime(const uint16_t* act_bf16, int m, const int32_t* idx, const flo
     });
 }
 
-enum class DownPath : std::uint8_t {
-    s8tc,
-    nvfp4_bf16tc,
-    mxfp4_decode,
-    iq_dp4a,
-    fast_tile,
-    runtime,
-};
-
-DownPath pick_down_path(const Expert& expert, int m, const Shape& shape, const float* conv_w,
-                        const Workspace& ws) noexcept {
-    if (expert.w2_layout == ExpertLayout::s8tc_16x256) {
-        return (m * shape.top_k <= 64) ? DownPath::s8tc : DownPath::runtime;
-    }
-    if (expert.w2_format == ExpertFormat::nvfp4 &&
-        static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
-            static_cast<std::size_t>(k_nvfp4_max_slots) &&
-        (shape.hidden % 32) == 0 && (shape.inter % 32) == 0) {
-        const bool need_ws = (m > k_max_m || shape.top_k > 8);
-        if (!need_ws ||
-            (ws.scratch != nullptr &&
-             ws.scratch_bytes >= nvfp4_down_slots_scratch_bytes(m, shape))) {
-            return DownPath::nvfp4_bf16tc;
-        }
-    }
-    if (detail::supports_mxfp4_down_decode(expert, m, shape, conv_w)) {
-        return DownPath::mxfp4_decode;
-    }
-    if (detail::supports_iq_dp4a_down_decode(expert, m, shape, conv_w, ws)) {
-        return DownPath::iq_dp4a;
-    }
-    if (shape.has_fast_tile()) {
-        return DownPath::fast_tile;
-    }
-    return DownPath::runtime;
-}
-
 void down_dispatch(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                    const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                    float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
@@ -605,6 +567,34 @@ void down_dispatch(const uint16_t* act_bf16, int m, const int32_t* idx, const fl
 }
 
 }  // namespace
+
+DownPath pick_down_path(const Expert& expert, int m, const Shape& shape, const float* conv_w,
+                        const Workspace& ws) noexcept {
+    if (expert.w2_layout == ExpertLayout::s8tc_16x256) {
+        return (m * shape.top_k <= 64) ? DownPath::s8tc : DownPath::runtime;
+    }
+    if (expert.w2_format == ExpertFormat::nvfp4 &&
+        static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
+            static_cast<std::size_t>(k_nvfp4_max_slots) &&
+        (shape.hidden % 32) == 0 && (shape.inter % 32) == 0) {
+        const bool need_ws = (m > k_max_m || shape.top_k > 8);
+        if (!need_ws ||
+            (ws.scratch != nullptr &&
+             ws.scratch_bytes >= nvfp4_down_slots_scratch_bytes(m, shape))) {
+            return DownPath::nvfp4_bf16tc;
+        }
+    }
+    if (detail::supports_mxfp4_down_decode(expert, m, shape, conv_w)) {
+        return DownPath::mxfp4_decode;
+    }
+    if (detail::supports_iq_dp4a_down_decode(expert, m, shape, conv_w, ws)) {
+        return DownPath::iq_dp4a;
+    }
+    if (expert.w2_format != ExpertFormat::nvfp4 && shape.has_fast_tile()) {
+        return DownPath::fast_tile;
+    }
+    return DownPath::runtime;
+}
 
 void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,

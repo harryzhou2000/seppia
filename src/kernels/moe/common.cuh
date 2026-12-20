@@ -90,21 +90,16 @@ template <ExpertFormat k_fmt>
 inline constexpr bool k_q8_needs_sum = weights::expert_spec(k_fmt).needs_q8_sum;
 
 
-inline constexpr int k_fast_nvfp4 = 0;
 inline constexpr int k_fast_mxfp8 = 1;
 inline constexpr int k_fast_fp8_block = 2;
 
 constexpr bool is_fast_expert_format(ExpertFormat fmt) noexcept {
-    return fmt == ExpertFormat::nvfp4 || fmt == ExpertFormat::mxfp8 ||
-           fmt == ExpertFormat::fp8_block;
+    return fmt == ExpertFormat::mxfp8 || fmt == ExpertFormat::fp8_block;
 }
 
 template <class Fn>
 inline void dispatch_fast_fmt(ExpertFormat fmt, Fn&& fn) {
     switch (fmt) {
-        case ExpertFormat::nvfp4:
-            fn(std::integral_constant<int, k_fast_nvfp4>{});
-            return;
         case ExpertFormat::mxfp8:
             fn(std::integral_constant<int, k_fast_mxfp8>{});
             return;

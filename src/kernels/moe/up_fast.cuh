@@ -28,7 +28,7 @@ template <int kH, int kI, int kExperts, int k_fmt, bool k_split, bool k_m1,
 __global__ void __launch_bounds__((kH / 128) * 32, 1)
 moe_up_compact_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                       const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,
-                      const float* __restrict__ wfactor, int m, uint16_t* __restrict__ out,
+                      int m, uint16_t* __restrict__ out,
                       const float2* __restrict__ delta_gu = nullptr, float swiglu_limit = 0.0f) {
     using D = MoeDims<kH, kI, kExperts>;
     constexpr int k_k = kH;
@@ -61,8 +61,7 @@ moe_up_compact_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
             load_fast_chunk<k_fmt, E>(w + row0 * k_cb,
                                       FastLayout<k_fmt>::scale_row_ptr(ws, row0, k_k), c, pol),
             load_fast_chunk<k_fmt, E>(w + row1 * k_cb,
-                                      FastLayout<k_fmt>::scale_row_ptr(ws, row1, k_k), c, pol),
-            k_fmt == 0 ? wfactor[e] : 1.0f};
+                                      FastLayout<k_fmt>::scale_row_ptr(ws, row1, k_k), c, pol)};
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         mma_fast_weights<k_fmt>(fw, g == 0 ? x : nullptr, c, d);
         if (t == 0) {
@@ -111,8 +110,7 @@ moe_up_compact_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
             load_fast_chunk<k_fmt, E>(w + row0 * k_cb,
                                       FastLayout<k_fmt>::scale_row_ptr(ws, row0, k_k), c, pol),
             load_fast_chunk<k_fmt, E>(w + row1 * k_cb,
-                                      FastLayout<k_fmt>::scale_row_ptr(ws, row1, k_k), c, pol),
-            k_fmt == 0 ? wfactor[e] : 1.0f};
+                                      FastLayout<k_fmt>::scale_row_ptr(ws, row1, k_k), c, pol)};
         const bool on = g < m && (((umask[u] >> (8 * g)) & 0xFFu) != 0);
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         mma_fast_weights<k_fmt>(fw, on ? (x + static_cast<std::size_t>(g) * k_k) : nullptr, c, d);
@@ -182,131 +180,6 @@ moe_up_m1_fp8_block_kernel(const uint16_t* __restrict__ x, const int32_t* __rest
         store_swiglu_slot<k_softcap>(static_cast<std::size_t>(exp_slot) * kI + col, ag, au,
                                      delta_gu, out, swiglu_limit);
     }
-}
-
-
-template <int kH, int kI, bool k_softcap, l2::Evict E>
-__global__ void __launch_bounds__(128, 8)
-moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
-                                          const int32_t* __restrict__ idx,
-                                          const uint8_t* __restrict__ w,
-                                          const uint8_t* __restrict__ ws,
-                                          const float* __restrict__ wfactor,
-                                          uint16_t* __restrict__ out,
-                                          const float2* __restrict__ delta_gu = nullptr,
-                                          float swiglu_limit = 0.0f) {
-    static_assert((kH % 256) == 0 && kH >= 512 && kI > 0 && k_topk == 8);
-    constexpr int k_cb = FastLayout<0>::code_bytes(kH);
-    constexpr int k_sb = FastLayout<0>::scale_bytes(kH);
-    constexpr int k_chunks = kH / 32;
-    constexpr int k_steps = (2 * k_chunks) / 16;
-    constexpr int k_sc_u4 = (2 * k_sb) / 16;
-    constexpr int k_total_tasks = k_topk * kI;
-
-    __shared__ uint4 sc_sh[k_topk][k_sc_u4];
-    __shared__ uint4 x_sh[4][k_chunks];
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int hw = tid >> 4;
-    const int hl = tid & 15;
-    const int grid_x = static_cast<int>(gridDim.x);
-    const int stride = k_topk * grid_x;
-    const int task0 = hw * grid_x + static_cast<int>(blockIdx.x);
-    const int exp_slot = task0 & (k_topk - 1);
-    const uint64_t wpol = l2::policy<E>();
-    const uint32_t hmask = lane_group_mask<16>();
-    const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(sc_sh[hw]);
-
-    pdl_wait();
-    for (int c = tid; c < k_chunks; c += 128) {
-        x_sh[0][c] = pdl_load_gpu_relaxed_u4(x + 32 * c + 0);
-        x_sh[1][c] = pdl_load_gpu_relaxed_u4(x + 32 * c + 8);
-        x_sh[2][c] = pdl_load_gpu_relaxed_u4(x + 32 * c + 16);
-        x_sh[3][c] = pdl_load_gpu_relaxed_u4(x + 32 * c + 24);
-    }
-    const int e = pdl_load_gpu_relaxed_i32(idx + exp_slot);
-    const float factor = ld_ro_weight_f32(wfactor + e);
-    const std::size_t exp_row_base = static_cast<std::size_t>(e) * (2 * kI);
-    const std::size_t out_exp_base = static_cast<std::size_t>(exp_slot) * kI;
-    __syncthreads();
-
-#pragma unroll 1
-    for (int task = task0; task < k_total_tasks; task += stride) {
-        const int col = task >> 3;
-        const std::size_t row = exp_row_base + static_cast<std::size_t>(2 * col);
-        const uint8_t* wbase = w + row * k_cb;
-        {
-            const uint8_t* sbase = ws + row * k_sb;
-#pragma unroll
-            for (int b = 0; b + 16 <= k_sc_u4; b += 16) {
-                sc_sh[hw][b + hl] = l2::ld_stream_256b<E>(sbase + 16 * (b + hl), wpol);
-            }
-            constexpr int k_sc_rem = k_sc_u4 % 16;
-            if constexpr (k_sc_rem > 0) {
-                if (hl < k_sc_rem) {
-                    sc_sh[hw][(k_sc_u4 - k_sc_rem) + hl] =
-                        l2::ld_stream<E>(sbase + 16 * ((k_sc_u4 - k_sc_rem) + hl), wpol);
-                }
-            }
-        }
-
-        float ag = 0.0f;
-        float au = 0.0f;
-#if SEPPIA_HAS_BLACKWELL_CVT
-        uint4 q0 = l2::ld_stream_256b<E>(wbase + 16 * hl, wpol);
-        uint4 q1 = l2::ld_stream_256b<E>(wbase + 16 * (16 + hl), wpol);
-        __syncwarp(hmask);
-#pragma unroll 1
-        for (int s = 0; s < k_steps; ++s) {
-            const uint4 q = q0;
-            q0 = q1;
-            if (s + 2 < k_steps) {
-                q1 = l2::ld_stream_256b<E>(wbase + 16 * (16 * (s + 2) + hl), wpol);
-            }
-            const int ic = 16 * s + hl;
-            const bool is_up = (k_chunks % 16 == 0) ? (s >= (k_chunks / 16)) : (ic >= k_chunks);
-            const int c_idx = is_up ? (ic - k_chunks) : ic;
-            const float d = dot_nvfp4_chunk_u4(q, sc16[ic], x_sh[0][c_idx], x_sh[1][c_idx],
-                                               x_sh[2][c_idx], x_sh[3][c_idx]);
-            if (!is_up) ag += d;
-            else au += d;
-        }
-#else
-        constexpr int k_batch = (k_steps % 3 == 0) ? 3 : ((k_steps % 2 == 0) ? 2 : 1);
-        uint4 ring[k_batch];
-#pragma unroll
-        for (int s = 0; s < k_batch; ++s) {
-            ring[s] = l2::ld_stream_256b<E>(wbase + 16 * (16 * s + hl), wpol);
-        }
-        __syncwarp(hmask);
-#pragma unroll 1
-        for (int base = 0; base < k_steps; base += k_batch) {
-#pragma unroll
-            for (int b = 0; b < k_batch; ++b) {
-                const int s = base + b;
-                const uint4 q = ring[b];
-                if (s + k_batch < k_steps) {
-                    ring[b] = l2::ld_stream_256b<E>(wbase + 16 * (16 * (s + k_batch) + hl), wpol);
-                }
-                const int ic = 16 * s + hl;
-                const bool is_up = (k_chunks % 16 == 0) ? (s >= (k_chunks / 16)) : (ic >= k_chunks);
-                const int c_idx = is_up ? (ic - k_chunks) : ic;
-                const float d = dot_nvfp4_chunk_u4(q, sc16[ic], x_sh[0][c_idx], x_sh[1][c_idx],
-                                               x_sh[2][c_idx], x_sh[3][c_idx]);
-                if (!is_up) ag += d;
-                else au += d;
-            }
-        }
-#endif
-        ag = half_warp_reduce_sum(ag);
-        au = half_warp_reduce_sum(au);
-        if (hl == 0) {
-            store_swiglu_slot<k_softcap>(out_exp_base + col, ag * factor, au * factor, delta_gu,
-                                         out, swiglu_limit);
-        }
-        if (task + stride < k_total_tasks) __syncwarp(hmask);
-    }
-    pdl_trigger();
 }
 
 template <int kH, int kI, bool k_softcap, l2::Evict E>
@@ -546,29 +419,17 @@ inline void launch_up_fast_impl(const uint16_t* x, int m, const int32_t* idx, co
                                 uint16_t* out, const LaunchPolicy& policy, bool split,
                                 bool evict_first, bool enable_pdl, cudaStream_t stream,
                                 const float2* delta_gu, float swiglu_limit = 0.0f) {
+    static_assert(k_fmt == 1 || k_fmt == 2);
     using D = MoeDims<kH, kI, kExperts>;
     const auto* w = static_cast<const uint8_t*>(expert.w13);
     const auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
-    const float* wf = k_fmt == 0 ? expert.w13_factor : nullptr;
     const int sms = policy.sms > 0 ? policy.sms : 82;
     const int gy =
         m == 1 ? k_topk
-               : std::min(m * k_topk,
-                          (k_fmt == 0 || k_fmt == 2) ? (policy.sms >= 100 ? 48 : 24) : 16);
+               : std::min(m * k_topk, (k_fmt == 2) ? (policy.sms >= 100 ? 48 : 24) : 16);
     const dim3 grid(2 * kI / k_tile, gy);
     dispatch_bool(split, [&](auto split_c) {
         dispatch_evict(evict_first, [&](auto evict_c) {
-            if constexpr (k_fmt == 0 && (kH % 256) == 0 && kH >= 512 && (kH / 256) <= 32) {
-                if (m == 1 && !std::decay_t<decltype(split_c)>::value) {
-                    const int grid_x = pick_persistent_grid(k_topk * kI, k_topk, sms, 4);
-                    constexpr auto k_fn = moe_up_m1_stream_nvfp4_interleaved_kernel<
-                        kH, kI, k_softcap, std::decay_t<decltype(evict_c)>::value>;
-                    if constexpr (kH > 2048) set_smem_carveout_once(k_fn, 100);
-                    CUDA_CHECK(pdl_launch(k_fn, dim3(grid_x), dim3(128), 0, stream, enable_pdl, x,
-                                          idx, w, ws, wf, out, delta_gu, swiglu_limit));
-                    return;
-                }
-            }
             if constexpr (kH == 2304 && kI == 1152 && kExperts == 128 && k_fmt == 1 &&
                           !std::decay_t<decltype(split_c)>::value) {
                 if (m == 1) {
@@ -608,8 +469,8 @@ inline void launch_up_fast_impl(const uint16_t* x, int m, const int32_t* idx, co
                                           std::decay_t<decltype(split_c)>::value,
                                           std::decay_t<decltype(m1_c)>::value, k_softcap,
                                           std::decay_t<decltype(evict_c)>::value>,
-                    grid, dim3(D::k_up_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf, m,
-                    out, delta_gu, swiglu_limit));
+                    grid, dim3(D::k_up_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, m, out,
+                    delta_gu, swiglu_limit));
             });
         });
     });

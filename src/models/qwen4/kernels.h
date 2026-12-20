@@ -123,12 +123,6 @@ void mtp_add_broadcast_bf16(const __nv_bfloat16* h_proj, const __nv_bfloat16* e_
                             __nv_bfloat16* out, int tokens, int hidden, int hc_count,
                             cudaStream_t stream);
 
-void ple_dilated_conv1d_slots(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
-                              const float* conv_w, float* state_base,
-                              int64_t state_slot_stride_elems, __nv_bfloat16* hc_state,
-                              const kernels::SlotInput* slots_dev, int bucket_slots, int channels,
-                              int conv_k, int dilation, cudaStream_t stream);
-
 void ple_dilated_conv1d_deferred_slots(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
                                        const float* conv_w, const float* state_base,
                                        int64_t state_slot_stride_elems, __nv_bfloat16* hc_state,

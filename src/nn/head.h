@@ -16,6 +16,22 @@
 
 namespace seppia::nn {
 
+enum class HeadPath : std::uint8_t {
+    exl3_gemv,
+    mxfp8_lt,
+    block_gemm_120a,
+    mx_mma,
+    head_gemv,
+    fp8_a16,
+    gemv,
+    small_gemm_q8_strip,
+    gemv_strip,
+    bf16_dequant,
+};
+
+HeadPath pick_head_path(const weights::Dense& w, int rows, const gpu::Facts& facts,
+                        const gpu::Paths& paths, bool allow_mxfp8_lt = true) noexcept;
+
 struct LmHead {
     weights::Dense w{};
     const gpu::Facts* facts = nullptr;

@@ -954,6 +954,89 @@ void run_multi_width_suite(GpuContext& ctx) {
     vram.check_clean("pruned_multi_width");
 }
 
+void run_unspecialized_width_batch_suite(const GpuContext& ctx) {
+    VramScope vram;
+    {
+        Rng rng(0x3072BEEFULL);
+        constexpr int rows = 2048;
+        constexpr int top_k = 8;
+        for (int cols : {512, 1024, 3072, 4096}) {
+            SEPPIA_TEST_CHECK(head::pruned::is_supported_cols(cols));
+            std::vector<float> w_raw = randn(rng, sz(rows, cols), 0.04);
+            std::vector<float> cluster_dir(sz(cols), 0.0f);
+            for (int c = 0; c < cols; ++c) {
+                cluster_dir[sz(c)] = 0.06f + 0.02f * static_cast<float>(rng.normal());
+            }
+            for (int r = 0; r < rows; ++r) {
+                if ((r & 3) == 0) {
+                    for (int c = 0; c < cols; ++c) {
+                        w_raw[sz(r, cols) + sz(c)] += 0.65f * cluster_dir[sz(c)];
+                    }
+                }
+            }
+            for (int mi = 0; mi < 8; ++mi) {
+                const int target = 1001 + mi * 97;
+                for (int c = 0; c < cols; ++c) {
+                    w_raw[sz(target, cols) + sz(c)] += 1.0f * cluster_dir[sz(c)];
+                }
+            }
+            const std::vector<uint16_t> w_bf16_h = to_bf16(w_raw);
+            std::vector<float> w_ref(sz(rows, cols));
+            for (std::size_t i = 0; i < w_ref.size(); ++i) w_ref[i] = bf16_to_f32(w_bf16_h[i]);
+            const DeviceArray<uint16_t> w_bf16_dev(w_bf16_h);
+            WeightBundle wb = make_native_weights(w_bf16_dev, rows, cols,
+                                                  weights::DenseFormat::bf16, ctx.stream.get());
+            PrunedHarness h(rows, cols, false, 8);
+
+            for (head::pruned::MmaMode mode :
+                 {head::pruned::MmaMode::b1_xor, head::pruned::MmaMode::s8}) {
+                if (mode == head::pruned::MmaMode::b1_xor && ctx.facts.cc_major >= 10) continue;
+                const auto idx = h.idx(ctx.facts.sms, mode);
+                head::pruned::build(wb.desc, idx, ctx.stream.get());
+                ctx.sync();
+
+                for (int m : {1, 2, 3, 4, 8}) {
+                    std::vector<float> x_f32 = randn(rng, sz(m, cols), 0.10);
+                    for (int mi = 0; mi < m; ++mi) {
+                        const int target = 1001 + mi * 97;
+                        for (int c = 0; c < cols; ++c) {
+                            x_f32[sz(mi, cols) + sz(c)] +=
+                                4.0f * w_ref[sz(target, cols) + sz(c)];
+                        }
+                    }
+                    const std::vector<uint16_t> x_bf16 = to_bf16(x_f32);
+                    const DeviceArray<uint16_t> x_dev(x_bf16);
+
+                    std::vector<float> ref_logits;
+                    std::vector<int32_t> ref_argmax;
+                    compute_ref_logits_and_argmax(ctx, m, rows, cols, w_ref, x_bf16, x_dev, wb.desc,
+                                                  ref_logits, ref_argmax);
+
+                    for (int rep = 0; rep < 3; ++rep) {
+                        head::pruned::argmax(x_dev.get(), m, wb.desc, idx, h.got_out.get(), h.ws(),
+                                             ctx.stream.get(), h.stats_dev.get(), 0.0f);
+                        ctx.sync();
+                        const auto got = h.got_out.download();
+                        for (int mi = 0; mi < m; ++mi) {
+                            SEPPIA_TEST_EQ(got[sz(mi)], ref_argmax[sz(mi)]);
+                        }
+                    }
+
+                    head::pruned::topk(x_dev.get(), m, top_k, wb.desc, idx, h.got_topk_ids.get(),
+                                       h.got_topk_vals.get(), h.ws(), ctx.stream.get(),
+                                       h.stats_dev.get(), false);
+                    ctx.sync();
+                    verify_topk_rows(m, rows, top_k, ref_logits, h.got_topk_ids.download(),
+                                     h.got_topk_vals.download(), 1e-4f);
+                }
+            }
+        }
+        std::printf(
+            "PASS pruned_unembed unspecialized widths (512,1024,3072,4096) M=1,2,3,4,8 b1_xor+s8\n");
+    }
+    vram.check_clean("pruned_unspecialized_width_batch");
+}
+
 void run_wide_batch_suite(const GpuContext& ctx, bool fast) {
     using F = weights::DenseFormat;
     VramScope vram;
@@ -1327,6 +1410,7 @@ int main(int argc, char** argv) {
         run_synthetic_q6k_2048_suite(ctx, fast);
         run_synthetic_all_formats_suite(ctx, fast);
         run_multi_width_suite(ctx);
+        run_unspecialized_width_batch_suite(ctx);
         run_wide_batch_suite(ctx, fast);
         run_wide_non_mult4_and_graph_stress_suite(ctx, fast);
         run_adversarial_nonfinite_suite(ctx);

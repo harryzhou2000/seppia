@@ -17,22 +17,6 @@
 namespace seppia::nn {
 namespace {
 
-enum class LinearPath : uint8_t {
-    bf16_row1,
-    mxfp8_lt,
-    block_gemm_120a,
-    mx_mma,
-    fp8_a16,
-    gemv,
-    native_fp8,
-    native_wide,
-    q8_tc,
-    fp8_dequant,
-    w8a8,
-    small_gemm_q8,
-    bf16_dequant,
-};
-
 void copy_unpad_bf16(__nv_bfloat16* dst, const __nv_bfloat16* src, int rows, int cols, int src_ld,
                      Stream stream) {
     const std::size_t row_bytes = static_cast<std::size_t>(cols) * sizeof(__nv_bfloat16);
@@ -121,48 +105,21 @@ bool can_w8a8_linear(const weights::Dense& w) noexcept {
     return w.cols >= 1024 && supports_row_dequant_8bit_format(w);
 }
 
-LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts& facts,
-                            const gpu::Paths& paths, bool x_aligned16,
-                            const QuantAct* prefill_act) noexcept {
-    if (prefill_act != nullptr && prefill_act->kind == QuantActKind::int8 && facts.cc_major >= 8 &&
-        w.format == weights::DenseFormat::int8 && w.layout == weights::DenseLayout::row_major &&
-        w.row_map == nullptr && w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 &&
-        (w.cols % 32) == 0 &&
-        (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u)) {
-        return LinearPath::w8a8;
-    }
-    if (x_aligned16 && kernels::dense::supports_bf16_row1_dot(w)) return LinearPath::bf16_row1;
-    if (can_native_mxfp8_lt(w, step, facts)) return LinearPath::mxfp8_lt;
-    if (kernels::dense::supports_block_gemm_120a(w, step, facts, paths)) {
-        return LinearPath::block_gemm_120a;
-    }
-    if (kernels::dense::supports_mx_mma(w, step, facts, paths)) return LinearPath::mx_mma;
-    if (kernels::dense::supports_fp8_a16(w, step)) return LinearPath::fp8_a16;
-    if (kernels::dense::supports_gemv(w, step)) return LinearPath::gemv;
-    if (can_native_fp8(w, step, facts)) return LinearPath::native_fp8;
-    if (facts.cc_major >= 8 && kernels::dense::supports_native_wide_gemv(w, step)) {
-        return LinearPath::native_wide;
-    }
-    if (!facts.has_fp8 && kernels::dense::supports_q8_tc_gemm(w, step, facts)) {
-        return LinearPath::q8_tc;
-    }
-    if (can_prefill_fp8_dequant(w, step, facts)) return LinearPath::fp8_dequant;
-    if (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(w)) return LinearPath::w8a8;
-    if (facts.cc_major >= 8 && kernels::dense::supports_small_gemm_q8(w, step)) {
-        return LinearPath::small_gemm_q8;
-    }
-    return LinearPath::bf16_dequant;
-}
-
 bool is_unexpected_dequant_fallback(const weights::Dense& w, int step,
                                     const gpu::Facts& facts) noexcept {
     if (w.format == weights::DenseFormat::bf16) return false;
     const bool is_block_scaled_fmt =
-        w.format == weights::DenseFormat::nvfp4 || w.format == weights::DenseFormat::mxfp8 ||
+        w.format == weights::DenseFormat::nvfp4 || w.format == weights::DenseFormat::mxfp4 ||
+        w.format == weights::DenseFormat::mxfp8 ||
         w.format == weights::DenseFormat::mxfp8_block32 ||
         w.format == weights::DenseFormat::fp8_block;
+    const bool expect_prefill_fast =
+        (facts.has_fp8 && step >= 64 && w.rows >= 64 && w.cols >= 256 && (w.cols % 16) == 0 &&
+         (w.format == weights::DenseFormat::fp8 || supports_row_dequant_8bit_format(w))) ||
+        (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(w));
     return step <= kernels::dense::k_max_decode_m ||
-           (facts.has_block_scaled_mma && is_block_scaled_fmt) || w.row_map != nullptr;
+           (facts.has_block_scaled_mma && is_block_scaled_fmt) || expect_prefill_fast ||
+           w.row_map != nullptr;
 }
 
 void run_gemv_chunk(const Linear& lin, Ctx& c, Tensor<const __nv_bfloat16> in, int n,
@@ -241,7 +198,9 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     const bool x_aligned16 =
         c.is_measuring() || norm.active() || (reinterpret_cast<std::uintptr_t>(x.data) & 15u) == 0u;
     const LinearPath path =
-        pick_linear_path(lin.w, step, facts, paths, x_aligned16, has_prefill_act ? prefill_act : nullptr);
+        pick_linear_path(lin.w, step, facts, paths, x_aligned16,
+                         has_prefill_act ? prefill_act : nullptr,
+                         can_native_mxfp8_lt(lin.w, step, facts));
 
     const bool use_bf16_row1 = (path == LinearPath::bf16_row1);
     const bool use_mxfp8_lt = (path == LinearPath::mxfp8_lt);
@@ -650,10 +609,44 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
 
 }  // namespace
 
+LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts& facts,
+                            const gpu::Paths& paths, bool x_aligned16, const QuantAct* prefill_act,
+                            bool allow_mxfp8_lt) noexcept {
+    if (prefill_act != nullptr && prefill_act->kind == QuantActKind::int8 && facts.cc_major >= 8 &&
+        w.format == weights::DenseFormat::int8 && w.layout == weights::DenseLayout::row_major &&
+        w.row_map == nullptr && w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 &&
+        (w.cols % 32) == 0 &&
+        (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u)) {
+        return LinearPath::w8a8;
+    }
+    if (x_aligned16 && kernels::dense::supports_bf16_row1_dot(w)) return LinearPath::bf16_row1;
+    if (allow_mxfp8_lt && kernels::dense::supports_mxfp8_cublaslt_shape(w, step, facts)) {
+        return LinearPath::mxfp8_lt;
+    }
+    if (kernels::dense::supports_block_gemm_120a(w, step, facts, paths)) {
+        return LinearPath::block_gemm_120a;
+    }
+    if (kernels::dense::supports_mx_mma(w, step, facts, paths)) return LinearPath::mx_mma;
+    if (kernels::dense::supports_fp8_a16(w, step)) return LinearPath::fp8_a16;
+    if (kernels::dense::supports_gemv(w, step)) return LinearPath::gemv;
+    if (can_native_fp8(w, step, facts)) return LinearPath::native_fp8;
+    if (facts.cc_major >= 8 && kernels::dense::supports_native_wide_gemv(w, step)) {
+        return LinearPath::native_wide;
+    }
+    if (can_prefill_fp8_dequant(w, step, facts)) return LinearPath::fp8_dequant;
+    if (kernels::dense::supports_q8_tc_gemm(w, step, facts)) return LinearPath::q8_tc;
+    if (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(w)) return LinearPath::w8a8;
+    if (facts.cc_major >= 8 && kernels::dense::supports_small_gemm_q8(w, step)) {
+        return LinearPath::small_gemm_q8;
+    }
+    return LinearPath::bf16_dequant;
+}
+
 QuantActKind preferred_quant_act_kind(const weights::Dense& w, int rows, const gpu::Facts& facts,
                                       const gpu::Paths& paths) noexcept {
     if (rows <= kernels::dense::k_max_decode_m || w.data == nullptr) return QuantActKind::none;
-    switch (pick_linear_path(w, rows, facts, paths, true, nullptr)) {
+    switch (pick_linear_path(w, rows, facts, paths, true, nullptr,
+                             can_native_mxfp8_lt(w, rows, facts))) {
         case LinearPath::mxfp8_lt:
             return QuantActKind::mxfp8;
         case LinearPath::native_fp8:
@@ -677,7 +670,8 @@ bool supports_fused_quant_act(const weights::Dense& w, int rows, QuantActKind ki
         return false;
     }
     const QuantAct probe = QuantAct::fused(kind, nullptr, nullptr, rows, w.cols);
-    const LinearPath path = pick_linear_path(w, rows, facts, paths, true, &probe);
+    const LinearPath path = pick_linear_path(w, rows, facts, paths, true, &probe,
+                                             can_native_mxfp8_lt(w, rows, facts));
     switch (kind) {
         case QuantActKind::mxfp8:
             return path == LinearPath::mxfp8_lt && rows >= kernels::dense::k_mxfp8_lt_min_m;

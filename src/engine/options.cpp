@@ -855,8 +855,9 @@ bool has_attachable_drafter(const ResolvedOptions& resolved, const models::Detec
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter) {
     gpu::PlanRequest req{};
     req.ctx = resolved.profile.ctx;
+    req.is_max_batch_explicit = resolved.options.max_batch_slots > 0;
     req.max_batch_slots =
-        resolved.options.max_batch_slots > 0 ? resolved.options.max_batch_slots : 64;
+        req.is_max_batch_explicit ? resolved.options.max_batch_slots : 64;
     req.max_decode_m = has_drafter ? 8 : 1;
     req.kv_format = resolved.profile.precision.kv;
     req.is_kv_format_explicit = resolved.options.overrides.kv.has_value();
@@ -891,14 +892,19 @@ draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const gpu::M
                                    const AutoSpecContext& ctx) {
     const std::size_t dense_bytes =
         !plan.cards.empty() ? plan.cards[0].static_weights_bytes : std::size_t{0};
-    const std::size_t card_expert_vram =
-        !plan.cards.empty() ? plan.cards[0].expert_vram_bytes : std::size_t{0};
+    std::size_t total_card_expert_vram = 0;
+    for (const gpu::CardAllocation& card : plan.cards) {
+        total_card_expert_vram += card.expert_vram_bytes;
+    }
     const std::size_t total_expert_bytes =
-        (plan.expert_disjoint_host_bytes > 0)
-            ? (card_expert_vram + plan.expert_disjoint_host_bytes)
-            : ((plan.expert_backing == gpu::ExpertBacking::file_mmap)
-                   ? std::max(card_expert_vram, plan.expert_mmap_bytes)
-                   : (card_expert_vram + plan.expert_ram_bytes + plan.expert_mmap_bytes));
+        !plan.has_spilled_experts
+            ? total_card_expert_vram
+            : ((plan.expert_disjoint_host_bytes > 0)
+                   ? (total_card_expert_vram + plan.expert_disjoint_host_bytes)
+                   : ((plan.expert_backing == gpu::ExpertBacking::file_mmap)
+                          ? std::max(total_card_expert_vram, plan.expert_mmap_bytes)
+                          : (total_card_expert_vram + plan.expert_ram_bytes +
+                             plan.expert_mmap_bytes)));
     const std::size_t single_expert_bytes =
         (ctx.model.experts > 0)
             ? (total_expert_bytes / static_cast<std::size_t>(ctx.model.experts))

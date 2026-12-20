@@ -1172,7 +1172,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     bool used_resident_path = try_full_resident_moe(active_devices, res_budgets, res_moe_avail, fp,
                                                     plan.expert_layers, res_cards);
     const std::size_t min_pool_floor = vram::sat_add(
-        req.max_batch_slots > 1
+        (req.is_max_batch_explicit && req.max_batch_slots > 1)
             ? static_cast<std::size_t>(req.max_batch_slots - 1) * fp.bytes_per_slot_state
             : std::size_t{0},
         fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : std::size_t{0});
