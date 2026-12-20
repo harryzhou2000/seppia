@@ -124,6 +124,19 @@ struct KvMemoryStats {
 static_assert(std::is_trivially_copyable_v<KvMemoryStats> &&
               !std::is_polymorphic_v<KvMemoryStats>);
 
+struct ElasticCacheState {
+    int live_slots = 0;
+    int max_slots = 0;
+    std::size_t spill_lent_bytes = 0;
+
+    constexpr bool is_degraded() const noexcept {
+        return (max_slots > 0 && live_slots < max_slots) || spill_lent_bytes > 0;
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<ElasticCacheState> &&
+              !std::is_polymorphic_v<ElasticCacheState>);
+
 struct SpecStats {
     int generated_tokens = 0;
     int rounds = 0;
@@ -187,14 +200,17 @@ class ModelRuntime {
     virtual void warm_batch_graphs(std::span<const int> /*slot_buckets*/,
                                    std::span<const int> /*verify_row_buckets*/,
                                    std::size_t /*vram_floor_bytes*/ = 0) {}
-    void finalize_ctx_and_graphs(int fitted_ctx_tokens) {
+    void finalize_ctx_and_graphs(int fitted_ctx_tokens, int initial_mapped_ctx_tokens = 0) {
         const BatchSpec spec = batch_spec();
         const int pt = spec.page_tokens > 0 ? spec.page_tokens : 16;
         const int pages = (fitted_ctx_tokens + pt - 1) / pt;
+        const int init_pages = initial_mapped_ctx_tokens > 0
+                                   ? std::clamp((initial_mapped_ctx_tokens + pt - 1) / pt, 1, pages)
+                                   : pages;
         PoolConfig cfg{};
         cfg.max_slots = 1;
         cfg.reserved_kv_pages = pages;
-        cfg.initial_kv_pages = pages;
+        cfg.initial_kv_pages = init_pages;
         cfg.checkpoint_slots = 0;
         cfg.max_spec_verify_rows = 0;
         init_batch_pool(cfg);
@@ -269,6 +285,8 @@ class ModelRuntime {
     virtual void clear_caches() {}
     virtual KvMemoryStats kv_memory_stats() const noexcept { return {}; }
     virtual SpillStats spill_stats() const noexcept { return {}; }
+    virtual ElasticCacheState elastic_cache_state() const noexcept { return {}; }
+    virtual int effective_prefill_chunk_tokens() const noexcept { return 0; }
 };
 
 inline uint64_t resolve_seed(std::optional<uint64_t> seed) {

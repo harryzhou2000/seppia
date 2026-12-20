@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -15,7 +16,9 @@
 namespace seppia::engine {
 namespace {
 
-constexpr int k_interleave_high_decode_slots = 16;
+constexpr double k_mixed_decode_to_prefill_ratio = 1.0;
+constexpr double k_max_decode_credit_ms = 250.0;
+constexpr double k_min_credit_eps_ms = 1e-6;
 
 KvPoolConfig make_pool_config(const models::BatchSpec& spec, kv::Format kv_fmt,
                               tier::CacheIsolation isolation) noexcept {
@@ -46,7 +49,9 @@ Loop::Loop(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* 
       clock_(std::move(clock)),
       batch_spec_(runtime.batch_spec()),
       spec_gate_(config.spec_policy),
-      kv_pool_(make_pool_config(batch_spec_, runtime.kv_format(), config.cache_isolation)) {
+      kv_pool_(make_pool_config(batch_spec_, runtime.kv_format(), config.cache_isolation)),
+      init_mapped_pages_(kv_pool_.stats().mapped_pages) {
+    refresh_elastic_cache_gauges();
     reload_tier_index();
     if (store_ != nullptr && ops_.snapshot_pages_to_bytes != nullptr) {
         bg_park_worker_ = std::thread([this] { bg_park_main(); });
@@ -82,7 +87,7 @@ GenerateStats Loop::generate(
     const std::function<void(int done, int total)>& on_prefill_progress) {
     const image::GridSpec vision_grid = runtime_.vision_grid();
     plan::validate(prompt, max_new_tokens, sampling, runtime_.max_ctx_tokens(),
-                   cfg_.prefill_chunk_tokens, runtime_.has_vision(), vision_grid,
+                   effective_prefill_chunk_tokens(), runtime_.has_vision(), vision_grid,
                    runtime_.supports_logprobs(), runtime_.supports_sliced_vision());
 
     auto req = std::make_shared<Request>();
@@ -174,13 +179,130 @@ void Loop::clear_caches(tier::TierMask mask) {
 
 LoopStats Loop::stats() const {
     const KvPoolStats ks = kv_pool_.stats();
+    const int active_slots = active_request_count_.load(std::memory_order_acquire);
+    const double live_pf =
+        active_slots > 0
+            ? std::bit_cast<double>(live_prefill_tok_s_bits_.load(std::memory_order_acquire))
+            : 0.0;
+    const double live_dec =
+        active_slots > 0
+            ? std::bit_cast<double>(live_decode_tok_s_bits_.load(std::memory_order_acquire))
+            : 0.0;
     return LoopStats{
-        active_request_count_.load(std::memory_order_relaxed),
+        active_slots,
         ks.max_slots,
         used_ctx_tokens_.load(std::memory_order_relaxed),
         ks.preemptions,
         ks,
+        moe_cache_live_slots_.load(std::memory_order_acquire),
+        moe_cache_max_slots_.load(std::memory_order_acquire),
+        live_pf,
+        live_dec,
+        static_cast<std::size_t>(kv_vmm_committed_bytes_.load(std::memory_order_acquire)),
+        static_cast<std::size_t>(kv_vmm_reserved_bytes_.load(std::memory_order_acquire)),
     };
+}
+
+void Loop::publish_live_prefill(int64_t now_ns, int tokens, double dur_s) noexcept {
+    const double rate = prefill_rate_window_.record(now_ns, tokens, dur_s);
+    live_prefill_tok_s_bits_.store(std::bit_cast<uint64_t>(rate), std::memory_order_release);
+}
+
+void Loop::publish_live_decode(int64_t now_ns, int tokens, double dur_s) noexcept {
+    const double rate = decode_rate_window_.record(now_ns, tokens, dur_s);
+    live_decode_tok_s_bits_.store(std::bit_cast<uint64_t>(rate), std::memory_order_release);
+}
+
+void Loop::clear_live_prefill() noexcept {
+    prefill_rate_window_.clear();
+    live_prefill_tok_s_bits_.store(0, std::memory_order_release);
+}
+
+void Loop::clear_live_decode() noexcept {
+    decode_rate_window_.clear();
+    live_decode_tok_s_bits_.store(0, std::memory_order_release);
+}
+
+void Loop::refresh_elastic_cache_gauges() noexcept {
+    const models::ElasticCacheState ecs = runtime_.elastic_cache_state();
+    moe_cache_live_slots_.store(ecs.live_slots, std::memory_order_release);
+    moe_cache_max_slots_.store(ecs.max_slots, std::memory_order_release);
+    const models::KvMemoryStats km = runtime_.kv_memory_stats();
+    kv_vmm_committed_bytes_.store(static_cast<uint64_t>(km.committed_bytes),
+                                  std::memory_order_release);
+    kv_vmm_reserved_bytes_.store(static_cast<uint64_t>(km.reserved_bytes),
+                                 std::memory_order_release);
+}
+
+int Loop::effective_prefill_chunk_tokens() const noexcept {
+    const int rt = runtime_.effective_prefill_chunk_tokens();
+    return rt > 0 ? std::min(cfg_.prefill_chunk_tokens, rt) : cfg_.prefill_chunk_tokens;
+}
+
+int Loop::sync_shrink_kv_pages(int desired_pages) {
+    const int floor_pages = std::max(desired_pages, init_mapped_pages_);
+    (void)kv_pool_.evict_cached_above(floor_pages);
+    const int pool_after = kv_pool_.shrink_mapped(floor_pages);
+    const int rt_after = runtime_.shrink_kv_pages(pool_after);
+    SEPPIA_CHECK(rt_after >= pool_after,
+                 "engine::Loop: runtime shrank below KvPool live page floor");
+    if (rt_after > pool_after) kv_pool_.grow_mapped(rt_after);
+    refresh_elastic_cache_gauges();
+    return rt_after;
+}
+
+bool Loop::try_grow_kv_pages(int min_needed_pages, int preferred_pages) {
+    KvPoolStats ks = kv_pool_.stats();
+    const int min_target =
+        std::min(ks.reserved_max_pages, std::max(ks.mapped_pages, min_needed_pages));
+    const int want = std::min(ks.reserved_max_pages, std::max(min_target, preferred_pages));
+    if (want > ks.mapped_pages) {
+        const int grown = runtime_.grow_kv_pages(want);
+        if (grown > ks.mapped_pages) {
+            kv_pool_.grow_mapped(grown);
+            refresh_elastic_cache_gauges();
+            ks = kv_pool_.stats();
+        }
+        if (ks.mapped_pages >= min_target) return true;
+    }
+    if (ks.mapped_pages < min_target && want > min_target) {
+        const int grown = runtime_.grow_kv_pages(min_target);
+        if (grown > ks.mapped_pages) {
+            kv_pool_.grow_mapped(grown);
+            refresh_elastic_cache_gauges();
+            ks = kv_pool_.stats();
+        }
+    }
+    return ks.mapped_pages >= min_target;
+}
+
+void Loop::maybe_reclaim_idle_vmm(bool force_now) {
+    if (!active_.empty()) {
+        has_idle_since_ = false;
+        return;
+    }
+    const KvPoolStats ks = kv_pool_.stats();
+    if (ks.mapped_pages <= init_mapped_pages_ || !runtime_.elastic_cache_state().is_degraded()) {
+        has_idle_since_ = false;
+        return;
+    }
+    if (!force_now && cfg_.idle_vmm_reclaim_ms > 0) {
+        const auto cur = now();
+        if (!has_idle_since_) {
+            idle_since_ = cur;
+            has_idle_since_ = true;
+            return;
+        }
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(cur - idle_since_).count();
+        if (elapsed_ms < cfg_.idle_vmm_reclaim_ms) return;
+    }
+    if (idle_slot0_.active) {
+        (void)park_idle_slot0_to_tier();
+        release_idle_slot0();
+    }
+    (void)sync_shrink_kv_pages(init_mapped_pages_);
+    has_idle_since_ = false;
 }
 
 void Loop::reset_slot_and_drafter(int32_t slot_id) noexcept {
@@ -272,14 +394,12 @@ bool Loop::ensure_pages_for_step(std::span<const KvStepReserveRequest> reqs,
     if (ks.mapped_pages < ks.reserved_max_pages) {
         int need = 0;
         for (const auto& r : reqs) need += std::max(0, r.extra_pages);
-        const int want = std::min(
-            ks.reserved_max_pages,
-            ks.mapped_pages + std::max(need, kv_pool_.config().grow_step_pages));
-        const int grown = runtime_.grow_kv_pages(want);
-        if (grown > ks.mapped_pages) {
-            kv_pool_.grow_mapped(grown);
-            if (kv_pool_.try_reserve_step(reqs, out_allocs)) return true;
-        }
+        const int deficit = std::max(0, need - (ks.free_pages + ks.cached_unpinned_pages));
+        const int min_target = ks.mapped_pages + std::max(1, deficit);
+        const int pref_target =
+            ks.mapped_pages + std::max(need, kv_pool_.config().grow_step_pages);
+        (void)try_grow_kv_pages(min_target, pref_target);
+        if (kv_pool_.try_reserve_step(reqs, out_allocs)) return true;
     }
     return false;
 }
@@ -290,11 +410,55 @@ void Loop::worker_main() noexcept {
     } catch (...) {
     }
     for (;;) {
+        bool should_reclaim_now = false;
+        std::optional<std::chrono::milliseconds> reclaim_wait;
+        if (active_.empty() && kv_pool_.stats().mapped_pages > init_mapped_pages_ &&
+            runtime_.elastic_cache_state().is_degraded()) {
+            if (cfg_.idle_vmm_reclaim_ms <= 0) {
+                should_reclaim_now = true;
+            } else {
+                const auto cur = now();
+                if (!has_idle_since_) {
+                    idle_since_ = cur;
+                    has_idle_since_ = true;
+                }
+                const auto elapsed_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(cur - idle_since_)
+                        .count();
+                if (elapsed_ms >= cfg_.idle_vmm_reclaim_ms) {
+                    should_reclaim_now = true;
+                } else {
+                    reclaim_wait =
+                        std::chrono::milliseconds(cfg_.idle_vmm_reclaim_ms - elapsed_ms);
+                }
+            }
+        } else {
+            has_idle_since_ = false;
+        }
+        if (should_reclaim_now) {
+            bool has_pending = false;
+            {
+                std::lock_guard lock(mu_);
+                has_pending = stopping_ || !waiting_.empty() || !control_cmds_.empty();
+            }
+            if (!has_pending) {
+                try {
+                    maybe_reclaim_idle_vmm(/*force_now=*/true);
+                } catch (...) {
+                }
+                continue;
+            }
+        }
         {
             std::unique_lock lock(mu_);
-            cv_.wait(lock, [&] {
+            auto wake_pred = [&] {
                 return stopping_ || !waiting_.empty() || !control_cmds_.empty() || !active_.empty();
-            });
+            };
+            if (reclaim_wait.has_value()) {
+                cv_.wait_for(lock, *reclaim_wait, wake_pred);
+            } else {
+                cv_.wait(lock, wake_pred);
+            }
             if (stopping_ && active_.empty()) {
                 while (!waiting_.empty()) {
                     auto req = std::move(waiting_.front());
@@ -353,12 +517,15 @@ void Loop::handle_control_cmds() {
                 release_idle_slot0();
                 spec_gate_.reset_all();
                 kv_pool_.evict_cached_above(0);
+                (void)sync_shrink_kv_pages(init_mapped_pages_);
                 runtime_.reset_state();
                 runtime_.clear_caches();
                 if (drafter_ != nullptr) {
                     drafter_->reset(runtime_.stream());
                     drafter_->clear_caches();
                 }
+                refresh_elastic_cache_gauges();
+                has_idle_since_ = false;
             }
             if (tier::has_tier(cmd->mask, tier::TierMask::l2_ram) ||
                 tier::has_tier(cmd->mask, tier::TierMask::l3_disk)) {
@@ -504,11 +671,19 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     if (!plan::can_admit(ks, page_tokens, admit_need_tokens)) {
         if (ks.active_slots < ks.max_slots && ks.mapped_pages < ks.reserved_max_pages) {
             const int need_pages = math::ceil_div(admit_need_tokens + 256, page_tokens);
-            const int want = std::min(
-                ks.reserved_max_pages,
-                ks.mapped_pages + std::max(need_pages, kv_pool_.config().grow_step_pages));
-            const int grown = runtime_.grow_kv_pages(want);
-            if (grown > ks.mapped_pages) kv_pool_.grow_mapped(grown);
+            const int avail = ks.free_pages + ks.cached_unpinned_pages;
+            int min_target = ks.mapped_pages + std::max(0, need_pages - avail);
+            if (ks.active_slots > 0) {
+                const int active_after =
+                    ks.active_pages + math::ceil_div(admit_need_tokens, page_tokens);
+                const int ratio_pages =
+                    static_cast<int>(std::ceil(static_cast<double>(active_after) / 0.92)) + 1;
+                min_target = std::max(min_target, ratio_pages);
+            }
+            const int pref_target =
+                std::max(min_target,
+                         ks.mapped_pages + std::max(need_pages, kv_pool_.config().grow_step_pages));
+            (void)try_grow_kv_pages(min_target, pref_target);
             ks = kv_pool_.stats();
         }
         if (!plan::can_admit(ks, page_tokens, admit_need_tokens)) {
@@ -816,11 +991,12 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
             const KvPoolStats ks = kv_pool_.stats();
             if (ks.free_pages + ks.cached_unpinned_pages < tail_pages_max &&
                 ks.mapped_pages < ks.reserved_max_pages) {
-                const int want = std::min(
-                    ks.reserved_max_pages,
-                    ks.mapped_pages + std::max(tail_pages_max, kv_pool_.config().grow_step_pages));
-                const int grown = runtime_.grow_kv_pages(want);
-                if (grown > ks.mapped_pages) kv_pool_.grow_mapped(grown);
+                const int deficit =
+                    tail_pages_max - (ks.free_pages + ks.cached_unpinned_pages);
+                const int min_target = ks.mapped_pages + std::max(1, deficit);
+                const int pref_target =
+                    ks.mapped_pages + std::max(tail_pages_max, kv_pool_.config().grow_step_pages);
+                (void)try_grow_kv_pages(min_target, pref_target);
             }
         }
         const std::span<const int32_t> split_prefix(
@@ -985,10 +1161,11 @@ void Loop::step_prefill(ActiveReq& ar) {
 
     const image::GridSpec vision_grid = runtime_.vision_grid();
     const bool allow_sliced_vision = runtime_.supports_sliced_vision();
+    const int chunk_cap = effective_prefill_chunk_tokens();
     const int prefill_budget =
         (decode_slots == 0 && runtime_.spill_stats().is_active)
-            ? std::max(cfg_.prefill_chunk_tokens, ar.target_prefill_tokens - ar.prefill_pos)
-            : cfg_.prefill_chunk_tokens;
+            ? std::max(chunk_cap, ar.target_prefill_tokens - ar.prefill_pos)
+            : chunk_cap;
     const int max_chunk = plan::chunk_tokens(plan::ChunkInput{
         .start_pos = ar.prefill_pos,
         .prompt_tokens = ar.target_prefill_tokens,
@@ -1048,9 +1225,13 @@ void Loop::step_prefill(ActiveReq& ar) {
             .wants_logits = split.is_final,
         },
         drafter_);
-    const double dt_s = std::chrono::duration<double>(now() - t0).count();
+    const auto t1 = now();
+    const double dt_s = std::chrono::duration<double>(t1 - t0).count();
     if (dt_s > 0.0 && pre.processed_tokens > 0) {
         measured_prefill_tok_s_ = static_cast<double>(pre.processed_tokens) / dt_s;
+        const int64_t now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1.time_since_epoch()).count();
+        publish_live_prefill(now_ns, pre.processed_tokens, dt_s);
     }
 
     finish_prefill_slot(ar, split, pre, true);
@@ -1106,7 +1287,7 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
         plan::chunk_tokens(plan::ChunkInput{
             .start_pos = 0,
             .prompt_tokens = total_remaining_tokens,
-            .prefill_chunk_tokens = cfg_.prefill_chunk_tokens,
+            .prefill_chunk_tokens = effective_prefill_chunk_tokens(),
             .active_decode_slots = decode_count,
             .itl_target_ms = cfg_.itl_target_ms,
             .measured_prefill_tok_s = measured_prefill_tok_s_,
@@ -1183,13 +1364,17 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
 
     const auto t0 = now();
     const std::vector<models::PrefillResult> results = runtime_.prefill_batch(reqs, drafter_);
-    const double dt_s = std::chrono::duration<double>(now() - t0).count();
+    const auto t1 = now();
+    const double dt_s = std::chrono::duration<double>(t1 - t0).count();
     SEPPIA_CHECK(results.size() == packed.size(),
                  "engine::Loop::step_prefill_batch: result count mismatch");
     int total_processed = 0;
     for (const models::PrefillResult& res : results) total_processed += res.processed_tokens;
     if (dt_s > 0.0 && total_processed > 0) {
         measured_prefill_tok_s_ = static_cast<double>(total_processed) / dt_s;
+        const int64_t now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1.time_since_epoch()).count();
+        publish_live_prefill(now_ns, total_processed, dt_s);
     }
 
     for (std::size_t i = 0; i < packed.size(); ++i) {
@@ -1325,28 +1510,44 @@ void Loop::worker_tick() {
         }
     }
 
-    if (decode_count == 0) burst_idle_ = true;
+    if (prefill_count == 0) clear_live_prefill();
+    if (decode_count == 0) {
+        clear_live_decode();
+        burst_idle_ = true;
+    }
+    if (decode_count == 0 || prefill_count == 0) decode_credit_ms_ = 0.0;
+
     const bool drain_prefill_burst =
         burst_idle_ && prefill_count > 0 &&
-        (decode_count == 0 || min_prefill_rem <= cfg_.prefill_chunk_tokens);
-    const int decode_ratio = decode_count >= k_interleave_high_decode_slots ? 2 : 1;
+        (decode_count == 0 || min_prefill_rem <= effective_prefill_chunk_tokens());
     if (prefill_idx < active_.size() &&
-        (decode_count == 0 || drain_prefill_burst || prefill_chunks_since_decode_ == 0)) {
+        (decode_count == 0 || drain_prefill_burst || decode_credit_ms_ <= 0.0)) {
+        const auto t0 = now();
         if (prefill_count >= 2 && batch_spec_.supports_packed_prefill()) {
             step_prefill_batch(prefill_idx, decode_count);
         } else {
             step_prefill(*active_[prefill_idx]);
         }
-        if (decode_count > 0) ++prefill_chunks_since_decode_;
+        if (decode_count > 0) {
+            const double dt_ms =
+                std::chrono::duration<double, std::milli>(now() - t0).count();
+            decode_credit_ms_ = std::min(
+                k_max_decode_credit_ms,
+                decode_credit_ms_ +
+                    std::max(dt_ms, k_min_credit_eps_ms) * k_mixed_decode_to_prefill_ratio);
+        }
         return;
     }
     burst_idle_ = false;
     if (decode_count > 0) {
-        for (int d = 0; d < decode_ratio; ++d) {
-            step_batched_decode();
-            if (active_.empty()) break;
+        const auto t0 = now();
+        step_batched_decode();
+        if (prefill_count > 0) {
+            const double dec_ms =
+                std::chrono::duration<double, std::milli>(now() - t0).count();
+            decode_credit_ms_ =
+                std::max(0.0, decode_credit_ms_ - std::max(dec_ms, k_min_credit_eps_ms));
         }
-        prefill_chunks_since_decode_ = 0;
     }
 }
 

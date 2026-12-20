@@ -30,27 +30,9 @@ namespace {
 
 constexpr std::size_t k_align_bytes = model::k_align_bytes;
 constexpr std::size_t k_max_ple_ring_bytes = std::size_t{32} << 20;
-constexpr std::size_t k_kv_grow_headroom_bytes = std::size_t{256} << 20;
 constexpr std::size_t k_prefill_vram_headroom_bytes = std::size_t{512} << 20;
 constexpr int k_min_vram_clamped_chunk = 2048;
 constexpr double k_mib_bytes = 1048576.0;
-
-std::size_t heap_grow_delta(const cuda::Heap& heap, std::size_t target_bytes) noexcept {
-    if (target_bytes == 0) return 0;
-    const std::size_t gran = heap.granularity_bytes();
-    const std::size_t aligned = gran > 0 ? math::align_up(target_bytes, gran) : target_bytes;
-    return aligned > heap.mapped_bytes() ? aligned - heap.mapped_bytes() : 0;
-}
-
-void grow_and_zero(cuda::Heap& heap, void* base, std::size_t target_bytes, std::size_t chunk_bytes,
-                   Stream stream, cuda::VmmReservoir* reservoir = nullptr) {
-    const std::size_t prev = heap.mapped_bytes();
-    cuda::vmm_grow_elastic(heap, target_bytes, reservoir, chunk_bytes);
-    if (heap.mapped_bytes() > prev) {
-        CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(base) + prev, 0,
-                                   heap.mapped_bytes() - prev, stream));
-    }
-}
 
 std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     return std::make_unique<Qwen4Runtime>(cfg, std::move(edit_plan));
@@ -87,63 +69,6 @@ void report_cache(const Weights& w, Stream stream) noexcept {
 }
 
 }  // namespace
-
-bool Weights::set_moe_cache_slots(int target_slots, Stream stream,
-                                  cuda::VmmReservoir* reservoir) {
-    if (moe_cache_planes.empty() || moe_cache_max_slots <= 0) return false;
-    target_slots = std::clamp(target_slots, moe_cache_floor_slots, moe_cache_max_slots);
-    if (target_slots == moe_cache_live_slots) return false;
-
-    auto any_active = [&]() noexcept {
-        for (const LayerWeights& lw : layers) {
-            if (lw.moe.cache.active()) return true;
-        }
-        return false;
-    };
-    const bool was_active = any_active();
-
-    if (target_slots < moe_cache_live_slots) {
-        for (LayerWeights& lw : layers) {
-            if (lw.moe.cache.is_backed()) {
-                kernels::moe::cache::resize(lw.moe.cache, target_slots, stream);
-            }
-        }
-        cuda::sync_setup(stream);
-        for (MoeCachePlane& mp : moe_cache_planes) {
-            const std::size_t keep_slots =
-                static_cast<std::size_t>(mp.fetch_scratch_slots + target_slots);
-            (void)cuda::vmm_shrink_elastic(mp.heap, keep_slots * mp.stride_bytes, nullptr,
-                                           reservoir);
-        }
-        moe_cache_live_slots = target_slots;
-    } else {
-        std::size_t grown = 0;
-        try {
-            for (; grown < moe_cache_planes.size(); ++grown) {
-                MoeCachePlane& mp = moe_cache_planes[grown];
-                const std::size_t total_slots =
-                    static_cast<std::size_t>(mp.fetch_scratch_slots + target_slots);
-                cuda::vmm_grow_elastic(mp.heap, total_slots * mp.stride_bytes, reservoir,
-                                       mp.chunk_bytes);
-            }
-        } catch (...) {
-            for (std::size_t i = 0; i < grown; ++i) {
-                MoeCachePlane& mp = moe_cache_planes[i];
-                const std::size_t prev_slots =
-                    static_cast<std::size_t>(mp.fetch_scratch_slots + moe_cache_live_slots);
-                mp.heap.shrink(prev_slots * mp.stride_bytes);
-            }
-            return false;
-        }
-        for (LayerWeights& lw : layers) {
-            if (lw.moe.cache.is_backed()) {
-                kernels::moe::cache::resize(lw.moe.cache, target_slots, stream);
-            }
-        }
-        moe_cache_live_slots = target_slots;
-    }
-    return was_active != any_active();
-}
 
 void register_family() { register_factory(ArchFamily::qwen4, &make_runtime); }
 
@@ -915,7 +840,14 @@ void Qwen4Runtime::allocate_scratch() {
     if (state_->has_ple && state_->ple_max_stage_tokens > 0) {
         cap = std::min(cap, state_->ple_max_stage_tokens);
     }
-    std::size_t peak_prefill = measure_prefill_scratch_bytes(cap);
+    auto measure_prefill_peak_for_cap = [&](int cap_m) -> std::size_t {
+        std::size_t peak = 0;
+        for (int m : nn::prefill_measure_grid(cap_m)) {
+            peak = std::max(peak, measure_prefill_scratch_bytes(m));
+        }
+        return peak;
+    };
+    std::size_t peak_prefill = measure_prefill_peak_for_cap(cap);
     if (cap > k_min_vram_clamped_chunk) {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
@@ -929,7 +861,7 @@ void Qwen4Runtime::allocate_scratch() {
         const int req_cap = cap;
         while (cap > k_min_vram_clamped_chunk && peak_prefill > budget_bytes) {
             cap = std::max(k_min_vram_clamped_chunk, cap / 2);
-            peak_prefill = measure_prefill_scratch_bytes(cap);
+            peak_prefill = measure_prefill_peak_for_cap(cap);
         }
         if (cap < req_cap) {
             char msg[160];
@@ -940,11 +872,6 @@ void Qwen4Runtime::allocate_scratch() {
         }
     }
     state_->prefill_chunk_cap = cap;
-    for (int tail_m : {255, 128, 127, 63, 49, 48, 17, 16}) {
-        if (tail_m > 0 && tail_m < cap) {
-            peak_prefill = std::max(peak_prefill, measure_prefill_scratch_bytes(tail_m));
-        }
-    }
     state_->prefill_scratch.resize(std::max(peak_prefill, std::size_t{4096}));
 }
 
@@ -955,6 +882,52 @@ void Qwen4Runtime::ensure_kv_capacity(int needed_tokens) {
     set_kv_mapped_tokens(target);
 }
 
+namespace {
+
+model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
+                                             const ModelConfig& model, const RuntimeConfig& cfg,
+                                             Stream stream, int target_tokens, bool is_grow) {
+    const int pt = kernels::attn::k_kv_page_tokens;
+    const bool is_initial = is_grow && state.mapped_ctx == 0;
+    const KvLayerBytes page_b = single_layer_kv_bytes(state.kv_fmt, pt, model);
+    const KvLayerBytes step =
+        (is_grow && !is_initial)
+            ? single_layer_kv_bytes(state.kv_fmt, k_kv_grow_step_tokens, model)
+            : KvLayerBytes{};
+    std::vector<model::KvVmmPlane> planes;
+    planes.reserve(static_cast<std::size_t>(state.num_full) * 4u);
+    for (int f = 0; f < state.num_full; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
+        planes.push_back({&state.kv_k_heaps[fi], state.kv_k[f], page_b.k, step.k});
+        planes.push_back({&state.kv_v_heaps[fi], state.kv_v[f], page_b.v, step.v});
+        if (page_b.aux > 0) {
+            planes.push_back({&state.kv_aux_heaps[fi], state.kv_aux[f], page_b.aux, step.aux});
+        }
+        planes.push_back(
+            {&state.qsa_pool_heaps[fi], state.qsa_k_pool[f], page_b.pool, step.pool});
+    }
+    const model::ElasticVmmContext ctx{
+        .kv_planes = planes,
+        .reservoir = &state.kv_reservoir,
+        .moe_bank = &weights.moe_cache,
+        .spill_moe = weights.spill_moe.get(),
+        .stream = stream,
+        .aux_sync_stream = nullptr,
+        .vram_floor_bytes = cfg.vram_floor_bytes,
+        .grow_headroom_bytes = gpu::k_kv_grow_headroom_bytes,
+        .init_mapped_pages = std::max(1, state.init_mapped_ctx / pt),
+        .max_pages = std::max(1, state.max_ctx / pt),
+        .current_mapped_pages = state.mapped_ctx / pt,
+        .is_initial_map = is_initial,
+        .log_prefix = "qwen4",
+    };
+    const int target_pages = math::ceil_div(target_tokens, pt);
+    return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
+                   : model::ElasticVmmController::shrink(ctx, target_pages);
+}
+
+}  // namespace
+
 void Qwen4Runtime::set_kv_mapped_tokens(int target_tokens) {
     if (state_->num_full <= 0) {
         state_->mapped_ctx = std::clamp(target_tokens, 0, state_->max_ctx);
@@ -962,7 +935,6 @@ void Qwen4Runtime::set_kv_mapped_tokens(int target_tokens) {
     }
     const int clamped = std::clamp(target_tokens, state_->init_mapped_ctx, state_->max_ctx);
     if (clamped == state_->mapped_ctx) return;
-    clear_all_graphs();
     if (clamped > state_->mapped_ctx) {
         grow_kv_mapped(clamped);
     } else {
@@ -971,128 +943,19 @@ void Qwen4Runtime::set_kv_mapped_tokens(int target_tokens) {
 }
 
 void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
-    const KvLayerBytes b = single_layer_kv_bytes(state_->kv_fmt, target_tokens, model_);
-    const bool is_initial = state_->mapped_ctx == 0;
-    const int prev_ctx = state_->mapped_ctx;
-    const int prev_slots = weights_->moe_cache_live_slots;
-    std::size_t need_bytes = 0;
-    for (int f = 0; f < state_->num_full; ++f) {
-        const auto fi = static_cast<std::size_t>(f);
-        need_bytes += heap_grow_delta(state_->kv_k_heaps[fi], b.k) +
-                      heap_grow_delta(state_->kv_v_heaps[fi], b.v) +
-                      heap_grow_delta(state_->qsa_pool_heaps[fi], b.pool);
-        if (b.aux > 0) need_bytes += heap_grow_delta(state_->kv_aux_heaps[fi], b.aux);
-    }
-    if (!is_initial && need_bytes > 0 && weights_->spill_moe != nullptr) {
-        const std::size_t usable_vram = vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes);
-        if (usable_vram < need_bytes + k_kv_grow_headroom_bytes) {
-            const std::size_t deficit = (need_bytes + k_kv_grow_headroom_bytes) - usable_vram;
-            (void)weights_->spill_moe->set_kv_lend_bytes(
-                weights_->spill_moe->lent_bytes() + deficit, stream_.get());
-        }
-    }
-    if (!is_initial && need_bytes > 0 && weights_->moe_cache_slot_bytes > 0 &&
-        weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
-        std::size_t usable_vram = vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes);
-        while (usable_vram < need_bytes + k_kv_grow_headroom_bytes &&
-               weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
-            const std::size_t deficit = (need_bytes + k_kv_grow_headroom_bytes) - usable_vram;
-            const int drop = std::max(
-                1, static_cast<int>(math::ceil_div(deficit, weights_->moe_cache_slot_bytes)));
-            const int next_slots = std::max(weights_->moe_cache_floor_slots,
-                                            weights_->moe_cache_live_slots - drop);
-            if (weights_->set_moe_cache_slots(next_slots, stream_.get(), &state_->kv_reservoir)) {
-                clear_all_graphs();
-            }
-            usable_vram = vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes) +
-                          state_->kv_reservoir.cached_bytes();
-        }
-    }
-    const KvLayerBytes step =
-        is_initial ? KvLayerBytes{}
-                   : single_layer_kv_bytes(state_->kv_fmt, k_kv_grow_step_tokens, model_);
-    for (int f = 0; f < state_->num_full; ++f) {
-        const auto fi = static_cast<std::size_t>(f);
-        grow_and_zero(state_->kv_k_heaps[fi], state_->kv_k[f], b.k, step.k, stream_.get(),
-                      &state_->kv_reservoir);
-        grow_and_zero(state_->kv_v_heaps[fi], state_->kv_v[f], b.v, step.v, stream_.get(),
-                      &state_->kv_reservoir);
-        if (b.aux > 0) {
-            grow_and_zero(state_->kv_aux_heaps[fi], state_->kv_aux[f], b.aux, step.aux,
-                          stream_.get(), &state_->kv_reservoir);
-        }
-        grow_and_zero(state_->qsa_pool_heaps[fi], state_->qsa_k_pool[f], b.pool, step.pool,
-                      stream_.get(), &state_->kv_reservoir);
-    }
-    state_->kv_reservoir.clear();
-    state_->mapped_ctx = target_tokens;
-    if (!is_initial && weights_->moe_cache_live_slots != prev_slots) {
-        char msg[160];
-        std::snprintf(msg, sizeof(msg),
-                      "qwen4: kv-grow %d -> %d tokens, moe-cache %d -> %d/%d slots",
-                      prev_ctx, state_->mapped_ctx, prev_slots, weights_->moe_cache_live_slots,
-                      model_.experts);
-        log::info(msg);
-    }
+    const model::ElasticVmmResult res =
+        run_qwen4_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_tokens, true);
+    if (res.graphs_invalidated) clear_all_graphs();
+    state_->mapped_kv_pages = res.mapped_pages;
+    state_->mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;
 }
 
 void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
-    const KvLayerBytes b = single_layer_kv_bytes(state_->kv_fmt, target_tokens, model_);
-    const int prev_ctx = state_->mapped_ctx;
-    cuda::sync_setup(stream_.get());
-    clear_all_graphs();
-    const bool keep_for_moe =
-        (weights_->moe_cache_slot_bytes > 0 &&
-         weights_->moe_cache_live_slots < weights_->moe_cache_max_slots) ||
-        (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0);
-    cuda::VmmReservoir* res = keep_for_moe ? &state_->kv_reservoir : nullptr;
-    for (int f = 0; f < state_->num_full; ++f) {
-        const auto fi = static_cast<std::size_t>(f);
-        (void)cuda::vmm_shrink_elastic(state_->kv_k_heaps[fi], b.k, nullptr, res);
-        (void)cuda::vmm_shrink_elastic(state_->kv_v_heaps[fi], b.v, nullptr, res);
-        if (b.aux > 0) (void)cuda::vmm_shrink_elastic(state_->kv_aux_heaps[fi], b.aux, nullptr, res);
-        (void)cuda::vmm_shrink_elastic(state_->qsa_pool_heaps[fi], b.pool, nullptr, res);
-    }
-    state_->mapped_ctx = target_tokens;
-
-    if (!keep_for_moe) {
-        state_->kv_reservoir.clear();
-        return;
-    }
-    if (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0) {
-        (void)weights_->spill_moe->set_kv_lend_bytes(0, stream_.get());
-        state_->kv_reservoir.clear();
-        return;
-    }
-    const std::size_t usable_vram =
-        vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes) +
-        state_->kv_reservoir.cached_bytes();
-    const std::size_t avail =
-        usable_vram > k_kv_grow_headroom_bytes ? usable_vram - k_kv_grow_headroom_bytes : 0;
-    int next_slots = weights_->moe_cache_max_slots;
-    while (next_slots > weights_->moe_cache_live_slots) {
-        std::size_t regrow_bytes = 0;
-        for (const MoeCachePlane& mp : weights_->moe_cache_planes) {
-            const std::size_t target_slots =
-                static_cast<std::size_t>(mp.fetch_scratch_slots + next_slots);
-            regrow_bytes += heap_grow_delta(mp.heap, target_slots * mp.stride_bytes);
-        }
-        if (regrow_bytes <= avail) break;
-        --next_slots;
-    }
-    if (next_slots > weights_->moe_cache_live_slots) {
-        const int prev_slots = weights_->moe_cache_live_slots;
-        if (weights_->set_moe_cache_slots(next_slots, stream_.get(), &state_->kv_reservoir)) {
-            clear_all_graphs();
-        }
-        char msg[160];
-        std::snprintf(msg, sizeof(msg),
-                      "qwen4: kv-shrink %d -> %d tokens, moe-cache %d -> %d/%d slots",
-                      prev_ctx, state_->mapped_ctx, prev_slots, weights_->moe_cache_live_slots,
-                      model_.experts);
-        log::info(msg);
-    }
-    state_->kv_reservoir.clear();
+    const model::ElasticVmmResult res =
+        run_qwen4_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_tokens, false);
+    if (res.graphs_invalidated) clear_all_graphs();
+    state_->mapped_kv_pages = res.mapped_pages;
+    state_->mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;
 }
 
 bool Qwen4Runtime::can_use_pruned_unembed() const noexcept {
@@ -1149,7 +1012,8 @@ std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {
         total += static_cast<std::size_t>(base_stash_rows) * measure_spec_verify_row_bytes();
         try {
             total += measure_decode_scratch_bytes(reserve_decode_rows);
-            total += measure_prefill_scratch_bytes(target_chunk);
+            total += std::max(measure_prefill_scratch_bytes(target_chunk),
+                              measure_prefill_scratch_bytes(std::max(1, target_chunk - 1)));
         } catch (...) {
             const std::size_t hidden = static_cast<std::size_t>(std::max(1, model_.hidden));
             total += std::max<std::size_t>(std::size_t{128} << 20, hidden * 32768u);
@@ -1217,22 +1081,6 @@ void Qwen4Runtime::reset_state() {
                                    sizeof(state_->step_in_dev->prev_slot_accepted), stream_.get()));
         CUDA_CHECK(cudaMemsetAsync(&state_->step_in_dev->cur_gdn_bank, 0, sizeof(int32_t),
                                    stream_.get()));
-    }
-    if (state_->kv_grow_active && state_->mapped_ctx > state_->init_mapped_ctx) {
-        const bool need_moe_reclaim =
-            (weights_->moe_cache_slot_bytes > 0 &&
-             weights_->moe_cache_live_slots < weights_->moe_cache_max_slots) ||
-            (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0);
-        bool low_free_vram = false;
-        if (!need_moe_reclaim) {
-            std::size_t free_bytes = 0;
-            std::size_t total_bytes = 0;
-            CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-            low_free_vram = free_bytes < (k_kv_grow_headroom_bytes * 2);
-        }
-        if (need_moe_reclaim || low_free_vram) {
-            set_kv_mapped_tokens(state_->init_mapped_ctx);
-        }
     }
     for (int f = 0; f < state_->num_full; ++f) {
         const std::size_t mapped_b =

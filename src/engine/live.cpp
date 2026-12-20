@@ -142,7 +142,9 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
         build_footprint_probe_input(resolved, detected, wants_drafter);
     probe_in.facts = devices[0].facts;
     const gpu::ModelFootprint footprint = models::probe_footprint(detected, probe_in);
-    gpu::PlanRequest req = build_plan_request(resolved, wants_drafter);
+    const bool eff_drafter =
+        wants_drafter && has_attachable_drafter(resolved, detected, probe_in, footprint);
+    gpu::PlanRequest req = build_plan_request(resolved, eff_drafter);
     if (req.kv_grow && !cuda::vmm_supported(options.device_index)) req.kv_grow = false;
 
     const gpu::MemoryPlan plan = gpu::plan_memory(devices, host, footprint, req);
@@ -360,6 +362,13 @@ class LiveEngine final : public Engine {
             .kv_grow = cfg.kv_grow,
             .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
             .kv_initial_mapped_pages = plan.kv_initial_mapped_pages,
+            .kv_elastic_reclaimable_bytes = plan.kv_elastic_reclaimable_bytes,
+            .kv_grow_overhead_bytes =
+                (cfg.kv_grow && !plan.cards.empty())
+                    ? gpu::kv_grow_overhead_bytes(plan.cards[0].kv_reserved_bytes,
+                                                  plan.cards[0].kv_initial_mapped_bytes,
+                                                  plan.kv_vmm_rounding_bytes)
+                    : std::size_t{0},
         };
         const std::size_t finalize_reserve = runtime_->finalize_reserve_bytes();
         const plan::PoolPlanResult plan_res =
@@ -445,8 +454,12 @@ class LiveEngine final : public Engine {
             store_ = tier::make(tier_settings, fp, full_snapshot_bytes);
         }
 
+        const int rt_chunk = runtime_->effective_prefill_chunk_tokens();
+        const int eff_prefill_chunk =
+            rt_chunk > 0 ? std::min(resolved.profile.prefill_chunk_tokens, rt_chunk)
+                         : resolved.profile.prefill_chunk_tokens;
         engine::LoopConfig loop_cfg{};
-        loop_cfg.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
+        loop_cfg.prefill_chunk_tokens = eff_prefill_chunk;
         loop_cfg.min_park_tokens = resolved.options.tier.min_park_tokens;
         loop_cfg.itl_target_ms = resolved.options.itl_target_ms;
         loop_cfg.use_multi_slot_spec = resolved.options.use_multi_slot_spec;
@@ -640,7 +653,7 @@ class LiveEngine final : public Engine {
                           : runtime_->kv_bytes_for(runtime_->max_ctx_tokens());
         st.max_ctx_tokens = runtime_->max_ctx_tokens();
         st.used_ctx_tokens = 0;
-        st.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
+        st.prefill_chunk_tokens = eff_prefill_chunk;
         st.active_slots = 0;
         st.max_slots = bspec.max_slots;
         st.preemptions = 0;
@@ -799,11 +812,27 @@ class LiveEngine final : public Engine {
             out.batch_size_max = std::max(1, ls.max_slots);
             out.used_ctx_tokens = ls.used_ctx_tokens;
             out.preemptions = ls.preemptions;
+            out.live_prefill_tok_s = ls.live_prefill_tok_s;
+            out.live_decode_tok_s = ls.live_decode_tok_s;
+            out.moe_cache_live_slots = ls.moe_cache_live_slots;
+            out.moe_cache_max_slots = ls.moe_cache_max_slots;
+            out.kv_mapped_pages = ls.kv.mapped_pages;
+            out.kv_reserved_pages = ls.kv.reserved_max_pages;
+            if (ls.kv_vmm_reserved_bytes > 0) {
+                out.kv_vmm_committed_bytes = ls.kv_vmm_committed_bytes;
+                out.kv_vmm_reserved_bytes = ls.kv_vmm_reserved_bytes;
+            }
         }
         if (runtime_) {
             const models::BatchSpec bs = runtime_->batch_spec();
             out.kv_bytes = static_cast<std::size_t>(std::max(0, bs.mapped_kv_pages)) *
                            bs.kv_page_bytes;
+            const int rt_chunk = runtime_->effective_prefill_chunk_tokens();
+            if (rt_chunk > 0) {
+                out.prefill_chunk_tokens =
+                    out.prefill_chunk_tokens > 0 ? std::min(out.prefill_chunk_tokens, rt_chunk)
+                                                 : rt_chunk;
+            }
         }
         if (store_) out.parking = store_->stats();
         out.perf_gates = snapshot_perf_gates();
