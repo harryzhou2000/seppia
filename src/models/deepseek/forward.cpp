@@ -279,12 +279,10 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
 
             kernels::moe::Workspace rws{route_ws_raw.data, route_ws_raw.bytes, nullptr, 0};
             kernels::moe::RouteWork work = kernels::moe::bind_route_work(rws, tokens, moe_layer.shape);
-            perf::state().note("pageable_h2d",
-                               "deepseek::run_layer_moe: NVMe wave pair tables use pageable H2D");
-            CUDA_CHECK(cudaMemcpyAsync(work.pair_token, h_pair_tok.data(),
-                                       n_sel * sizeof(int32_t), cudaMemcpyHostToDevice, c.stream));
-            CUDA_CHECK(cudaMemcpyAsync(work.pair_dst, h_pair_dst.data(),
-                                       n_sel * sizeof(int32_t), cudaMemcpyHostToDevice, c.stream));
+            state->stage_nvme_wave_h2d(work.pair_token, h_pair_tok.data(),
+                                       n_sel * sizeof(int32_t), c.stream);
+            state->stage_nvme_wave_h2d(work.pair_dst, h_pair_dst.data(),
+                                       n_sel * sizeof(int32_t), c.stream);
 
             const std::size_t tier_idx = static_cast<std::size_t>(lw.expert_tier_index);
             const int avail_slots = std::max(
@@ -320,13 +318,10 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                 const int32_t n_tiles = static_cast<int32_t>(wave_tiles.size());
                 SEPPIA_CHECK(n_tiles <= work.max_tiles,
                              "deepseek::run_layer_moe: wave tiles exceed RouteWork capacity");
-                perf::state().note("pageable_h2d",
-                                   "deepseek::run_layer_moe: NVMe wave tiles use pageable H2D");
-                CUDA_CHECK(cudaMemcpyAsync(work.tiles, wave_tiles.data(),
+                state->stage_nvme_wave_h2d(work.tiles, wave_tiles.data(),
                                            wave_tiles.size() * sizeof(kernels::moe::TileDesc),
-                                           cudaMemcpyHostToDevice, c.stream));
-                CUDA_CHECK(cudaMemcpyAsync(work.tiles_n, &n_tiles, sizeof(int32_t),
-                                           cudaMemcpyHostToDevice, c.stream));
+                                           c.stream);
+                state->stage_nvme_wave_h2d(work.tiles_n, &n_tiles, sizeof(int32_t), c.stream);
                 kernels::moe::wgemm_gate_up(lw.experts, x_u16, tokens, work, act_u16, pol,
                                             c.stream);
                 kernels::moe::wgemm_down(lw.experts, act_u16, tokens, work, down_u16, pol,

@@ -1844,6 +1844,67 @@ bool test_topk_nonfinite(const GpuContext& ctx) {
     return ok;
 }
 
+bool test_combine_edge_cases(const GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    auto check_case = [&](int tokens, int hidden, int top_k, int down_shift_u16, bool alias_out,
+                          const char* tag) {
+        const std::size_t n_down = sz(tokens, top_k, hidden);
+        const std::size_t n_out = sz(tokens, hidden);
+        const auto down_f = randn_bf16(rng, n_down, 0.7);
+        const auto wts = rand_uniform_vec(rng, sz(tokens, top_k), 0.05, 0.4);
+        std::vector<uint16_t> down_pad(static_cast<std::size_t>(down_shift_u16) + n_down, 0u);
+        const auto down_u16 = to_bf16(down_f);
+        std::copy(down_u16.begin(), down_u16.end(), down_pad.begin() + down_shift_u16);
+
+        DeviceArray<uint16_t> d_down(down_pad);
+        DeviceArray<float> d_wts(wts);
+        DeviceArray<uint16_t> d_out(n_out);
+        uint16_t* const down_ptr = d_down.get() + down_shift_u16;
+        uint16_t* const out_ptr = alias_out ? down_ptr : d_out.get();
+
+        moe::Shape sh{};
+        sh.hidden = hidden;
+        sh.top_k = top_k;
+        moe::combine(down_ptr, d_wts.get(), tokens, out_ptr, ctx.stream.get(), sh);
+        ctx.sync();
+
+        std::vector<uint16_t> got_u16;
+        if (alias_out) {
+            const auto all_u16 = d_down.download();
+            got_u16.assign(all_u16.begin() + down_shift_u16,
+                           all_u16.begin() + down_shift_u16 + static_cast<std::ptrdiff_t>(n_out));
+        } else {
+            got_u16 = d_out.download();
+        }
+        int mismatches = 0;
+        for (int t = 0; t < tokens; ++t) {
+            for (int c = 0; c < hidden; ++c) {
+                float acc = 0.0f;
+                for (int k = 0; k < top_k; ++k) {
+                    const std::size_t off = (static_cast<std::size_t>(t) * top_k + k) * hidden + c;
+                    const float p = down_f[off] * wts[static_cast<std::size_t>(t) * top_k + k];
+                    acc = (k == 0) ? p : (acc + p);
+                }
+                const uint16_t exp = __bfloat16_as_ushort(__float2bfloat16_rn(acc));
+                if (got_u16[static_cast<std::size_t>(t) * hidden + c] != exp) ++mismatches;
+            }
+        }
+        if (mismatches > 0) {
+            std::fprintf(stderr, "FAIL combine_edge %s: mismatches=%d\n", tag, mismatches);
+            ok = false;
+        } else {
+            std::printf("PASS combine_edge %s\n", tag);
+        }
+    };
+
+    check_case(16, 2048, 8, 0, false, "aligned_top8_discard");
+    check_case(16, 2048, 4, 0, false, "aligned_top4_discard");
+    check_case(1, 2048, 8, 0, true, "alias_down_eq_out");
+    check_case(8, 2048, 8, 8, false, "unaligned_16B_offset");
+    check_case(8, 104, 8, 0, false, "non64_hidden");
+    return ok;
+}
+
 bool test_arbitrary_decode(const GpuContext& ctx, Rng& rng, const moe::Shape& sh,
                            const ExpertMatrix& w13, const ExpertMatrix& w2,
                            weights::GateUpLayout layout, int m, bool test_conv = false) {
@@ -3988,6 +4049,7 @@ int main(int argc, char** argv) {
         {
             Rng arb_rng(20261207);
             ok &= test_arbitrary_route_topk_combine(ctx, arb_rng);
+            ok &= test_combine_edge_cases(ctx, arb_rng);
             ok &= test_topk_nonfinite(ctx);
             auto run_arb = [&](const moe::Shape& sh, G layout, std::initializer_list<F> fmts,
                                bool conv_on_bf16 = false, double sd = 0.03) {

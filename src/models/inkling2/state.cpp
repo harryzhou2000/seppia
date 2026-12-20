@@ -669,8 +669,10 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
                                cudaMemcpyHostToDevice, stream));
     cuda::sync_setup(stream);
 
-    if (auto pin = cuda::try_pin(static_cast<std::size_t>(sc->max_prefill_chunk) * sizeof(int32_t));
-        pin && pin->is_pinned()) {
+    constexpr std::size_t k_token_stage_max_bytes = std::size_t{2} << 20;
+    const std::size_t tok_stage_bytes = std::min(
+        static_cast<std::size_t>(sc->max_prefill_chunk) * sizeof(int32_t), k_token_stage_max_bytes);
+    if (auto pin = cuda::try_pin(tok_stage_bytes); pin && pin->is_pinned()) {
         sc->token_stage_host = std::move(*pin);
         sc->token_stage_done = cuda::Event::create(cudaEventDisableTiming);
     }

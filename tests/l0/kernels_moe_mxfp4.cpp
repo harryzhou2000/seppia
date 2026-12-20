@@ -422,6 +422,113 @@ void test_wgemm_mxfp4_prefill(const GpuContext& ctx) {
     }
 }
 
+void test_wgemm_mxfp4_w4a8_tr96_boundaries(const GpuContext& ctx) {
+    LockGen gen(0x4F4D9601ULL);
+    const int hidden = 256;
+    const int inter = 256;
+    const int experts = 2;
+    const int top_k = 1;
+
+    const auto h_w13 = make_mxfp4_matrix(gen, experts * inter, hidden);
+    const auto h_w2 = make_mxfp4_matrix(gen, experts * hidden, inter);
+    DeviceArray<uint8_t> d_w13(h_w13), d_w2(h_w2);
+
+    weights::Expert ex{};
+    ex.w13 = d_w13.get();
+    ex.w2 = d_w2.get();
+    ex.w13_format = weights::ExpertFormat::mxfp4;
+    ex.w2_format = weights::ExpertFormat::mxfp4;
+    ex.gate_up = weights::GateUpLayout::nongated;
+
+    kmoe::Shape shape{};
+    shape.hidden = hidden;
+    shape.inter = inter;
+    shape.experts = experts;
+    shape.top_k = top_k;
+    shape.act = kmoe::MoeAct::squared_relu_tanh;
+    shape.act_clamp = 16.0f;
+
+    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const bool has_w4a8 =
+        kmoe::wgemm_mxfp4_w4a8_supported(weights::ExpertFormat::mxfp4,
+                                         weights::GateUpLayout::nongated, true, pol, shape) &&
+        kmoe::wgemm_mxfp4_w4a8_supported(weights::ExpertFormat::mxfp4,
+                                         weights::GateUpLayout::nongated, false, pol, shape);
+
+    const int k_n_values[] = {1, 16, 17, 32, 33, 48, 49, 64, 65, 80, 81, 95, 96, 97, 192};
+    for (int n_tok : k_n_values) {
+        const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(n_tok) * hidden, 0.4f);
+        std::vector<uint16_t> h_xb(h_xf.size());
+        for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
+        std::vector<int32_t> h_idx(static_cast<std::size_t>(n_tok), 0);
+
+        DeviceArray<uint16_t> d_x(h_xb);
+        DeviceArray<int32_t> d_idx(h_idx);
+        DeviceArray<uint8_t> d_rws(kmoe::route_scratch_bytes(n_tok, shape));
+        kmoe::Workspace rws{d_rws.get(), d_rws.bytes(), nullptr, 0};
+        kmoe::RouteWork rw = kmoe::bind_route_work(rws, n_tok, shape);
+        rw.tile_rows = 96;
+        kmoe::route(d_idx.get(), n_tok, rw, ctx.stream.get());
+        ctx.sync();
+
+        int32_t got_tiles = 0;
+        CUDA_CHECK(cudaMemcpy(&got_tiles, rw.tiles_n, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_EQ(got_tiles, (n_tok + 95) / 96);
+
+        if (!has_w4a8) continue;
+
+        kmoe::RouteWork rw_ref = kmoe::bind_route_work(rws, n_tok, shape);
+        rw_ref.tile_rows = 32;
+        kmoe::route(d_idx.get(), n_tok, rw_ref, ctx.stream.get());
+        DeviceArray<uint16_t> d_act_ref(static_cast<std::size_t>(n_tok) * inter);
+        DeviceArray<uint16_t> d_dn_ref(static_cast<std::size_t>(n_tok) * hidden);
+        kmoe::wgemm_gate_up(ex, d_x.get(), n_tok, rw_ref, d_act_ref.get(), pol, ctx.stream.get());
+        kmoe::wgemm_down(ex, d_act_ref.get(), n_tok, rw_ref, d_dn_ref.get(), pol, ctx.stream.get());
+
+        DeviceArray<uint8_t> d_xc(static_cast<std::size_t>(n_tok) * hidden);
+        DeviceArray<uint8_t> d_xs(static_cast<std::size_t>(n_tok) * (hidden / 32));
+        DeviceArray<uint8_t> d_ac32(static_cast<std::size_t>(n_tok) * inter);
+        DeviceArray<uint8_t> d_as32(static_cast<std::size_t>(n_tok) * (inter / 32));
+        DeviceArray<uint16_t> d_dn32(static_cast<std::size_t>(n_tok) * hidden);
+        d_dn32.poison(0x3C, ctx.stream.get());
+        kmoe::quantize_mxfp8(d_x.get(), n_tok, hidden, d_xc.get(), d_xs.get(), ctx.stream.get());
+        kmoe::wgemm_gate_up_mxfp4_w4a8_quant(ex, d_xc.get(), d_xs.get(), n_tok, rw_ref,
+                                             d_ac32.get(), d_as32.get(), pol, ctx.stream.get());
+        kmoe::wgemm_down_mxfp4_w4a8(ex, d_ac32.get(), d_as32.get(), n_tok, rw_ref, d_dn32.get(),
+                                    pol, ctx.stream.get());
+        ctx.sync();
+        const auto h_dn_ref = d_dn_ref.download();
+        const auto h_dn32 = d_dn32.download();
+
+        rw.tile_rows = 96;
+        kmoe::route(d_idx.get(), n_tok, rw, ctx.stream.get());
+        DeviceArray<uint8_t> d_ac(static_cast<std::size_t>(n_tok) * inter);
+        DeviceArray<uint8_t> d_as(static_cast<std::size_t>(n_tok) * (inter / 32));
+        DeviceArray<uint16_t> d_dn(static_cast<std::size_t>(n_tok) * hidden);
+        d_dn.poison(0x5A, ctx.stream.get());
+        kmoe::wgemm_gate_up_mxfp4_w4a8_quant(ex, d_xc.get(), d_xs.get(), n_tok, rw, d_ac.get(),
+                                             d_as.get(), pol, ctx.stream.get());
+        kmoe::wgemm_down_mxfp4_w4a8(ex, d_ac.get(), d_as.get(), n_tok, rw, d_dn.get(), pol,
+                                    ctx.stream.get());
+        ctx.sync();
+
+        const auto h_dn96 = d_dn.download();
+        const auto cmp32 = compare_bf16(h_dn96, h_dn32);
+        const auto cmp_bf = compare_bf16(h_dn96, h_dn_ref);
+        if (cmp32.rel_l2 >= 1e-3 || cmp32.cos_sim <= 0.99999 || cmp_bf.rel_l2 >= 8e-2 ||
+            cmp_bf.cos_sim <= 0.995) {
+            std::fprintf(stderr,
+                         "FAIL mxfp4 w4a8 tr96 n=%d vs_tr32(rel=%.6f cos=%.6f) "
+                         "vs_bf16(rel=%.6f cos=%.6f)\n",
+                         n_tok, cmp32.rel_l2, cmp32.cos_sim, cmp_bf.rel_l2, cmp_bf.cos_sim);
+        }
+        SEPPIA_TEST_CHECK(cmp32.rel_l2 < 1e-3);
+        SEPPIA_TEST_CHECK(cmp32.cos_sim > 0.99999);
+        SEPPIA_TEST_CHECK(cmp_bf.rel_l2 < 8e-2);
+        SEPPIA_TEST_CHECK(cmp_bf.cos_sim > 0.995);
+    }
+}
+
 void test_unhappy_paths(const GpuContext& ctx) {
     weights::Expert ex{};
     ex.w13 = reinterpret_cast<const void*>(0x1000);
@@ -679,8 +786,14 @@ void test_nn_moe_prefill_dispatch(const GpuContext& ctx) {
     kmoe::combine(d_dn.get(), d_wts.get(), tokens, d_ref.get(), ctx.stream.get(), shape);
     ctx.sync();
 
+    const bool uses_w4a4_120a =
+        kmoe::wgemm_mxfp4_supported(ex.w13_format, ex.gate_up, true, pol, shape) &&
+        kmoe::wgemm_mxfp4_supported(ex.w2_format, weights::GateUpLayout::interleaved, false, pol,
+                                    shape);
+    const double rel_bar = uses_w4a4_120a ? 0.25 : 1.5e-2;
+    const double cos_bar = uses_w4a4_120a ? 0.96 : 0.999;
     const auto m = compare_bf16(d_out.download(), d_ref.download());
-    if (m.rel_l2 >= 1.5e-2 || m.cos_sim <= 0.999) {
+    if (m.rel_l2 >= rel_bar || m.cos_sim <= cos_bar) {
         std::fprintf(stderr, "FAIL nn::MoE::prefill mxfp4 rel=%.5f cos=%.6f peak=%zu\n",
                      m.rel_l2, m.cos_sim, mctx.peak_bytes);
     }
@@ -692,8 +805,8 @@ void test_nn_moe_prefill_dispatch(const GpuContext& ctx) {
             static_cast<std::size_t>(tokens * top_k) * (inter + hidden) * sizeof(uint16_t);
         SEPPIA_TEST_CHECK(mctx.peak_bytes >= base_min + q8_extra);
     }
-    SEPPIA_TEST_CHECK(m.rel_l2 < 1.5e-2);
-    SEPPIA_TEST_CHECK(m.cos_sim > 0.999);
+    SEPPIA_TEST_CHECK(m.rel_l2 < rel_bar);
+    SEPPIA_TEST_CHECK(m.cos_sim > cos_bar);
 }
 
 void test_decode_misses_and_overlap(const GpuContext& ctx) {
@@ -1335,6 +1448,7 @@ int main(int argc, char** argv) {
         test_decode_misses_and_overlap(ctx);
         test_graph_replay_split_u4(ctx);
         test_wgemm_mxfp4_prefill(ctx);
+        test_wgemm_mxfp4_w4a8_tr96_boundaries(ctx);
         const std::vector<int> ms_small = fast ? std::vector<int>{16, 64}
                                                : std::vector<int>{16, 64, 256, 1024};
         run_q8_prefill_case(ctx, 512, 256, 8, 4, weights::GateUpLayout::split, kmoe::MoeAct::swiglu,

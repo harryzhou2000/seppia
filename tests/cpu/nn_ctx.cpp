@@ -320,7 +320,14 @@ void test_measure_linear_and_mlp() {
         SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{4 * 128 * 2});
         nn::Ctx mc_add = nn::Ctx::measure();
         lin.add_to(mc_add, x, y);
-        SEPPIA_TEST_EQ(mc_add.total_bytes(), std::size_t{4 * 128 * 4});
+        SEPPIA_TEST_EQ(mc_add.total_bytes(), std::size_t{0});
+
+        const __nv_bfloat16 dummy_bias{};
+        lin.bias = &dummy_bias;
+        nn::Ctx mc_add_bias = nn::Ctx::measure();
+        lin.add_to(mc_add_bias, x, y);
+        SEPPIA_TEST_EQ(mc_add_bias.total_bytes(), std::size_t{4 * 128 * 4 + 4 * 128 * 2});
+        lin.bias = nullptr;
     }
 
     {
@@ -456,11 +463,12 @@ void test_pruned_unembed_eligibility() {
     const std::int32_t dummy_map = 0;
 
     for (F fmt : {F::bf16, F::fp8, F::int8, F::int4, F::q4_0, F::q5_0, F::q8_0, F::q2_k, F::q3_k,
-                  F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs, F::mxfp4, F::nvfp4}) {
+                  F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs, F::mxfp4, F::nvfp4, F::mxfp8,
+                  F::mxfp8_block32}) {
         SEPPIA_TEST_CHECK(kernels::head::pruned::supports_format(fmt, L::row_major));
     }
-    for (F fmt : {F::exl3, F::mxfp8, F::mxfp8_block32, F::fp8_block, F::q4_1, F::q5_1, F::q2_0,
-                  F::iq1_s, F::iq1_m, F::iq2_xxs, F::iq2_xs, F::iq2_s, F::iq3_xxs, F::iq3_s}) {
+    for (F fmt : {F::exl3, F::fp8_block, F::q4_1, F::q5_1, F::q2_0, F::iq1_s, F::iq1_m, F::iq2_xxs,
+                  F::iq2_xs, F::iq2_s, F::iq3_xxs, F::iq3_s}) {
         SEPPIA_TEST_CHECK(!kernels::head::pruned::supports_format(fmt, L::row_major));
     }
 
@@ -492,7 +500,7 @@ void test_pruned_unembed_eligibility() {
             w.scales = &dummy_scale;
             check_head(w, fmt == F::q8_0);
         }
-        for (F fmt : {F::fp8, F::int8}) {
+        for (F fmt : {F::fp8, F::int8, F::mxfp8, F::mxfp8_block32}) {
             weights::Dense w{};
             w.data = &dummy_data;
             w.rows = 1024;

@@ -169,6 +169,7 @@ class Loop {
         int split_to_save = 0;
         int next_split_idx = 0;
         bool split_is_intermediate = false;
+        bool split_is_prompt_end = false;
         bool is_final = false;
     };
 

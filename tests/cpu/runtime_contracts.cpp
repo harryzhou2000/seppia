@@ -532,8 +532,13 @@ void test_six_families_five_presets_zero_flag_chain() {
             const models::ElasticCtxBounds bounds = models::resolve_elastic_ctx_bounds(
                 pres.pool, bspec.page_tokens, mp.fitted_ctx_tokens);
             SEPPIA_TEST_EQ(bounds.reserved_ctx_tokens, mp.fitted_ctx_tokens);
-            if (expect_grow && mp.fitted_ctx_tokens >= 8192) {
-                SEPPIA_TEST_CHECK(bounds.initial_mapped_ctx_tokens <= 2048);
+            if (expect_grow && mp.fitted_ctx_tokens >= gpu::k_kv_grow_steady_tokens) {
+                SEPPIA_TEST_CHECK(bounds.initial_mapped_ctx_tokens <=
+                                  gpu::k_kv_grow_steady_tokens);
+                if (mp.fitted_ctx_tokens > gpu::k_kv_grow_steady_tokens) {
+                    SEPPIA_TEST_CHECK(bounds.initial_mapped_ctx_tokens <
+                                      bounds.reserved_ctx_tokens);
+                }
                 std::vector<int32_t> p4194(4194, 11);
                 plan::validate(Prompt{p4194, {}}, 16, Sampling{}, bounds.reserved_ctx_tokens,
                                resolved.profile.prefill_chunk_tokens, false, {}, false);

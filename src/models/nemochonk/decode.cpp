@@ -72,6 +72,14 @@ bool can_use_cached_decode(const LatentMoeWeights& moe_w, int rows, int top_k) n
            rows * top_k <= moe_w.cache.live_slots + moe_w.cache.fetch_scratch_slots;
 }
 
+bool is_side_stream_safe_dense(const weights::Dense& w) noexcept {
+    using F = weights::DenseFormat;
+    if (w.format == F::exl3) return true;
+    if (w.layout != weights::DenseLayout::row_major) return false;
+    return w.format == F::fp8 || w.format == F::fp8_block || w.format == F::mxfp8 ||
+           w.format == F::mxfp8_block32 || w.format == F::nvfp4;
+}
+
 std::size_t dense_l2_warm_bytes(const weights::Dense& d) noexcept {
     if (d.data == nullptr || d.rows <= 0 || d.cols <= 0) return 0;
     if (d.format == weights::DenseFormat::bf16) {
@@ -824,8 +832,48 @@ void NemochonkRuntime::run_latent_moe_exec(
         }
     }
 
-    run_sqrelu_mlp(c, moe_w.shared_w1, moe_w.shared_w2, arch.act_clamp, x_shared, x_shared_q8,
-                   shared_out, facts(), paths());
+    const bool wide_resident_fmt =
+        (moe_w.experts.w13_format == weights::ExpertFormat::mxfp4 &&
+         moe_w.experts.w2_format == weights::ExpertFormat::mxfp4) ||
+        moe_w.experts.w13_format == weights::ExpertFormat::exl3;
+    const int max_resident_rows = wide_resident_fmt ? 16 : k_max_decode_m;
+    const bool cached_dec =
+        !is_prefill && !use_spill_moe && can_use_cached_decode(moe_w, rows, model_.top_k);
+    const bool resident_dec =
+        !is_prefill && !use_spill_moe && !moe_w.cache.active() && rows <= max_resident_rows;
+    const bool use_decode_path =
+        spill_decode_path || (pre_idx_remapped != nullptr && pre_wts != nullptr) ||
+        resident_dec || cached_dec;
+    const bool overlap_shared =
+        !is_prefill && use_decode_path && !use_spill_moe &&
+        state_->shared_stream_.get() != nullptr &&
+        is_side_stream_safe_dense(moe_w.shared_w1) &&
+        is_side_stream_safe_dense(moe_w.shared_w2);
+
+    std::optional<PrefetchJoinGuard> shared_guard;
+    if (overlap_shared) {
+        nn::Ctx shared_m = nn::Ctx::measure();
+        run_sqrelu_mlp(shared_m, moe_w.shared_w1, moe_w.shared_w2, arch.act_clamp, x_shared,
+                       x_shared_q8, shared_out, facts(), paths());
+        auto shared_ws = c.alloc_ws(shared_m.peak_bytes);
+        if (!c.is_measuring()) {
+            CUDA_CHECK(cudaEventRecord(state_->ev_shared_start_.get(),
+                                       static_cast<cudaStream_t>(c.stream)));
+            CUDA_CHECK(cudaStreamWaitEvent(static_cast<cudaStream_t>(state_->shared_stream_.get()),
+                                           state_->ev_shared_start_.get(), 0));
+            nn::Ctx c_shared = nn::Ctx::over(
+                shared_ws.data, shared_ws.bytes,
+                static_cast<cudaStream_t>(state_->shared_stream_.get()));
+            run_sqrelu_mlp(c_shared, moe_w.shared_w1, moe_w.shared_w2, arch.act_clamp, x_shared,
+                           x_shared_q8, shared_out, facts(), paths());
+            CUDA_CHECK(cudaEventRecord(state_->ev_shared_done_.get(),
+                                       static_cast<cudaStream_t>(state_->shared_stream_.get())));
+            shared_guard.emplace(c.stream, state_->ev_shared_done_.get());
+        }
+    } else {
+        run_sqrelu_mlp(c, moe_w.shared_w1, moe_w.shared_w2, arch.act_clamp, x_shared, x_shared_q8,
+                       shared_out, facts(), paths());
+    }
 
     ensure_x_lat();
 
@@ -859,18 +907,6 @@ void NemochonkRuntime::run_latent_moe_exec(
     };
 
     auto lat_norm = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
-    const bool wide_resident_fmt =
-        (moe_w.experts.w13_format == weights::ExpertFormat::mxfp4 &&
-         moe_w.experts.w2_format == weights::ExpertFormat::mxfp4) ||
-        moe_w.experts.w13_format == weights::ExpertFormat::exl3;
-    const int max_resident_rows = wide_resident_fmt ? 16 : k_max_decode_m;
-    const bool cached_dec =
-        !is_prefill && !use_spill_moe && can_use_cached_decode(moe_w, rows, model_.top_k);
-    const bool resident_dec =
-        !is_prefill && !use_spill_moe && !moe_w.cache.active() && rows <= max_resident_rows;
-    const bool use_decode_path =
-        spill_decode_path || (pre_idx_remapped != nullptr && pre_wts != nullptr) ||
-        resident_dec || cached_dec;
 
     if (use_decode_path) {
         auto lat_out_f32 = c.alloc<float>(rows, arch.moe_latent_dim);

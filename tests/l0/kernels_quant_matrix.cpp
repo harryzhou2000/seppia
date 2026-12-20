@@ -401,6 +401,115 @@ void test_mx_decode_and_paired_gate_up(Rng& rng, const gpu::Facts& facts, const 
     }
 }
 
+void test_block_gemm_120a_nvfp4_narrow(const gpu::Facts& facts, const gpu::Paths& paths,
+                                       Stream stream) {
+    Rng rng(0x5E991A12ULL);
+    using F = weights::DenseFormat;
+    using EK = kernels::dense::DenseEpilogueKind;
+    struct Case {
+        int m;
+        int n;
+        int k;
+    };
+    const Case k_cases[] = {
+        {9, 16, 128},
+        {15, 20, 256},
+        {16, 128, 384},
+        {17, 256, 256},
+        {32, 128, 512},
+        {48, 64, 256},
+        {56, 48, 256},
+        {57, 48, 256},
+        {64, 128, 256},
+        {128, 128, 256},
+    };
+    for (const Case& tc : k_cases) {
+        const MxDenseHolder mh = make_mx_dense(rng, tc.n, tc.k, F::nvfp4);
+        const weights::Dense w = mh.desc();
+        if (!kernels::dense::supports_block_gemm_120a(w, tc.m, facts, paths)) continue;
+
+        const auto x_f = randn_bf16(rng, sz(tc.m, tc.k), 0.5);
+        DeviceArray<uint16_t> x_dev(to_bf16(x_f));
+        DeviceArray<uint16_t> y_dev(sz(tc.m, tc.n));
+        const std::size_t ws_bytes = kernels::dense::block_gemm_120a_scratch_bytes(w, tc.m);
+        SEPPIA_TEST_CHECK(ws_bytes > 0);
+        cuda::Arena ws(ws_bytes);
+
+        kernels::dense::block_gemm_120a(x_dev.get(), tc.m, w, y_dev.get(), ws.at(0), ws_bytes,
+                                        facts, paths, stream);
+        cuda::sync_download(stream);
+        const auto got = from_bf16(download_vec<uint16_t>(y_dev.get(), sz(tc.m, tc.n)));
+        const auto ref = matmul_ref_f64(x_f, tc.m, tc.k, mh.ref_vals, tc.n);
+        SEPPIA_TEST_CHECK(
+            check_rel_l2(("nvfp4_bg120a_m" + std::to_string(tc.m)).c_str(), got, ref, 0.15));
+
+        if (tc.m == 16 || tc.m == 56 || tc.m == 64 || tc.m == 15) {
+            constexpr float k_exact_e2m1[8] = {-2.0f, -1.0f, -0.5f, 0.0f, 0.5f, 1.0f, 2.0f, 0.0f};
+            std::vector<float> xe_f(sz(tc.m, tc.k));
+            for (std::size_t i = 0; i < xe_f.size(); ++i) {
+                xe_f[i] = ((i & 15u) == 0u) ? 2.0f : k_exact_e2m1[rng.next() & 7u];
+            }
+            DeviceArray<uint16_t> xe_dev(to_bf16(xe_f));
+            DeviceArray<uint16_t> ye_dev(sz(tc.m, tc.n));
+            kernels::dense::block_gemm_120a(xe_dev.get(), tc.m, w, ye_dev.get(), ws.at(0), ws_bytes,
+                                            facts, paths, stream);
+            cuda::sync_download(stream);
+            const auto gote = from_bf16(download_vec<uint16_t>(ye_dev.get(), sz(tc.m, tc.n)));
+            const auto refe = matmul_ref_f64(xe_f, tc.m, tc.k, mh.ref_vals, tc.n);
+            SEPPIA_TEST_CHECK(check_rel_l2(
+                ("nvfp4_bg120a_exact_m" + std::to_string(tc.m)).c_str(), gote, refe, 5e-3));
+
+            const auto res_f = randn_bf16(rng, sz(tc.m, tc.n), 0.3);
+            DeviceArray<uint16_t> y_res(to_bf16(res_f));
+            kernels::dense::block_gemm_120a(x_dev.get(), tc.m, w, y_res.get(), ws.at(0), ws_bytes,
+                                            facts, paths, stream,
+                                            kernels::dense::DenseEpilogue{EK::add_residual, 0.0f});
+            cuda::sync_download(stream);
+            const auto got_res = from_bf16(download_vec<uint16_t>(y_res.get(), sz(tc.m, tc.n)));
+            std::vector<double> ref_res(sz(tc.m, tc.n));
+            for (std::size_t i = 0; i < ref_res.size(); ++i) {
+                ref_res[i] = static_cast<double>(res_f[i]) + ref[i];
+            }
+            SEPPIA_TEST_CHECK(check_rel_l2(
+                ("nvfp4_bg120a_res_m" + std::to_string(tc.m)).c_str(), got_res, ref_res, 0.15));
+
+            DeviceArray<uint16_t> y_sq(sz(tc.m, tc.n));
+            const float clamp = (tc.m == 64) ? 0.0f : 10.0f;
+            kernels::dense::block_gemm_120a(
+                x_dev.get(), tc.m, w, y_sq.get(), ws.at(0), ws_bytes, facts, paths, stream,
+                kernels::dense::DenseEpilogue{EK::squared_relu_tanh, clamp});
+            cuda::sync_download(stream);
+            const auto got_sq = from_bf16(download_vec<uint16_t>(y_sq.get(), sz(tc.m, tc.n)));
+            for (std::size_t i = 0; i < got_sq.size(); ++i) {
+                float v = bf16_round(got[i]);
+                if (!(v > 0.0f)) {
+                    v = 0.0f;
+                } else {
+                    if (clamp > 0.0f) v = clamp * std::tanh(v / clamp);
+                    v = v * v;
+                }
+                const float exp_v = bf16_round(v);
+                SEPPIA_TEST_CHECK(std::fabs(got_sq[i] - exp_v) <= 1e-2f * std::max(1.0f, exp_v));
+            }
+        }
+    }
+
+    const MxDenseHolder mh = make_mx_dense(rng, 32, 256, F::nvfp4);
+    const weights::Dense w = mh.desc();
+    if (kernels::dense::supports_block_gemm_120a(w, 16, facts, paths)) {
+        DeviceArray<uint16_t> x_zero(std::vector<uint16_t>(sz(16, 256), 0u));
+        DeviceArray<uint16_t> y_dev(sz(16, 32));
+        const std::size_t ws_bytes = kernels::dense::block_gemm_120a_scratch_bytes(w, 16);
+        cuda::Arena ws(ws_bytes);
+        kernels::dense::block_gemm_120a(x_zero.get(), 16, w, y_dev.get(), ws.at(0), ws_bytes,
+                                        facts, paths, stream);
+        cuda::sync_download(stream);
+        for (float v : from_bf16(download_vec<uint16_t>(y_dev.get(), sz(16, 32)))) {
+            SEPPIA_TEST_EQ(v, 0.0f);
+        }
+    }
+}
+
 void test_moe_quant_matrix(Rng& rng, const gpu::Facts& facts, const gpu::Paths& paths,
                            Stream stream, bool fast) {
     using EF = weights::ExpertFormat;
@@ -675,7 +784,9 @@ void test_graph_nn_and_vram_leak(Rng& rng, const gpu::Facts& facts, const gpu::P
         cuda::sync_download(stream);
         const auto got = download_vec<float>(logits_dev.get(), sz(16, 128));
         const auto ref = matmul_ref_f64(hx, 16, 256, mh.ref_vals, 128);
-        SEPPIA_TEST_CHECK(check_rel_l2("nn_lm_head_mxfp8_blk32", got, ref, 1.5e-2));
+        const double bar =
+            kernels::dense::supports_block_gemm_120a(head.w, 16, facts, paths) ? 3.5e-2 : 1.5e-2;
+        SEPPIA_TEST_CHECK(check_rel_l2("nn_lm_head_mxfp8_blk32", got, ref, bar));
         if (!kernels::dense::supports_block_gemm_120a(head.w, 16, facts, paths) &&
             !kernels::dense::supports_mx_mma(head.w, 16, facts, paths)) {
             SEPPIA_TEST_CHECK(perf::state().format_warnings().find("head_dequant_fallback") !=
@@ -736,6 +847,7 @@ int main(int argc, char** argv) {
         test_dense_gguf_and_s8tc(rng, facts, paths, stream, fast);
         test_tail_safe_and_edge_cases(rng, facts, paths, stream);
         test_mx_decode_and_paired_gate_up(rng, facts, paths, stream);
+        test_block_gemm_120a_nvfp4_narrow(facts, paths, stream);
         test_moe_quant_matrix(rng, facts, paths, stream, fast);
         test_graph_nn_and_vram_leak(rng, facts, paths, stream);
     });

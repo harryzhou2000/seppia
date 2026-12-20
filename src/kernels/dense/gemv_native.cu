@@ -827,10 +827,11 @@ namespace detail {
 
 void launch_native_gemv(const void* x_bf16, int m, int k, const weights::Dense& w,
                         float* out_f32, uint16_t* out_bf16, const gpu::Facts& facts,
-                        const gpu::Paths& paths, Stream stream) {
+                        const gpu::Paths& paths, Stream stream, DenseEpilogue epi) {
     auto make = [&](auto mc) {
         constexpr int k_m = std::decay_t<decltype(mc)>::value;
-        return GemvEpi<k_m>{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16};
+        return GemvEpi<k_m>{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16,
+                            epi};
     };
     if (k == 256) {
         dispatch_gemv<256, 256, 2, 2, GemvEpi, false>(w, m, facts, paths, stream, make);

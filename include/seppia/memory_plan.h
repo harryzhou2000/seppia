@@ -21,6 +21,7 @@ namespace seppia::gpu {
 inline constexpr std::size_t k_cublas_prewarm_bytes = std::size_t{180} << 20;
 inline constexpr std::size_t k_dense_fp8_repack_reserve_bytes = std::size_t{564} << 20;
 inline constexpr std::size_t k_kv_grow_headroom_bytes = std::size_t{128} << 20;
+inline constexpr int k_kv_grow_steady_tokens = 8192;
 
 constexpr std::size_t kv_grow_overhead_bytes(std::size_t target_kv_bytes,
                                              std::size_t initial_kv_bytes,

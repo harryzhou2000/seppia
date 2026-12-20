@@ -177,13 +177,14 @@ struct GemvEpi {
     int rows;
     float* out_f32;
     uint16_t* out_bf16;
+    DenseEpilogue epi = {};
 
     __device__ __forceinline__ int input_of(int) const { return 0; }
     __device__ __forceinline__ const __nv_bfloat16* x_of(int) const { return x; }
 
     __device__ __forceinline__ void store1(int row, int m, float v) const {
         const std::size_t off = static_cast<std::size_t>(m) * rows + row;
-        if (out_bf16 != nullptr) out_bf16[off] = f32_to_bf16_bits(v);
+        if (out_bf16 != nullptr) store_dense_bf16(out_bf16, off, v, epi);
         else out_f32[off] = round_bf16(v);
     }
 };
@@ -645,14 +646,14 @@ void launch_dp4a_or_tile_head(const weights::Dense& w, int m, const void* x_bf16
                               int sms, bool use_pdl, bool use_l2, Stream stream);
 void launch_dp4a_or_tile_gemv(const weights::Dense& w, int m, const void* x_bf16,
                               float* out_f32, uint16_t* out_bf16, int sms, bool use_pdl,
-                              bool use_l2, Stream stream);
+                              bool use_l2, Stream stream, DenseEpilogue epi = {});
 void launch_dp4a_gemv_prepared(const weights::Dense& w, int m, const Q8ScratchDev& q8,
                                const void* x_bf16, uint16_t* out_bf16, int sms, bool use_pdl,
                                bool use_l2, Stream stream);
 
 void launch_native_gemv(const void* x_bf16, int m, int k, const weights::Dense& w,
                         float* out_f32, uint16_t* out_bf16, const gpu::Facts& facts,
-                        const gpu::Paths& paths, Stream stream);
+                        const gpu::Paths& paths, Stream stream, DenseEpilogue epi = {});
 
 void fp8_a16_proj(const void* xin_bf16, int m, const weights::Dense& w, const int* segments,
                   int nseg, float* out, const gpu::Facts& facts, const gpu::Paths& paths,

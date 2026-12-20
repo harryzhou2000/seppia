@@ -438,6 +438,34 @@ __device__ __forceinline__ void store_u32_cs(void* p, uint32_t v) {
 #endif
 }
 
+__device__ __forceinline__ void discard_128b(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("discard.global.L2 [%0], 128;" :: "l"(ptr) : "memory");
+#else
+    (void)ptr;
+#endif
+}
+
+__device__ __forceinline__ void discard_range_128b(const void* base, std::size_t bytes, int tid,
+                                                   int stride_threads) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const std::uintptr_t beg = reinterpret_cast<std::uintptr_t>(base);
+    const std::uintptr_t end = beg + bytes;
+    const std::uintptr_t first = (beg + 127u) & ~std::uintptr_t{127u};
+    const std::uintptr_t last = end & ~std::uintptr_t{127u};
+    const std::uintptr_t step = static_cast<std::uintptr_t>(stride_threads) * 128u;
+    for (std::uintptr_t addr = first + static_cast<std::uintptr_t>(tid) * 128u; addr < last;
+         addr += step) {
+        discard_128b(reinterpret_cast<const void*>(addr));
+    }
+#else
+    (void)base;
+    (void)bytes;
+    (void)tid;
+    (void)stride_threads;
+#endif
+}
+
 __device__ __forceinline__ int32_t ld_ro_weight_i32(const int32_t* ptr) { return __ldg(ptr); }
 
 __device__ __forceinline__ uint32_t ld_ro_weight_u32(const uint32_t* ptr) { return __ldg(ptr); }

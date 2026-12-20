@@ -207,7 +207,7 @@ __device__ __forceinline__ float dot_sb256_4l_smem(
 }
 
 template <int kH, int kI, ExpertFormat k_fmt, bool k_split, bool k_softcap, l2::Evict E>
-__global__ void __launch_bounds__(256, k_fmt == ExpertFormat::q6_k ? 2 : 3)
+__global__ void __launch_bounds__(256, k_fmt == ExpertFormat::q6_k ? 3 : 4)
 moe_up_q8_m1_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                          const uint8_t* __restrict__ w, uint16_t* __restrict__ out) {
     static_assert(kH == 2048 && k_topk == 8);
@@ -243,11 +243,6 @@ moe_up_q8_m1_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
         return k_split ? (ebase + kI + col) : (ebase + 2 * col + 1);
     };
 
-    Sb256Raw4L<k_fmt> r_gate{};
-    if (task0 < k_total_tasks) {
-        r_gate = load_sb256_raw_4l<k_fmt, E>(w + gate_row(task0 >> 3) * k_rb, sb, g, pol);
-    }
-
     quantize_q8_1_coop<256, 1, kH, k_need_sum>(x, 1, q_qs, q_d, q_sum);
     __syncthreads();
 
@@ -260,16 +255,20 @@ moe_up_q8_m1_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
 #pragma unroll 1
     for (int task = task0; task < k_total_tasks; task += stride) {
         const int col = task >> 3;
-        const Sb256Raw4L<k_fmt> r_up =
-            load_sb256_raw_4l<k_fmt, E>(w + up_row(col) * k_rb, sb, g, pol);
-        const float dg = warp_sum(dot_sb256_4l_smem<k_fmt, k_blocks, k_need_sum>(
-            r_gate, sb, g, sb_base, q_qs[0], q_d[0], q_sum.v[0]));
-        const int next_task = task + stride;
-        if (next_task < k_total_tasks) {
-            r_gate = load_sb256_raw_4l<k_fmt, E>(w + gate_row(next_task >> 3) * k_rb, sb, g, pol);
+        float dg;
+        {
+            const Sb256Raw4L<k_fmt> r_gate =
+                load_sb256_raw_4l<k_fmt, E>(w + gate_row(col) * k_rb, sb, g, pol);
+            dg = warp_sum(dot_sb256_4l_smem<k_fmt, k_blocks, k_need_sum>(
+                r_gate, sb, g, sb_base, q_qs[0], q_d[0], q_sum.v[0]));
         }
-        const float du = warp_sum(dot_sb256_4l_smem<k_fmt, k_blocks, k_need_sum>(
-            r_up, sb, g, sb_base, q_qs[0], q_d[0], q_sum.v[0]));
+        float du;
+        {
+            const Sb256Raw4L<k_fmt> r_up =
+                load_sb256_raw_4l<k_fmt, E>(w + up_row(col) * k_rb, sb, g, pol);
+            du = warp_sum(dot_sb256_4l_smem<k_fmt, k_blocks, k_need_sum>(
+                r_up, sb, g, sb_base, q_qs[0], q_d[0], q_sum.v[0]));
+        }
         if (lane == 0) {
             out[static_cast<std::size_t>(slot) * kI + col] =
                 f32_to_bf16_bits(swiglu_act<k_softcap>(dg, du));

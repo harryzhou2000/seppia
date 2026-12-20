@@ -1290,6 +1290,83 @@ void test_loop_min_checkpoint_gate() {
         Prompt{.ids = long_b}, 4, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
     SEPPIA_TEST_CHECK(slb.reuse == ReuseMode::checkpoint);
     SEPPIA_TEST_EQ(slb.reused_tokens, 64);
+
+    {
+        models::BatchSpec hspec{};
+        hspec.branch_mode = models::BranchMode::checkpointed;
+        hspec.page_tokens = 16;
+        hspec.min_prefix_align_tokens = 16;
+        hspec.max_slots = 4;
+        hspec.recommended_max_slots = 4;
+        hspec.max_kv_pages = 8192;
+        hspec.mapped_kv_pages = 8192;
+        hspec.checkpoint_slots = 12;
+
+        FakeBatchRuntime hrt(hspec, 131072);
+        hrt.init_batch_pool({4, 8192, 8192, 12, 0});
+        engine::LoopConfig hcfg{};
+        hcfg.prefill_chunk_tokens = 2048;
+        engine::Loop hloop(hrt, nullptr, nullptr, hcfg);
+
+        std::vector<int32_t> p64k(65536);
+        for (int i = 0; i < 65536; ++i) p64k[static_cast<std::size_t>(i)] = 1000 + i;
+        (void)hloop.generate(Prompt{.ids = p64k}, 2, Sampling{}, {},
+                             [](std::span<const int32_t>) { return true; });
+
+        std::vector<int32_t> div12k(p64k.begin(), p64k.begin() + 12288);
+        div12k.push_back(999999);
+        const GenerateStats s12 = hloop.generate(
+            Prompt{.ids = div12k}, 2, Sampling{}, {},
+            [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_CHECK(s12.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_CHECK(s12.reused_tokens >= 8192);
+        SEPPIA_TEST_CHECK(static_cast<int>(div12k.size()) - s12.reused_tokens <= 4096);
+
+        std::vector<int32_t> div50k(p64k.begin(), p64k.begin() + 50000);
+        div50k.push_back(888888);
+        const GenerateStats s50 = hloop.generate(
+            Prompt{.ids = div50k}, 2, Sampling{}, {},
+            [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_CHECK(s50.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(s50.reused_tokens, 49152);
+
+        const GenerateStats s_exact = hloop.generate(
+            Prompt{.ids = p64k}, 2, Sampling{}, {},
+            [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_CHECK(s_exact.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_CHECK(static_cast<int>(p64k.size()) - s_exact.reused_tokens <= 16);
+    }
+
+    {
+        models::BatchSpec c2_spec{};
+        c2_spec.branch_mode = models::BranchMode::checkpointed;
+        c2_spec.page_tokens = 16;
+        c2_spec.min_prefix_align_tokens = 16;
+        c2_spec.max_slots = 4;
+        c2_spec.recommended_max_slots = 4;
+        c2_spec.max_kv_pages = 4096;
+        c2_spec.mapped_kv_pages = 4096;
+        c2_spec.checkpoint_slots = 2;
+
+        FakeBatchRuntime c2_rt(c2_spec, 65536);
+        c2_rt.init_batch_pool({4, 4096, 4096, 2, 0});
+        engine::LoopConfig c2_cfg{};
+        c2_cfg.prefill_chunk_tokens = 2048;
+        engine::Loop c2_loop(c2_rt, nullptr, nullptr, c2_cfg);
+
+        std::vector<int32_t> p48k(49152);
+        for (int i = 0; i < 49152; ++i) p48k[static_cast<std::size_t>(i)] = 3000 + i;
+        (void)c2_loop.generate(Prompt{.ids = p48k}, 2, Sampling{}, {},
+                               [](std::span<const int32_t>) { return true; });
+
+        std::vector<int32_t> div36k(p48k.begin(), p48k.begin() + 36000);
+        div36k.push_back(777777);
+        const GenerateStats s36 = c2_loop.generate(
+            Prompt{.ids = div36k}, 2, Sampling{}, {},
+            [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_CHECK(s36.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(s36.reused_tokens, 32768);
+    }
 }
 
 class FakeHostRamStore final : public tier::Store {
@@ -4647,6 +4724,22 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
         const plan::PoolPlanResult tight = plan::pool(in);
         SEPPIA_TEST_EQ(tight.pool.max_slots, 8);
         SEPPIA_TEST_CHECK(tight.pool.checkpoint_slots >= 1);
+
+        in.target_ctx_tokens = 32768;
+        in.free_vram_bytes = 4700u * k_mib;
+        in.vram_reserve_bytes = 1036u * k_mib;
+        in.requested_max_batch_slots = 0;
+        in.use_multi_slot_spec = false;
+        in.kv_elastic_reclaimable_bytes = 0;
+        in.kv_grow = false;
+        in.kv_initial_mapped_pages = 0;
+        const plan::PoolPlanResult res_no_grow = plan::pool(in);
+
+        in.kv_grow = true;
+        in.kv_initial_mapped_pages = 128;
+        const plan::PoolPlanResult res_grow_floor = plan::pool(in);
+        SEPPIA_TEST_CHECK(res_grow_floor.pool.checkpoint_slots <=
+                          res_no_grow.pool.checkpoint_slots);
     }
 }
 

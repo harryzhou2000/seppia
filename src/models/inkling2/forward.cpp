@@ -1497,13 +1497,23 @@ void Inkling2Runtime::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualB
     if (c.is_measuring()) return;
 
     const std::size_t tok_bytes = static_cast<std::size_t>(t_len) * sizeof(int32_t);
-    if (scratch_->token_stage_host) {
-        if (scratch_->token_stage_busy) cuda::sync_stage(scratch_->token_stage_done);
-        std::memcpy(scratch_->token_stage_host.data(), chunk_tokens.data(), tok_bytes);
-        CUDA_CHECK(cudaMemcpyAsync(tokens_i32.data, scratch_->token_stage_host.data(), tok_bytes,
-                                   cudaMemcpyHostToDevice, c.stream));
-        scratch_->token_stage_done.record(c.stream);
-        scratch_->token_stage_busy = true;
+    if (scratch_->token_stage_host && scratch_->token_stage_host.bytes() >= sizeof(int32_t)) {
+        const std::size_t cap_bytes =
+            (scratch_->token_stage_host.bytes() / sizeof(int32_t)) * sizeof(int32_t);
+        const auto* src = reinterpret_cast<const std::byte*>(chunk_tokens.data());
+        auto* dst = reinterpret_cast<std::byte*>(tokens_i32.data);
+        for (std::size_t off = 0; off < tok_bytes; off += cap_bytes) {
+            const std::size_t chunk = std::min(cap_bytes, tok_bytes - off);
+            if (scratch_->token_stage_busy) {
+                cuda::sync_stage(scratch_->token_stage_done);
+                scratch_->token_stage_busy = false;
+            }
+            std::memcpy(scratch_->token_stage_host.data(), src + off, chunk);
+            CUDA_CHECK(cudaMemcpyAsync(dst + off, scratch_->token_stage_host.data(), chunk,
+                                       cudaMemcpyHostToDevice, c.stream));
+            scratch_->token_stage_done.record(c.stream);
+            scratch_->token_stage_busy = true;
+        }
     } else {
         perf::state().note("pageable_h2d", "inkling2::prefill: token stage fell back to pageable");
         CUDA_CHECK(cudaMemcpyAsync(tokens_i32.data, chunk_tokens.data(), tok_bytes,

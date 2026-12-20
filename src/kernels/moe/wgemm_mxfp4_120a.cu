@@ -6,6 +6,7 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "kernels/common/l2.cuh"
 #include "kernels/moe/wgemm_mx_common.cuh"
 
 #include <cmath>
@@ -115,7 +116,7 @@ struct WgemmMxfp4W4A8Cfg {
     static constexpr int k_loop_bytes = k_off_w_sc + k_w_sc_bytes;
     static constexpr int k_epi_bytes = k_tm * 136 * static_cast<int>(sizeof(uint16_t));
     static constexpr int k_smem_bytes = k_loop_bytes > k_epi_bytes ? k_loop_bytes : k_epi_bytes;
-    static_assert(k_tm == 32 || k_tm == 64);
+    static_assert(k_tm == 32 || k_tm == 64 || k_tm == 96);
     static_assert(k_smem_bytes <= 49152);
 };
 
@@ -158,16 +159,29 @@ __device__ __forceinline__ void mma_mxfp4_row_x4(float (&row_acc)[4][4], const u
 #if SEPPIA_HAS_SM120_FAMILY
 template <int k_kk, int k_mt, int k_nt>
 __device__ __forceinline__ void mxfp4_w4a8_nstep(const uint32_t (&a0)[4], const uint32_t (&a1)[4],
+                                                 const uint32_t (&a2)[4],
                                                  const unsigned char* w_smem, int warp_n, int g_id,
-                                                 int c, uint32_t sfa, uint32_t sfb,
-                                                 float (&acc)[k_mt][4][4]) {
+                                                 int c, uint32_t sfa0, uint32_t sfa1, uint32_t sfb,
+                                                 int live_mt, float (&acc)[k_mt][4][4]) {
     const int w_row = warp_n * 32 + k_nt * 8 + g_id;
     const uint32_t x = *reinterpret_cast<const uint32_t*>(w_smem + w_row * 64 + k_kk * 16 + c * 4);
     const uint32_t b0 = (x & 0x0F0F0F0Fu) << 2;
     const uint32_t b1 = (x >> 2) & 0x3C3C3C3Cu;
-    mma_m16n8k32_w4a8<k_kk, 0, k_kk, k_nt>(acc[0][k_nt], a0, b0, b1, sfa, sfb);
-    if constexpr (k_mt == 2) {
-        mma_m16n8k32_w4a8<k_kk, 1, k_kk, k_nt>(acc[1][k_nt], a1, b0, b1, sfa, sfb);
+    mma_m16n8k32_w4a8<k_kk, 0, k_kk, k_nt>(acc[0][k_nt], a0, b0, b1, sfa0, sfb);
+    if constexpr (k_mt >= 2) {
+        if (live_mt >= 2) {
+            mma_m16n8k32_w4a8<k_kk, 1, k_kk, k_nt>(acc[1][k_nt], a1, b0, b1, sfa0, sfb);
+        }
+    } else {
+        (void)a1;
+    }
+    if constexpr (k_mt >= 3) {
+        if (live_mt >= 3) {
+            mma_m16n8k32_w4a8<k_kk, 0, k_kk, k_nt>(acc[2][k_nt], a2, b0, b1, sfa1, sfb);
+        }
+    } else {
+        (void)a2;
+        (void)sfa1;
     }
 }
 #endif
@@ -175,37 +189,48 @@ __device__ __forceinline__ void mxfp4_w4a8_nstep(const uint32_t (&a0)[4], const 
 template <int k_kk, int k_mt>
 __device__ __forceinline__ void mxfp4_w4a8_kstep(uint32_t a_base, uint32_t a_off0,
                                                  const unsigned char* w_smem, int warp_n, int g_id,
-                                                 int c, uint32_t sfa, uint32_t sfb,
-                                                 float (&acc)[k_mt][4][4]) {
+                                                 int c, uint32_t sfa0, uint32_t sfa1, uint32_t sfb,
+                                                 int live_mt, float (&acc)[k_mt][4][4]) {
     constexpr uint32_t k_xor = static_cast<uint32_t>(k_kk << 5);
     const uint32_t a_k = a_base + (a_off0 ^ k_xor);
     uint32_t a0[4];
     ldmatrix_x4(a0, a_k);
     uint32_t a1[4];
-    if constexpr (k_mt == 2) {
-        ldmatrix_x4(a1, a_k + 2048u);
+    if constexpr (k_mt >= 2) {
+        if (live_mt >= 2) ldmatrix_x4(a1, a_k + 2048u);
+    }
+    uint32_t a2[4];
+    if constexpr (k_mt >= 3) {
+        if (live_mt >= 3) ldmatrix_x4(a2, a_k + 4096u);
     }
 #if SEPPIA_HAS_SM120_FAMILY
-    mxfp4_w4a8_nstep<k_kk, k_mt, 0>(a0, a1, w_smem, warp_n, g_id, c, sfa, sfb, acc);
-    mxfp4_w4a8_nstep<k_kk, k_mt, 1>(a0, a1, w_smem, warp_n, g_id, c, sfa, sfb, acc);
-    mxfp4_w4a8_nstep<k_kk, k_mt, 2>(a0, a1, w_smem, warp_n, g_id, c, sfa, sfb, acc);
-    mxfp4_w4a8_nstep<k_kk, k_mt, 3>(a0, a1, w_smem, warp_n, g_id, c, sfa, sfb, acc);
+    mxfp4_w4a8_nstep<k_kk, k_mt, 0>(a0, a1, a2, w_smem, warp_n, g_id, c, sfa0, sfa1, sfb, live_mt,
+                                    acc);
+    mxfp4_w4a8_nstep<k_kk, k_mt, 1>(a0, a1, a2, w_smem, warp_n, g_id, c, sfa0, sfa1, sfb, live_mt,
+                                    acc);
+    mxfp4_w4a8_nstep<k_kk, k_mt, 2>(a0, a1, a2, w_smem, warp_n, g_id, c, sfa0, sfa1, sfb, live_mt,
+                                    acc);
+    mxfp4_w4a8_nstep<k_kk, k_mt, 3>(a0, a1, a2, w_smem, warp_n, g_id, c, sfa0, sfa1, sfb, live_mt,
+                                    acc);
 #else
     (void)w_smem;
     (void)warp_n;
     (void)g_id;
     (void)c;
-    (void)sfa;
+    (void)sfa0;
+    (void)sfa1;
     (void)sfb;
+    (void)live_mt;
     (void)acc;
     (void)a1;
+    (void)a2;
 #endif
 }
 
 template <int k_tm, int k_mt>
 __device__ __forceinline__ void store_wgemm_sqrelu_mxfp8_epilogue(
     const float (&acc)[k_mt][4][4], int sub_n, int sub_pb, int n0, int warp_m, int warp_n, int lane,
-    const WgemmMxArgs& g) {
+    int live_mt, const WgemmMxArgs& g) {
     constexpr int k_warp_m = k_tm / 2;
     const int g_id = lane >> 2;
     const int c = lane & 3;
@@ -216,6 +241,7 @@ __device__ __forceinline__ void store_wgemm_sqrelu_mxfp8_epilogue(
 
 #pragma unroll
     for (int mt = 0; mt < k_mt; ++mt) {
+        if (mt >= live_mt) break;
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
             const int row = m_base + mt * 16 + g_id + half * 8;
@@ -271,10 +297,10 @@ wgemm_mxfp4_w4a8_120a_kernel(const WgemmMxArgs g) {
     const int blk = static_cast<int>(blockIdx.x);
     const int tile_idx = blk / ntiles_n;
     if (tile_idx >= *g.w.tiles_n) return;
-    const TileDesc tile = g.w.tiles[tile_idx];
-    const int e = tile.expert;
-    const int pb_all = tile.pair_begin;
-    const int n_all = tile.pairs;
+    const TileDesc* const tile_p = g.w.tiles + tile_idx;
+    const int e = tile_p->expert;
+    const int pb_all = tile_p->pair_begin;
+    const int n_all = tile_p->pairs;
     if (n_all <= 0) return;
     const int n_tile = blk % ntiles_n;
     const int n0 = n_tile * k_tn;
@@ -307,8 +333,11 @@ wgemm_mxfp4_w4a8_120a_kernel(const WgemmMxArgs g) {
     const uint32_t a_off0 = swizzle_128(warp_m * C::k_warp_m + (lane & 15), lane >> 4);
     const uint32_t w_sc_off = static_cast<uint32_t>((warp_n * 32 + c * 8 + g_id) * 4);
     const uint32_t a_sc_off0 =
-        (k_tm == 32) ? static_cast<uint32_t>((warp_m * 16 + (c & 1) * 8 + g_id) * 4)
-                     : static_cast<uint32_t>((warp_m * 32 + (c >> 1) * 16 + (c & 1) * 8 + g_id) * 4);
+        (k_tm == 32)
+            ? static_cast<uint32_t>((warp_m * 16 + (c & 1) * 8 + g_id) * 4)
+            : static_cast<uint32_t>((warp_m * C::k_warp_m + (c >> 1) * 16 + (c & 1) * 8 + g_id) * 4);
+    const uint32_t a_sc_off1 =
+        static_cast<uint32_t>((warp_m * C::k_warp_m + 32 + (c & 1) * 8 + g_id) * 4);
 
     for (int m_sub = 0; m_sub < n_all; m_sub += k_tm) {
         const int pb = pb_all + m_sub;
@@ -364,7 +393,8 @@ wgemm_mxfp4_w4a8_120a_kernel(const WgemmMxArgs g) {
             }
         }
 
-        const bool warp_active = (warp_m * C::k_warp_m) < n;
+        const int warp_rows_valid = n - warp_m * C::k_warp_m;
+        const int live_mt = warp_rows_valid > 0 ? ((warp_rows_valid + 15) >> 4) : 0;
         uint32_t a_rd = 0u;
         uint32_t a_wr = static_cast<uint32_t>(C::k_a_stage_bytes);
 
@@ -389,16 +419,29 @@ wgemm_mxfp4_w4a8_120a_kernel(const WgemmMxArgs g) {
             }
             cp_async_commit();
 
-            if (warp_active) {
+            if (live_mt > 0) {
                 const uint32_t a_base = smem_base + a_rd;
                 const unsigned char* a_ptr = smem + a_rd;
                 const uint32_t sfb = *reinterpret_cast<const uint32_t*>(w_sc_smem + w_sc_off);
-                const uint32_t sfa =
+                const uint32_t sfa0 =
                     *reinterpret_cast<const uint32_t*>(a_ptr + C::k_a_bytes + a_sc_off0);
-                mxfp4_w4a8_kstep<0, C::k_mt>(a_base, a_off0, w_smem, warp_n, g_id, c, sfa, sfb, acc);
-                mxfp4_w4a8_kstep<1, C::k_mt>(a_base, a_off0, w_smem, warp_n, g_id, c, sfa, sfb, acc);
-                mxfp4_w4a8_kstep<2, C::k_mt>(a_base, a_off0, w_smem, warp_n, g_id, c, sfa, sfb, acc);
-                mxfp4_w4a8_kstep<3, C::k_mt>(a_base, a_off0, w_smem, warp_n, g_id, c, sfa, sfb, acc);
+                uint32_t sfa1 = 0u;
+                if constexpr (C::k_mt >= 3) {
+                    if (live_mt >= 3) {
+                        sfa1 =
+                            *reinterpret_cast<const uint32_t*>(a_ptr + C::k_a_bytes + a_sc_off1);
+                    }
+                } else {
+                    (void)a_sc_off1;
+                }
+                mxfp4_w4a8_kstep<0, C::k_mt>(a_base, a_off0, w_smem, warp_n, g_id, c, sfa0, sfa1,
+                                             sfb, live_mt, acc);
+                mxfp4_w4a8_kstep<1, C::k_mt>(a_base, a_off0, w_smem, warp_n, g_id, c, sfa0, sfa1,
+                                             sfb, live_mt, acc);
+                mxfp4_w4a8_kstep<2, C::k_mt>(a_base, a_off0, w_smem, warp_n, g_id, c, sfa0, sfa1,
+                                             sfb, live_mt, acc);
+                mxfp4_w4a8_kstep<3, C::k_mt>(a_base, a_off0, w_smem, warp_n, g_id, c, sfa0, sfa1,
+                                             sfb, live_mt, acc);
             }
             a_rd = ring_step(a_rd, static_cast<uint32_t>(C::k_a_stage_bytes), C::k_as);
             __syncthreads();
@@ -407,15 +450,19 @@ wgemm_mxfp4_w4a8_120a_kernel(const WgemmMxArgs g) {
         cp_async_wait<0>();
         __syncthreads();
         if constexpr (k_emit_mx8) {
-            if (warp_active) {
+            if (live_mt > 0) {
                 store_wgemm_sqrelu_mxfp8_epilogue<k_tm, C::k_mt>(acc, n, pb, n0, warp_m, warp_n,
-                                                                 lane, g);
+                                                                 lane, live_mt, g);
             }
             __syncthreads();
         } else {
             store_wgemm_mx_epilogue<k_mode, k_tm, C::k_mt, false, k_is_up>(
                 smem, acc, n, pb, n0, tid, warp_m, warp_n, lane, g);
         }
+    }
+    if constexpr (k_mode == WgemmMode::down) {
+        discard_down_tile_a_codes(smem, g.w.tiles, tile_idx, ntiles_n, g.a_codes, pb_all, n_all,
+                                  static_cast<std::size_t>(k_cols), tid, k_nt);
     }
 }
 
@@ -436,10 +483,10 @@ wgemm_mxfp4_120a_kernel(const WgemmMxArgs g) {
     const int blk = static_cast<int>(blockIdx.x);
     const int tile_idx = blk / ntiles_n;
     if (tile_idx >= *g.w.tiles_n) return;
-    const TileDesc tile = g.w.tiles[tile_idx];
-    const int e = tile.expert;
-    const int pb = tile.pair_begin;
-    const int n = tile.pairs;
+    const TileDesc* const tile_p = g.w.tiles + tile_idx;
+    const int e = tile_p->expert;
+    const int pb = tile_p->pair_begin;
+    const int n = tile_p->pairs;
     if (n <= 0) return;
     const int n_tile = blk % ntiles_n;
     const int n0 = n_tile * k_tn;
@@ -614,6 +661,10 @@ wgemm_mxfp4_120a_kernel(const WgemmMxArgs g) {
     store_wgemm_mx_epilogue<k_mode, k_tm, C::k_mt, k_softcap, k_nongated>(smem, acc, n, pb, n0,
                                                                           tid, warp_m, warp_n,
                                                                           lane, g);
+    if constexpr (k_mode == WgemmMode::down) {
+        discard_down_tile_a_codes(smem, g.w.tiles, tile_idx, ntiles_n, g.a_codes, pb, n,
+                                  static_cast<std::size_t>(a_code_rb), tid, k_nt);
+    }
 }
 
 template <WgemmMode k_mode>
@@ -684,7 +735,7 @@ bool wgemm_mxfp4_w4a8_supported(ExpertFormat format, GateUpLayout layout, bool i
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? shape.inter : shape.hidden;
     if (k <= 0 || n <= 0 || (k % 128) != 0 || (n % k_tn) != 0) return false;
-    return fast_smem_fits(policy, WgemmMxfp4W4A8Cfg<64>::k_smem_bytes);
+    return fast_smem_fits(policy, WgemmMxfp4W4A8Cfg<96>::k_smem_bytes);
 }
 
 void quantize_mxfp4(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_codes,
@@ -739,12 +790,13 @@ void wgemm_gate_up_mxfp4_w4a8_quant(const Expert& expert, const uint8_t* x_codes
                      (reinterpret_cast<std::uintptr_t>(act_mx_codes) & 15u) == 0u,
                  tag);
     int tr = 0;
-    const int grid = plan_wgemm_grid<WgemmMode::up, false>(tokens, work, tr, tag, expert.gate_up);
+    const int grid =
+        plan_wgemm_grid<WgemmMode::up, false, true>(tokens, work, tr, tag, expert.gate_up);
     const WgemmMxArgs g{static_cast<const uint8_t*>(expert.w13), nullptr, x_codes, x_scales, work,
                         nullptr, act_mx_codes, act_mx_scales, work.shape.hidden, work.shape.inter,
                         work.shape.hidden};
     dispatch_bool(tr == 32, [&](auto tr32_c) {
-        constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 64;
+        constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 96;
         launch_dyn_smem(wgemm_mxfp4_w4a8_120a_kernel<WgemmMode::up, k_tm, true>, grid,
                         WgemmMxfp4W4A8Cfg<k_tm>::k_smem_bytes, stream, g);
     });
@@ -769,13 +821,13 @@ void wgemm_down_mxfp4_w4a8(const Expert& expert, const uint8_t* act_codes,
                      (reinterpret_cast<std::uintptr_t>(down_bf16) & 15u) == 0u,
                  tag);
     int tr = 0;
-    const int grid =
-        plan_wgemm_grid<WgemmMode::down, false>(tokens, work, tr, tag, GateUpLayout::interleaved);
+    const int grid = plan_wgemm_grid<WgemmMode::down, false, true>(tokens, work, tr, tag,
+                                                                   GateUpLayout::interleaved);
     const WgemmMxArgs g{static_cast<const uint8_t*>(expert.w2), nullptr, act_codes, act_scales, work,
                         down_bf16, nullptr, nullptr, work.shape.hidden, work.shape.inter,
                         work.shape.inter};
     dispatch_bool(tr == 32, [&](auto tr32_c) {
-        constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 64;
+        constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 96;
         launch_dyn_smem(wgemm_mxfp4_w4a8_120a_kernel<WgemmMode::down, k_tm, false>, grid,
                         WgemmMxfp4W4A8Cfg<k_tm>::k_smem_bytes, stream, g);
     });

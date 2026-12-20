@@ -175,7 +175,7 @@ void compute_ref_logits_and_argmax(const GpuContext& ctx, int m, int rows, int c
                                    std::vector<int32_t>& ref_argmax) {
     ref_logits.assign(sz(m, rows), 0.0f);
     ref_argmax.assign(sz(m), 0);
-    if (m <= 8) {
+    if (m <= 8 || !dense::supports_gemv(w_desc, std::min(8, m))) {
         for (int mi = 0; mi < m; ++mi) {
             for (int r = 0; r < rows; ++r) {
                 double acc = 0.0;
@@ -583,10 +583,39 @@ void run_synthetic_all_formats_suite(const GpuContext& ctx, bool fast) {
             verify_pruned_exactness(ctx, rng, dm.desc(), dm.ref_f32(), idx, h, 1e-4f, fast);
         }
         for (F fmt : {F::q4_0, F::q5_0, F::q8_0, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs,
-                      F::mxfp4}) {
+                      F::mxfp4, F::mxfp8, F::mxfp8_block32}) {
             const DenseMat dm = make_dense(rng, rows, cols, fmt, 0.03, true, 13, 77, GgufProfile::pruned);
             const std::vector<float> ref_w = dm.ref_f32();
             verify_pruned_exactness(ctx, rng, dm.desc(), ref_w, idx, h, 1e-4f, fast);
+            if (fmt == F::mxfp8 || fmt == F::mxfp8_block32) {
+                SEPPIA_TEST_CHECK(
+                    !head::pruned::supports_format(fmt, weights::DenseLayout::s8tc_16x32));
+                weights::Dense no_sc = dm.desc();
+                no_sc.scales = nullptr;
+                SEPPIA_TEST_CHECK(!head::pruned::supports_weights(no_sc));
+                if (cols == 2048) {
+                    PrunedHarness h_wide(rows, cols, false, 16);
+                    for (auto mode : {head::pruned::MmaMode::b1_xor, head::pruned::MmaMode::s8}) {
+                        if (mode == head::pruned::MmaMode::b1_xor && ctx.facts.cc_major >= 10) {
+                            continue;
+                        }
+                        const auto idx_m = h_wide.idx(0, mode);
+                        head::pruned::build(dm.desc(), idx_m, ctx.stream.get());
+                        for (int m_w : {1, 4, 8, 16}) {
+                            const auto x_bf16 = to_bf16(make_boosted_queries(
+                                rng, m_w, rows, cols, ref_w, 0.5, 12.0f, false, true, true));
+                            DeviceArray<uint16_t> x_dev(x_bf16);
+                            std::vector<float> ref_logits;
+                            std::vector<int32_t> ref_argmax;
+                            compute_ref_logits_and_argmax(ctx, m_w, rows, cols, ref_w, x_bf16,
+                                                          x_dev, dm.desc(), ref_logits, ref_argmax);
+                            check_pruned_argmax_and_topk(ctx, x_dev, m_w, rows, dm.desc(), idx_m,
+                                                         h_wide, ref_logits, ref_argmax, {1, 8},
+                                                         1e-4f);
+                        }
+                    }
+                }
+            }
             if (fmt == F::q8_0) {
                 const SplitQ8Weight w_sp = split_q8_weight(ctx, dm.desc());
                 verify_pruned_exactness(ctx, rng, w_sp.desc, ref_w, idx, h, 1e-4f, fast);

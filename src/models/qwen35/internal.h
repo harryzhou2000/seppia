@@ -411,6 +411,8 @@ struct State {
     int prefill_tok_ring_slot = 0;
     int prefill_tok_cap = 0;
     cuda::PinnedHost prefill_embed_pinned;
+    cuda::Event ev_prefill_embed_done;
+    bool prefill_embed_in_flight = false;
     std::size_t prefill_embed_cap_bytes = 0;
     cuda::PinnedHost spec_io_pinned;
     int32_t* host_draft_count = nullptr;

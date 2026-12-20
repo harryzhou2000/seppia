@@ -111,12 +111,12 @@ inline bool fast_smem_fits(const LaunchPolicy& policy, int smem_bytes) noexcept 
     return smem_bytes <= limit_bytes;
 }
 
-template <WgemmMode k_mode, bool k_allow_n_tail = false>
+template <WgemmMode k_mode, bool k_allow_n_tail = false, bool k_allow_tr96 = false>
 inline int plan_wgemm_grid(int tokens, const RouteWork& work, int& tr, const char* tag,
                            GateUpLayout layout = GateUpLayout::interleaved) {
     constexpr bool k_is_up = k_mode == WgemmMode::up;
     tr = work.tile_rows > 0 ? work.tile_rows : tile_rows(tokens);
-    SEPPIA_CHECK(tr == 32 || tr == 128, tag);
+    SEPPIA_CHECK(tr == 32 || tr == 128 || (k_allow_tr96 && tr == 96), tag);
     const Shape& s = work.shape;
     SEPPIA_CHECK(s.hidden > 0 && s.inter > 0 && s.experts > 0 && s.top_k > 0, tag);
     const int row_tiles = (tokens * s.top_k + tr - 1) / tr + s.experts;

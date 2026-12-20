@@ -58,6 +58,7 @@ struct CheckpointVictimCandidate {
     bool is_intermediate = false;
     bool is_ancestor = false;
     bool is_redundant = false;
+    bool is_slot_prompt_end = false;
 };
 
 template <class SharedPrefixFn>
@@ -112,6 +113,7 @@ int32_t select_checkpoint_victim(std::span<const CheckpointVictimCandidate> cand
     }
 
     auto victim_tier = [](const CheckpointVictimCandidate& c) noexcept -> int {
+        if (c.is_slot_prompt_end) return 5;
         if (!c.is_ancestor) {
             if (c.is_intermediate) return 0;
             if (c.is_redundant) return 1;
@@ -340,6 +342,7 @@ int32_t KvPool::match_edge_pages_locked(const RadixNode& child, int32_t tok_off,
 
 void KvPool::release_checkpoint_locked(RadixNode& node) noexcept {
     if (node.checkpoint_slot < 0) return;
+    clear_prompt_end_pin_locked(node.checkpoint_slot);
     checkpoint_owner_node_[static_cast<std::size_t>(node.checkpoint_slot)] = k_invalid_node;
     free_checkpoint_slots_.push_back(node.checkpoint_slot);
     node.checkpoint_slot = -1;
@@ -350,6 +353,7 @@ void KvPool::release_seal_checkpoint_locked(int32_t ckpt_id) {
     if (ckpt_id < 0 || ckpt_id >= cfg_.checkpoint_slots) return;
     SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(ckpt_id)];
     if (!ckpt.is_alive) return;
+    clear_prompt_end_pin_locked(ckpt_id);
     for (int32_t pid : ckpt.tail_pages) {
         PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
         require_logic(ps.checkpoint_slot == ckpt_id && ps.refcount == 0 &&
@@ -1134,9 +1138,24 @@ std::vector<int32_t> KvPool::collect_path_pages_locked(int32_t node_id) const {
     return pages;
 }
 
+bool KvPool::is_checkpoint_pinned_by_active_slot_locked(int32_t ckpt_slot) const noexcept {
+    if (ckpt_slot < 0) return false;
+    for (const ActiveSlot& s : slots_) {
+        if (s.is_active && s.prompt_end_ckpt_slot == ckpt_slot) return true;
+    }
+    return false;
+}
+
+void KvPool::clear_prompt_end_pin_locked(int32_t ckpt_slot) noexcept {
+    if (ckpt_slot < 0) return;
+    for (ActiveSlot& s : slots_) {
+        if (s.prompt_end_ckpt_slot == ckpt_slot) s.prompt_end_ckpt_slot = -1;
+    }
+}
+
 KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
     int32_t slot_id, std::span<const int32_t> prefix_tokens,
-    std::span<const tier::ImageDigest> images, bool is_intermediate) {
+    std::span<const tier::ImageDigest> images, bool is_intermediate, bool pin_as_prompt_end) {
     const int32_t prefix_len = static_cast<int32_t>(prefix_tokens.size());
     if (prefix_len <= 0 || (prefix_len % cfg_.page_tokens) != 0) return {};
     const int32_t total_pages = prefix_len / cfg_.page_tokens;
@@ -1166,6 +1185,9 @@ KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
         if (!images_match_prefix(prefix_len, existing.images, images)) continue;
         existing.last_used_tick = ++lru_clock_;
         existing.is_intermediate = existing.is_intermediate && is_intermediate;
+        if (pin_as_prompt_end && !is_intermediate) {
+            slots_[static_cast<std::size_t>(slot_id)].prompt_end_ckpt_slot = c;
+        }
         return KvCheckpointResult{c, false, std::nullopt, {}, {}};
     }
 
@@ -1189,6 +1211,7 @@ KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
                 .tokens = owner_len,
                 .is_intermediate = owner.is_intermediate,
                 .is_ancestor = is_ancestor,
+                .is_slot_prompt_end = is_checkpoint_pinned_by_active_slot_locked(c),
             });
         }
         mark_redundant_candidates(candidates, 4 * cfg_.page_tokens, [&](std::size_t i, std::size_t j) {
@@ -1245,6 +1268,7 @@ KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
             push_free_page_locked(pid);
         }
         victim = SealCheckpoint{};
+        clear_prompt_end_pin_locked(victim_ckpt);
         ckpt_id = victim_ckpt;
     } else {
         return {};
@@ -1272,6 +1296,9 @@ KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
         res.tail_dst_pages.push_back(dst_pid);
     }
 
+    if (pin_as_prompt_end && !is_intermediate) {
+        slots_[static_cast<std::size_t>(slot_id)].prompt_end_ckpt_slot = ckpt_id;
+    }
     res.checkpoint_slot = ckpt_id;
     res.is_newly_attached = true;
     return res;
@@ -1280,12 +1307,13 @@ KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
 KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
                                              std::span<const int32_t> prefix_tokens,
                                              std::span<const tier::ImageDigest> images,
-                                             bool is_intermediate) {
+                                             bool is_intermediate, bool pin_as_prompt_end) {
     std::lock_guard lock(mu_);
     check_slot_active_locked(slot_id, "attach_checkpoint");
     if (cfg_.isolation == tier::CacheIsolation::off || cfg_.checkpoint_slots == 0) return {};
     if (kv::is_sealed(cfg_.kv_format)) {
-        return attach_seal_checkpoint_locked(slot_id, prefix_tokens, images, is_intermediate);
+        return attach_seal_checkpoint_locked(slot_id, prefix_tokens, images, is_intermediate,
+                                             pin_as_prompt_end);
     }
     const ActiveSlot& slot = slots_[static_cast<std::size_t>(slot_id)];
     const int32_t target_id =
@@ -1296,6 +1324,9 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
     target.last_used_tick = ++lru_clock_;
     if (target.checkpoint_slot >= 0) {
         target.is_intermediate_checkpoint = target.is_intermediate_checkpoint && is_intermediate;
+        if (pin_as_prompt_end && !is_intermediate) {
+            slots_[static_cast<std::size_t>(slot_id)].prompt_end_ckpt_slot = target.checkpoint_slot;
+        }
         return KvCheckpointResult{target.checkpoint_slot, false, std::nullopt, {}, {}};
     }
 
@@ -1320,6 +1351,7 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
                 .tokens = node_depth_tokens_locked(owner_id),
                 .is_intermediate = owner.is_intermediate_checkpoint,
                 .is_ancestor = is_strict_ancestor_node_locked(owner_id, target_id),
+                .is_slot_prompt_end = is_checkpoint_pinned_by_active_slot_locked(c),
             });
             candidate_nodes.push_back(owner_id);
         }
@@ -1345,6 +1377,7 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
         owner.checkpoint_slot = -1;
         owner.is_intermediate_checkpoint = false;
         checkpoint_owner_node_[static_cast<std::size_t>(victim_ckpt)] = k_invalid_node;
+        clear_prompt_end_pin_locked(victim_ckpt);
         schedule_evict_if_eligible_locked(owner_id);
         ckpt_id = victim_ckpt;
     }
@@ -1357,6 +1390,9 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
         if (img.start_token < prefix_len) target.checkpoint_images.push_back(img);
     }
     checkpoint_owner_node_[static_cast<std::size_t>(ckpt_id)] = target_id;
+    if (pin_as_prompt_end && !is_intermediate) {
+        slots_[static_cast<std::size_t>(slot_id)].prompt_end_ckpt_slot = ckpt_id;
+    }
     res.checkpoint_slot = ckpt_id;
     res.is_newly_attached = true;
     return res;

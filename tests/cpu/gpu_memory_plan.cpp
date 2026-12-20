@@ -1858,6 +1858,25 @@ void test_elastic_full_24g_1m_and_resident_vs_spill_cliff() {
         SEPPIA_TEST_CHECK(p_seal4.is_feasible);
         SEPPIA_TEST_EQ(p_seal4.fitted_ctx_tokens, 1048576);
     }
+
+    {
+        const gpu::ModelFootprint fp_iq4xs = make_q4_kv_fp(1440 * k_kib, 3100 * k_mib);
+        const std::array<gpu::DeviceSnapshot, 1> dev24{make_dev(0, 24, 23, false, false, true)};
+        const gpu::HostSnapshot host64 = make_host(64, 48, false);
+        gpu::PlanRequest req_32k{};
+        req_32k.kv_format = kv::Format::fp8;
+        req_32k.is_kv_format_explicit = true;
+        req_32k.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 32768};
+        req_32k.kv_grow = true;
+        req_32k.max_decode_m = 4;
+
+        const gpu::MemoryPlan p32 = gpu::plan_memory(dev24, host64, fp_iq4xs, req_32k);
+        assert_plan_conservation(p32, dev24, fp_iq4xs);
+        SEPPIA_TEST_CHECK(p32.is_feasible);
+        SEPPIA_TEST_CHECK(!p32.has_spilled_experts);
+        SEPPIA_TEST_CHECK(p32.kv_initial_mapped_pages > p32.kv_floor_pages);
+        SEPPIA_TEST_CHECK(p32.kv_initial_mapped_pages <= p32.kv_reserved_pages);
+    }
 }
 
 }  // namespace

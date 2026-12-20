@@ -6,6 +6,7 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "kernels/common/l2.cuh"
 #include "kernels/moe/wgemm_mx_common.cuh"
 
 #include <cmath>
@@ -187,10 +188,10 @@ wgemm_mxfp8_120a_kernel(const WgemmMxArgs g) {
     const int blk = static_cast<int>(blockIdx.x);
     const int tile_idx = blk / ntiles_n;
     if (tile_idx >= *g.w.tiles_n) return;
-    const TileDesc tile = g.w.tiles[tile_idx];
-    const int e = tile.expert;
-    const int pb = tile.pair_begin;
-    const int n = tile.pairs;
+    const TileDesc* const tile_p = g.w.tiles + tile_idx;
+    const int e = tile_p->expert;
+    const int pb = tile_p->pair_begin;
+    const int n = tile_p->pairs;
     if (n <= 0) return;
     const int n_tile = blk % ntiles_n;
     const int n0 = n_tile * k_tn;
@@ -382,6 +383,10 @@ wgemm_mxfp8_120a_kernel(const WgemmMxArgs g) {
     __syncthreads();
     store_wgemm_mx_epilogue<k_mode, k_tm, C::k_mt, k_softcap>(smem, acc, n, pb, n0, tid, warp_m,
                                                               warp_n, lane, g);
+    if constexpr (k_mode == WgemmMode::down) {
+        discard_down_tile_a_codes(smem, g.w.tiles, tile_idx, ntiles_n, g.a_codes, pb, n,
+                                  static_cast<std::size_t>(k_cols), tid, k_nt);
+    }
 }
 
 template <ExpertFormat k_f, WgemmMode k_mode>

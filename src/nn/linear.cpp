@@ -168,18 +168,24 @@ bool is_unexpected_dequant_fallback(const weights::Dense& w, int step,
 void run_gemv_chunk(const Linear& lin, Ctx& c, Tensor<const __nv_bfloat16> in, int n,
                     detail::OutKind out_kind, Tensor<__nv_bfloat16> slice_dst,
                     Tensor<float> y_f32, Workspace exl3_ws, Tensor<__nv_bfloat16> y_tmp,
-                    const gpu::Facts& facts, const gpu::Paths& paths) {
+                    kernels::dense::DenseEpilogue req_epi, kernels::dense::DenseEpilogue kernel_epi,
+                    bool fuse_add_h, bool fuse_sqrelu, const gpu::Facts& facts,
+                    const gpu::Paths& paths) {
     const int in_cols = lin.in_features();
     const int out_cols = lin.out_features();
-    if (out_kind == detail::OutKind::write_y) {
+    if (out_kind == detail::OutKind::write_y || fuse_add_h) {
         if (lin.w.format == weights::DenseFormat::exl3) {
             kernels::dense::exl3_gemv(in.data, n, lin.w, nullptr, slice_dst.data, exl3_ws.data,
                                       exl3_ws.bytes, facts.sms, c.stream);
         } else {
             kernels::dense::gemv_bf16(in.data, n, in_cols, lin.w, slice_dst.data, facts, paths,
-                                      c.stream);
+                                      c.stream, kernel_epi);
         }
         if (lin.has_bias()) kernels::norm::add_bias(slice_dst.data, lin.bias, n, out_cols, c.stream);
+        if (req_epi.kind == kernels::dense::DenseEpilogueKind::squared_relu_tanh && !fuse_sqrelu) {
+            kernels::norm::squared_relu_tanh(slice_dst.data, slice_dst.numel(), req_epi.act_clamp,
+                                             c.stream);
+        }
         return;
     }
     if (lin.w.format == weights::DenseFormat::exl3) {
@@ -199,7 +205,14 @@ void run_gemv_chunk(const Linear& lin, Ctx& c, Tensor<const __nv_bfloat16> in, i
 
 void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bfloat16> x,
                 detail::OutKind out_kind, Tensor<__nv_bfloat16> dst_buf,
-                const QuantAct* prefill_act) {
+                const QuantAct* prefill_act, kernels::dense::DenseEpilogue epi = {}) {
+    if (epi.kind == kernels::dense::DenseEpilogueKind::add_residual) {
+        out_kind = detail::OutKind::add_h;
+        epi = {};
+    }
+    SEPPIA_CHECK(!(out_kind == detail::OutKind::add_h &&
+                   epi.kind != kernels::dense::DenseEpilogueKind::none),
+                 "nn::Linear: cannot combine add_to with activation epilogue");
     SEPPIA_CHECK(!norm.active() || prefill_act == nullptr,
                  "nn::Linear: prefill_act cannot be combined with fused RmsNorm");
     const int rows = x.rows;
@@ -273,8 +286,19 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
          (lin.w.format == weights::DenseFormat::bf16 &&
           lin.w.layout == weights::DenseLayout::row_major && lin.w.row_map == nullptr));
     const int bf16_n_pad = pad_bf16_n ? math::align_up(out_cols, 8) : out_cols;
-    const bool need_y_tmp = out_kind == detail::OutKind::add_h && (!use_gemv || lin.has_bias());
-    const bool need_y_f32 = use_gemv && (out_kind != detail::OutKind::write_y);
+    const bool can_fuse_epi =
+        !lin.has_bias() && ((use_gemv && lin.w.format != weights::DenseFormat::exl3) ||
+                            use_mx_mma || use_fp8_a16 || use_block_120a);
+    const bool fuse_add_h = (out_kind == detail::OutKind::add_h) && can_fuse_epi;
+    const bool fuse_sqrelu = (epi.kind == kernels::dense::DenseEpilogueKind::squared_relu_tanh) &&
+                             (out_kind == detail::OutKind::write_y) && can_fuse_epi;
+    const kernels::dense::DenseEpilogue kernel_epi =
+        fuse_add_h ? kernels::dense::DenseEpilogue{kernels::dense::DenseEpilogueKind::add_residual,
+                                                   0.0f}
+                   : (fuse_sqrelu ? epi : kernels::dense::DenseEpilogue{});
+    const bool need_y_tmp =
+        out_kind == detail::OutKind::add_h && !fuse_add_h && (!use_gemv || lin.has_bias());
+    const bool need_y_f32 = use_gemv && (out_kind != detail::OutKind::write_y) && !fuse_add_h;
 
     if (!c.is_measuring() && use_bf16 && is_unexpected_dequant_fallback(lin.w, step, facts)) {
         perf::state().note("dense_dequant_fallback",
@@ -433,11 +457,13 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         auto slice_dst = dst_buf.slice(r0, n);
         if (use_gemv) {
             require_bf16_source();
-            run_gemv_chunk(lin, c, in, n, out_kind, slice_dst, y_f32, exl3_ws, y_tmp, facts, paths);
+            run_gemv_chunk(lin, c, in, n, out_kind, slice_dst, y_f32, exl3_ws, y_tmp, epi,
+                           kernel_epi, fuse_add_h, fuse_sqrelu, facts, paths);
             continue;
         }
 
-        Tensor<__nv_bfloat16> gemm_dst = (out_kind == detail::OutKind::write_y) ? slice_dst : y_tmp;
+        Tensor<__nv_bfloat16> gemm_dst =
+            (out_kind == detail::OutKind::write_y || fuse_add_h) ? slice_dst : y_tmp;
         bool gemm_done = false;
         if (use_bf16_row1) {
             require_bf16_source();
@@ -478,19 +504,19 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         } else if (use_block_120a) {
             require_bf16_source();
             kernels::dense::block_gemm_120a(in.data, n, lin.w, gemm_dst.data, bg_ws.data,
-                                            bg_ws.bytes, facts, paths, c.stream);
+                                            bg_ws.bytes, facts, paths, c.stream, kernel_epi);
             gemm_done = true;
         } else if (use_mx_mma) {
             require_bf16_source();
             const kernels::dense::MxMmaWorkspace mws{mx_mma_ws.data, mx_mma_ws.bytes};
             kernels::dense::mx_mma_bf16(in.data, n, lin.w, gemm_dst.data, facts, paths, c.stream,
-                                        mws);
+                                        mws, kernel_epi);
             gemm_done = true;
         } else if (use_fp8_a16) {
             require_bf16_source();
             const kernels::dense::Fp8A16Workspace fws{fp8_a16_ws.data, fp8_a16_ws.bytes};
             kernels::dense::fp8_a16_bf16(in.data, n, lin.w, gemm_dst.data, out_cols, fws, facts,
-                                         paths, c.stream);
+                                         paths, c.stream, kernel_epi);
             gemm_done = true;
         } else if (use_native_wide) {
             require_bf16_source();
@@ -614,7 +640,11 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             }
         }
         if (lin.has_bias()) kernels::norm::add_bias(gemm_dst.data, lin.bias, n, out_cols, c.stream);
-        if (out_kind == detail::OutKind::add_h) add_inplace(c, slice_dst, y_tmp);
+        if (epi.kind == kernels::dense::DenseEpilogueKind::squared_relu_tanh && !fuse_sqrelu) {
+            kernels::norm::squared_relu_tanh(gemm_dst.data, gemm_dst.numel(), epi.act_clamp,
+                                             c.stream);
+        }
+        if (out_kind == detail::OutKind::add_h && !fuse_add_h) add_inplace(c, slice_dst, y_tmp);
     }
 }
 
@@ -762,6 +792,12 @@ QuantAct prepare_quant_act(Ctx& c, Tensor<const __nv_bfloat16> x,
 void Linear::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y,
                      const QuantAct* prefill_act) const {
     run_linear(*this, c, {}, x, detail::OutKind::write_y, y, prefill_act);
+}
+
+void Linear::forward_with_epilogue(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y,
+                                   kernels::dense::DenseEpilogue epi,
+                                   const QuantAct* prefill_act) const {
+    run_linear(*this, c, {}, x, detail::OutKind::write_y, y, prefill_act, epi);
 }
 
 void Linear::forward(Ctx& c, const RmsNorm<__nv_bfloat16>& norm, Tensor<const __nv_bfloat16> x,

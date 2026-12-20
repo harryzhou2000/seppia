@@ -524,7 +524,8 @@ void route(const int32_t* idx, int tokens, const RouteWork& work, cudaStream_t s
     const Shape& s = work.shape;
     SEPPIA_CHECK(s.experts > 0 && s.top_k > 0, "moe::route: invalid shape");
     const int tr = work.tile_rows > 0 ? work.tile_rows : tile_rows(tokens);
-    SEPPIA_CHECK(tr == 32 || tr == 128, "moe::route: tile_rows must be 32 or 128");
+    SEPPIA_CHECK(tr == 32 || tr == 96 || tr == 128,
+                 "moe::route: tile_rows must be 32, 96, or 128");
     const int need_tiles = (tokens * s.top_k + tr - 1) / tr + s.experts;
     SEPPIA_CHECK(work.max_tiles == 0 || work.max_tiles >= need_tiles,
                  "moe::route: work.tiles capacity too small");

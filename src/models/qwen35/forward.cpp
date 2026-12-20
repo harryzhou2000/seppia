@@ -1446,44 +1446,78 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
     if (weights_->embed_on_host) {
         const auto* base = static_cast<const std::byte*>(weights_->embed.data);
         const std::size_t row_b = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
+        constexpr std::size_t k_embed_stage_max_bytes = std::size_t{2} << 20;
         const std::size_t total_b = static_cast<std::size_t>(n_tok) * row_b;
-        if (total_b > state_->prefill_embed_cap_bytes) {
-            if (auto p = cuda::try_pin(total_b, cuda::k_default_pin_headroom_bytes)) {
+        const std::size_t want_b = std::min(total_b, std::max(row_b, k_embed_stage_max_bytes));
+        if (want_b > state_->prefill_embed_cap_bytes) {
+            if (state_->prefill_embed_in_flight && state_->ev_prefill_embed_done) {
+                cuda::sync_stage(state_->ev_prefill_embed_done);
+                state_->prefill_embed_in_flight = false;
+            }
+            if (auto p = cuda::try_pin(want_b, cuda::k_default_pin_headroom_bytes);
+                p && p->is_pinned()) {
                 state_->prefill_embed_pinned = std::move(*p);
-                state_->prefill_embed_cap_bytes = total_b;
+                state_->prefill_embed_cap_bytes = state_->prefill_embed_pinned.bytes();
             } else {
                 perf::state().note("pageable_h2d",
                                    "qwen35: prefill host-embed staging fell back to pageable");
-                state_->prefill_embed_pinned = cuda::PinnedHost::unpinned(total_b);
-                state_->prefill_embed_cap_bytes = total_b;
+                state_->prefill_embed_pinned = cuda::PinnedHost::unpinned(want_b);
+                state_->prefill_embed_cap_bytes = want_b;
+            }
+            if (!state_->ev_prefill_embed_done) {
+                state_->ev_prefill_embed_done = cuda::Event::create(cudaEventDisableTiming);
             }
         }
         std::byte* stage = state_->prefill_embed_pinned.data();
-        for (int i = 0; i < n_tok; ++i) {
-            const int32_t tid = std::clamp(tokens[static_cast<std::size_t>(i)], 0,
-                                           model_.vocab_size - 1);
-            std::memcpy(stage + static_cast<std::size_t>(i) * row_b,
-                        base + static_cast<std::size_t>(tid) * row_b, row_b);
-        }
-        CUDA_CHECK(cudaMemcpyAsync(h.data, stage, total_b, cudaMemcpyHostToDevice, stream));
-        cuda::sync_setup(stream);
-    } else {
-        const auto ring_idx = static_cast<std::size_t>(state_->prefill_tok_ring_slot & 1);
-        int32_t* const host_toks = state_->host_prefill_tokens[ring_idx];
-        if (host_toks != nullptr && n_tok <= state_->prefill_tok_cap) {
-            state_->prefill_tok_ring_slot ^= 1;
-            if (state_->prefill_tok_in_flight[ring_idx] && state_->ev_prefill_tok_done[ring_idx]) {
-                cuda::sync_stage(state_->ev_prefill_tok_done[ring_idx]);
-                state_->prefill_tok_in_flight[ring_idx] = false;
+        const int rows_per_chunk =
+            std::max(1, static_cast<int>(state_->prefill_embed_cap_bytes / row_b));
+        auto* dst_base = reinterpret_cast<std::byte*>(h.data);
+        for (int t0 = 0; t0 < n_tok; t0 += rows_per_chunk) {
+            const int chunk = std::min(rows_per_chunk, n_tok - t0);
+            if (state_->prefill_embed_in_flight && state_->ev_prefill_embed_done) {
+                cuda::sync_stage(state_->ev_prefill_embed_done);
+                state_->prefill_embed_in_flight = false;
             }
-            std::memcpy(host_toks, tokens.data(),
-                        static_cast<std::size_t>(n_tok) * sizeof(int32_t));
-            CUDA_CHECK(cudaMemcpyAsync(tok_dev.data, host_toks,
-                                       static_cast<std::size_t>(n_tok) * sizeof(int32_t),
+            for (int i = 0; i < chunk; ++i) {
+                const int32_t tid = std::clamp(tokens[static_cast<std::size_t>(t0 + i)], 0,
+                                               model_.vocab_size - 1);
+                std::memcpy(stage + static_cast<std::size_t>(i) * row_b,
+                            base + static_cast<std::size_t>(tid) * row_b, row_b);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(dst_base + static_cast<std::size_t>(t0) * row_b, stage,
+                                       static_cast<std::size_t>(chunk) * row_b,
                                        cudaMemcpyHostToDevice, stream));
-            if (state_->ev_prefill_tok_done[ring_idx]) {
-                state_->ev_prefill_tok_done[ring_idx].record(stream);
-                state_->prefill_tok_in_flight[ring_idx] = true;
+            if (state_->ev_prefill_embed_done) {
+                state_->ev_prefill_embed_done.record(stream);
+                state_->prefill_embed_in_flight = true;
+            } else {
+                cuda::sync_setup(stream);
+            }
+        }
+    } else {
+        const bool has_ring = state_->prefill_tok_cap > 0 &&
+                              state_->host_prefill_tokens[0] != nullptr &&
+                              state_->host_prefill_tokens[1] != nullptr;
+        if (has_ring) {
+            for (int off = 0; off < n_tok; off += state_->prefill_tok_cap) {
+                const int chunk = std::min(state_->prefill_tok_cap, n_tok - off);
+                const auto ring_idx = static_cast<std::size_t>(state_->prefill_tok_ring_slot & 1);
+                state_->prefill_tok_ring_slot ^= 1;
+                if (state_->prefill_tok_in_flight[ring_idx] &&
+                    state_->ev_prefill_tok_done[ring_idx]) {
+                    cuda::sync_stage(state_->ev_prefill_tok_done[ring_idx]);
+                    state_->prefill_tok_in_flight[ring_idx] = false;
+                }
+                int32_t* const host_toks = state_->host_prefill_tokens[ring_idx];
+                std::memcpy(host_toks, tokens.data() + off,
+                            static_cast<std::size_t>(chunk) * sizeof(int32_t));
+                CUDA_CHECK(cudaMemcpyAsync(tok_dev.data + off, host_toks,
+                                           static_cast<std::size_t>(chunk) * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, stream));
+                if (state_->ev_prefill_tok_done[ring_idx]) {
+                    state_->ev_prefill_tok_done[ring_idx].record(stream);
+                    state_->prefill_tok_in_flight[ring_idx] = true;
+                }
             }
         } else {
             perf::state().note("pageable_h2d",

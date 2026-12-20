@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/common/convert.cuh"
 #include "kernels/common/iq_grids.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
@@ -283,6 +284,17 @@ __device__ __forceinline__ void unpack_s8tc_tile(const void* __restrict__ tile_p
     }
 }
 
+__device__ __forceinline__ void store_dense_bf16(uint16_t* dst, std::size_t off, float v,
+                                                 DenseEpilogue epi) {
+    if (epi.kind == DenseEpilogueKind::add_residual) {
+        dst[off] = f32_to_bf16_bits(bf16_bits_to_f32(dst[off]) + v);
+    } else if (epi.kind == DenseEpilogueKind::squared_relu_tanh) {
+        dst[off] = f32_to_bf16_bits(squared_relu_tanh_act(v, epi.act_clamp));
+    } else {
+        dst[off] = f32_to_bf16_bits(v);
+    }
+}
+
 void s8tc_dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream);
 
 void s8tc_dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales,
@@ -293,7 +305,8 @@ void s8tc_dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_
 
 void s8tc_gemv_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
                   void* out_bf16, float* out_f32, int sms, bool use_pdl, bool use_l2, Stream stream,
-                  float* split_partial = nullptr, uint32_t* split_done = nullptr);
+                  float* split_partial = nullptr, uint32_t* split_done = nullptr,
+                  DenseEpilogue epi = {});
 
 void s8tc_gated_mix_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
                        const __nv_bfloat16* xn, float* split_partial, uint32_t* split_done,
