@@ -15,6 +15,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
+#include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
@@ -40,6 +41,7 @@
 #include <cuda_bf16.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -290,14 +292,6 @@ struct LayerWeights {
     LatentMoeWeights moe{};
 };
 
-struct MoeCachePlane {
-    cuda::Heap heap;
-    std::size_t stride_bytes = 0;
-    std::size_t chunk_bytes = 0;
-    int fetch_scratch_slots = 0;
-    int max_slots = 0;
-};
-
 struct Weights {
     ArchConfig arch{};
     cuda::Heap heap;
@@ -305,17 +299,10 @@ struct Weights {
     cuda::PinnedHost embed_pinned;
     EmbedResidency embed_residency = EmbedResidency::vram;
     std::vector<cuda::PinnedHost> moe_pinned;
-    std::vector<MoeCachePlane> moe_cache_planes;
+    model::MoeCacheBank moe_cache;
     std::unique_ptr<SpillMoe> spill_moe;
-    int moe_cache_max_slots = 0;
-    int moe_cache_live_slots = 0;
-    int moe_cache_floor_slots = 0;
-    std::size_t moe_cache_slot_bytes = 0;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
-
-    bool set_moe_cache_slots(int target_slots, Stream stream,
-                             cuda::VmmReservoir* reservoir = nullptr);
 
     weights::Dense embed{};
     bool embed_on_host = false;
@@ -477,7 +464,8 @@ struct State {
     __nv_bfloat16* vision_break_emb_dev = nullptr;
     __nv_bfloat16* vision_end_emb_dev = nullptr;
     int32_t* vision_special_tok_dev = nullptr;
-    int prefill_chunk_cap = 0;
+    int prefill_scratch_hwm = 0;
+    std::atomic<int> prefill_chunk_ceiling{0};
 
     cuda::PinnedHost io_pinned;
     int32_t* host_out_token_pinned = nullptr;
@@ -604,6 +592,16 @@ class NemochonkRuntime final : public ModelRuntime {
     void clear_caches() override;
     KvMemoryStats kv_memory_stats() const noexcept override;
     SpillStats spill_stats() const noexcept override;
+    ElasticCacheState elastic_cache_state() const noexcept override {
+        return weights_ ? model::summarize_elastic_cache_state(weights_->moe_cache,
+                                                               weights_->spill_moe.get())
+                        : ElasticCacheState{};
+    }
+    int effective_prefill_chunk_tokens() const noexcept override {
+        const int base = std::max(1, cfg_.profile.prefill_chunk_tokens);
+        const int ceil = state_ ? state_->prefill_chunk_ceiling.load(std::memory_order_acquire) : 0;
+        return ceil > 0 ? std::min(base, ceil) : base;
+    }
 
     void set_layer_dump_callback(LayerDumpCallback cb) { layer_dump_cb_ = std::move(cb); }
 

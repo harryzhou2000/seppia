@@ -748,6 +748,13 @@ void test_semantic_slot_budget() {
     SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 1);
     in.target_ctx_tokens = 4096;
     SEPPIA_TEST_EQ(plan::pool(in).pool.initial_kv_pages, 128);
+    auto growth = in;
+    growth.requested_checkpoint_slots = 4;
+    SEPPIA_TEST_EQ(plan::pool(growth).pool.checkpoint_slots, 0);
+    growth.kv_elastic_reclaimable_bytes = 128 * in.spec.kv_page_bytes;
+    SEPPIA_TEST_EQ(plan::pool(growth).pool.checkpoint_slots, 2);
+    growth.kv_grow_overhead_bytes = 1;
+    SEPPIA_TEST_EQ(plan::pool(growth).pool.checkpoint_slots, 1);
     in.requested_checkpoint_slots = 0;
     SEPPIA_TEST_EQ(plan::pool(in).pool.initial_kv_pages, 256);
     in.requested_checkpoint_slots.reset();
@@ -4866,12 +4873,17 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
         in.kv_initial_mapped_pages = 128;
+        in.kv_elastic_reclaimable_bytes = std::size_t{6} << 30;
 
         const plan::PoolPlanResult res = plan::pool(in);
         SEPPIA_TEST_EQ(res.pool.max_slots, 3);
         SEPPIA_TEST_EQ(res.pool.initial_kv_pages, 128);
         SEPPIA_TEST_EQ(res.pool.reserved_kv_pages, 524288 / 16);
         SEPPIA_TEST_CHECK(res.pool.checkpoint_slots >= 1);
+
+        in.kv_elastic_reclaimable_bytes = 0;
+        const plan::PoolPlanResult unbacked = plan::pool(in);
+        SEPPIA_TEST_EQ(unbacked.pool.max_slots, 1);
     }
 
     {
@@ -4883,6 +4895,7 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
         in.vram_reserve_bytes = 900u * k_mib;
         in.kv_grow = true;
         in.use_multi_slot_spec = false;
+        in.kv_elastic_reclaimable_bytes = std::size_t{6} << 30;
 
         const plan::PoolPlanResult res = plan::pool(in);
         SEPPIA_TEST_EQ(res.pool.max_slots, 3);
@@ -4901,6 +4914,7 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
         in.vram_reserve_bytes = 900u * k_mib;
         in.kv_grow = true;
         in.kv_initial_mapped_pages = 128;
+        in.kv_elastic_reclaimable_bytes = std::size_t{1} << 30;
 
         const plan::PoolPlanResult solo_ckpt = plan::pool(in);
         SEPPIA_TEST_EQ(solo_ckpt.pool.max_slots, 1);
@@ -4939,6 +4953,7 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
         in.host_ram_available_bytes = std::size_t{32} << 30;
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
+        in.kv_elastic_reclaimable_bytes = std::size_t{4} << 30;
 
         for (int req_slots : {3, 4, 8}) {
             in.requested_max_batch_slots = req_slots;

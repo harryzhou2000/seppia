@@ -881,7 +881,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
                               tokens > k_spill_max_decode_rows))
             : use_prefill_moe_path(is_prefill, tokens, can_s8tc, can_nvfp4, cache.active(),
-                                   weights_->moe_cache_live_slots, cache.fetch_scratch_slots,
+                                   weights_->moe_cache.live_slots, cache.fetch_scratch_slots,
                                    shape.experts, shape.top_k);
 
     if (!use_prefill_path) {
@@ -895,8 +895,8 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
 
         if (c.is_measuring()) {
             run_shared(false);
-            if (cache.is_backed() && weights_->moe_cache_floor_slots < shape.experts &&
-                !fits_moe_decode_cache(true, weights_->moe_cache_floor_slots,
+            if (cache.is_backed() && weights_->moe_cache.floor_slots < shape.experts &&
+                !fits_moe_decode_cache(true, weights_->moe_cache.floor_slots,
                                        cache.fetch_scratch_slots, shape.experts, tokens,
                                        shape.top_k)) {
                 auto pf_sc = c.scope();
@@ -1669,7 +1669,7 @@ void Qwen35Runtime::ensure_decode_scratch() {
     }
 }
 
-void Qwen35Runtime::ensure_prefill_scratch(int chunk_tokens, int max_kv_len) {
+std::size_t Qwen35Runtime::measure_prefill_scratch_bytes(int chunk_tokens, int max_kv_len) const {
     nn::Ctx m = nn::Ctx::measure();
     const int hidden = model_.hidden;
     const int full_iv = effective_full_interval(model_);
@@ -1696,12 +1696,27 @@ void Qwen35Runtime::ensure_prefill_scratch(int chunk_tokens, int max_kv_len) {
     auto tmp_logits = m.alloc<float>(max_sl, model_.vocab_size);
     const nn::LmHead head{weights_->lm_head, &cfg_.facts, &cfg_.profile.precision.paths};
     head.forward(m, last_x, tmp_logits);
+    return math::align_up(m.total_bytes(), model::k_align_bytes);
+}
 
-    const std::size_t need = math::align_up(m.total_bytes(), model::k_align_bytes);
+void Qwen35Runtime::ensure_prefill_scratch(int chunk_tokens, int max_kv_len) {
+    const int cap = std::max(1, chunk_tokens);
+    if (cap <= state_->prefill_scratch_hwm && max_kv_len <= state_->prefill_measured_kv_len &&
+        state_->prefill_scratch.capacity_bytes() > 0) {
+        return;
+    }
+    const int eff_cap = std::max(cap, state_->prefill_scratch_hwm);
+    const int eff_kv = std::max(max_kv_len, state_->prefill_measured_kv_len);
+    std::size_t need = 4096;
+    for (int g : nn::prefill_measure_grid(eff_cap)) {
+        need = std::max(need, measure_prefill_scratch_bytes(g, eff_kv));
+    }
     if (state_->prefill_scratch.capacity_bytes() < need) {
         state_->prefill_scratch = cuda::Arena(need);
         state_->prefill_scratch_cap_bytes = need;
     }
+    state_->prefill_scratch_hwm = eff_cap;
+    state_->prefill_measured_kv_len = eff_kv;
 }
 
 }  // namespace seppia::models::qwen35

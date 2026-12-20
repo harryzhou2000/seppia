@@ -61,13 +61,7 @@ std::size_t NemochonkRuntime::measure_prefill_scratch_bytes(int target) const {
     key.flags = k_step_sparse_dsa;
 
     std::size_t need = 4096;
-    const std::array<int, 6> probe_lens{t,
-                                        std::min(t, 127),
-                                        std::min(t, 64),
-                                        std::min(t, 63),
-                                        std::min(t, kernels::dense::k_small_gemm_max_m),
-                                        std::min(t, k_spill_max_decode_rows)};
-    for (int p : probe_lens) {
+    for (int p : nn::prefill_measure_grid(t)) {
         const int probe_pos0 =
             kv::is_sealed(state_->kv_fmt)
                 ? std::max(0, std::min(state_->max_ctx, 16384) - p)
@@ -91,7 +85,7 @@ std::size_t NemochonkRuntime::measure_prefill_scratch_bytes(int target) const {
 }
 
 void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
-    if (chunk_tokens <= state_->prefill_chunk_cap && state_->prefill_scratch.data() != nullptr &&
+    if (chunk_tokens <= state_->prefill_scratch_hwm && state_->prefill_scratch.data() != nullptr &&
         state_->prefill_io_arena.data() != nullptr) {
         return;
     }
@@ -113,7 +107,7 @@ void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
     state_->vision_break_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + io.brk_off);
     state_->vision_end_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + io.end_off);
     state_->vision_special_tok_dev = reinterpret_cast<int32_t*>(base + io.st_off);
-    state_->prefill_chunk_cap = target;
+    state_->prefill_scratch_hwm = target;
 }
 
 PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
@@ -130,7 +124,6 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     Stream s = stream_.get();
     cuda::L2PersistSuspendGuard l2_suspend(s);
     flush_pending_gdp_if_needed(s);
-
     std::vector<EncodedVisionImage> enc_imgs;
     if (!req.images.empty()) {
         SEPPIA_CHECK(vision_ != nullptr,
@@ -143,7 +136,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         }
     }
 
-    ensure_mapped_ctx(req.start_pos + n_tok, s);
+    if (req.page_ids.empty()) ensure_mapped_ctx(req.start_pos + n_tok, s);
 
     SpillMoe::PrefillGuard spill_guard;
     struct ClearSpillPrefill {
@@ -198,6 +191,12 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
             while (chunk_cap > 128 &&
                    measure_prefill_scratch_bytes(std::min(n_tok, chunk_cap)) > budget) {
                 chunk_cap = std::max(128, chunk_cap / 2);
+            }
+            if (chunk_cap < cfg_.profile.prefill_chunk_tokens) {
+                const int cur = state_->prefill_chunk_ceiling.load(std::memory_order_acquire);
+                if (cur <= 0 || chunk_cap < cur) {
+                    state_->prefill_chunk_ceiling.store(chunk_cap, std::memory_order_release);
+                }
             }
         }
     }

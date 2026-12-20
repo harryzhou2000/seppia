@@ -257,6 +257,16 @@ void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
     const std::size_t vb = kv::v_bytes(kv_format, fitted_ctx_tokens);
     const std::size_t ab = kv::aux_bytes(kv_format, fitted_ctx_tokens);
 
+    std::array<std::size_t, k_full_visits> prev_k{};
+    std::array<std::size_t, k_full_visits> prev_v{};
+    std::array<std::size_t, k_full_visits> prev_a{};
+    for (int i = 0; i < k_full_visits; ++i) {
+        const auto idx = static_cast<std::size_t>(i);
+        prev_k[idx] = k_heaps[idx].mapped_bytes();
+        prev_v[idx] = v_heaps[idx].mapped_bytes();
+        prev_a[idx] = aux_heaps[idx].mapped_bytes();
+    }
+
     auto map_plane = [&](cuda::Heap& heap, void*& ptr, std::size_t bytes) {
         if (ptr != nullptr && heap.is_fallback() && bytes > heap.mapped_bytes()) {
             cuda::sync_setup(stream);
@@ -265,15 +275,34 @@ void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
         }
         if (ptr == nullptr) {
             heap.reserve(bytes);
-            ptr = heap.reserve_slice(bytes, 256);
+            ptr = heap.is_fallback() ? heap.reserve_slice(bytes, 256) : heap.base();
         }
         grow_and_zero(heap, ptr, bytes, stream);
     };
-    for (int i = 0; i < k_full_visits; ++i) {
-        const auto idx = static_cast<std::size_t>(i);
-        map_plane(k_heaps[idx], k_full[idx], kb);
-        map_plane(v_heaps[idx], v_full[idx], vb);
-        if (ab > 0) map_plane(aux_heaps[idx], aux_full[idx], ab);
+    try {
+        for (int i = 0; i < k_full_visits; ++i) {
+            const auto idx = static_cast<std::size_t>(i);
+            map_plane(k_heaps[idx], k_full[idx], kb);
+            map_plane(v_heaps[idx], v_full[idx], vb);
+            if (ab > 0) map_plane(aux_heaps[idx], aux_full[idx], ab);
+        }
+    } catch (...) {
+        (void)cudaGetLastError();
+        cuda::sync_setup(stream);
+        for (int i = 0; i < k_full_visits; ++i) {
+            const auto idx = static_cast<std::size_t>(i);
+            if (!k_heaps[idx].is_fallback() && k_heaps[idx].mapped_bytes() > prev_k[idx]) {
+                k_heaps[idx].shrink(prev_k[idx]);
+            }
+            if (!v_heaps[idx].is_fallback() && v_heaps[idx].mapped_bytes() > prev_v[idx]) {
+                v_heaps[idx].shrink(prev_v[idx]);
+            }
+            if (ab > 0 && !aux_heaps[idx].is_fallback() &&
+                aux_heaps[idx].mapped_bytes() > prev_a[idx]) {
+                aux_heaps[idx].shrink(prev_a[idx]);
+            }
+        }
+        throw;
     }
     max_ctx_tokens = fitted_ctx_tokens;
     k_page_stride_bytes = static_cast<int64_t>(kv::k_bytes(kv_format, 16));
@@ -409,12 +438,12 @@ std::unique_ptr<State> State::create(int cap_ctx_tokens, kv::Format kv_format, S
         for (int i = 0; i < k_full_visits; ++i) {
             const auto idx = static_cast<std::size_t>(i);
             st->k_heaps[idx].reserve(k_cap_bytes);
-            st->k_full[idx] = st->k_heaps[idx].reserve_slice(k_cap_bytes, 256);
+            st->k_full[idx] = st->k_heaps[idx].base();
             st->v_heaps[idx].reserve(v_cap_bytes);
-            st->v_full[idx] = st->v_heaps[idx].reserve_slice(v_cap_bytes, 256);
+            st->v_full[idx] = st->v_heaps[idx].base();
             if (aux_cap_bytes > 0) {
                 st->aux_heaps[idx].reserve(aux_cap_bytes);
-                st->aux_full[idx] = st->aux_heaps[idx].reserve_slice(aux_cap_bytes, 256);
+                st->aux_full[idx] = st->aux_heaps[idx].base();
             }
         }
     }
