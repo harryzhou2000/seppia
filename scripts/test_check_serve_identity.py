@@ -676,6 +676,39 @@ def test_adversarial_logprob_margin_edge_cases() -> None:
     assert not _check("前缀中文结束", "前缀中文结束", uni_lp, max_gap=0.15, ref_fr="stop", got_fr="length")[0]
     assert not _check("前缀中文结束", "前缀中文结束EXTRA", uni_lp, max_gap=0.15)[0]
 
+    # 5b. Prefix-verified solo_lp: later-token mismatch past div_idx accepted; earlier-token mismatch rejected
+    later_mismatch_lp = {
+        "text": "<think>ok alpha tail_dense</think>done",
+        "logprobs": [
+            _row("ok ", -0.01, [_cand("ok ", -0.01)]),
+            _row("alpha", -0.50, [_cand("alpha", -0.50), _cand("beta", -0.50)]),
+            _row(" tail_dense", -0.02, [_cand(" tail_dense", -0.02)]),
+        ],
+    }
+    ok_lat, flip_lat, f_lat = _check(
+        "<think>ok alpha tail_pruned</think>done",
+        "<think>ok beta tail_batch</think>done",
+        later_mismatch_lp,
+        max_gap=0.05,
+    )
+    assert ok_lat and flip_lat is not None and flip_lat["token_index"] == 1 and flip_lat["gap_nats"] == 0.0 and not f_lat
+
+    earlier_mismatch_lp = {
+        "text": "<think>no alpha tail</think>done",
+        "logprobs": [
+            _row("no ", -0.01, [_cand("no ", -0.01)]),
+            _row("alpha", -0.50, [_cand("alpha", -0.50), _cand("beta", -0.50)]),
+            _row(" tail", -0.02, [_cand(" tail", -0.02)]),
+        ],
+    }
+    ok_ear, flip_ear, f_ear = _check(
+        "<think>ok alpha tail</think>done",
+        "<think>ok beta tail</think>done",
+        earlier_mismatch_lp,
+        max_gap=0.05,
+    )
+    assert not ok_ear and flip_ear is None and f_ear
+
     # 6. HTTP integration: repeat, post_batch_solo, and --strict-batch-exact MUST hard-fail even on 0.0001-nat tie
     srv_rep, url_rep, st_rep = _start_mock("repeat_micro_tie")
     srv_post, url_post, st_post = _start_mock("post_batch_micro_tie")

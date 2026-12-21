@@ -80,6 +80,7 @@ struct CtNvfp4Names {
     std::string weight_packed;
     std::string weight_scale;
     std::string weight_global_scale;
+    std::string input_global_scale;
 };
 
 inline std::optional<CtNvfp4Names> detect_ct_nvfp4(const checkpoint::Bundle& bundle,
@@ -91,6 +92,7 @@ inline std::optional<CtNvfp4Names> detect_ct_nvfp4(const checkpoint::Bundle& bun
         base + "weight_packed",
         base + "weight_scale",
         base + "weight_global_scale",
+        {},
     };
     const checkpoint::TensorInfo* packed = bundle.find(names.weight_packed);
     const checkpoint::TensorInfo* scale = bundle.find(names.weight_scale);
@@ -100,6 +102,11 @@ inline std::optional<CtNvfp4Names> detect_ct_nvfp4(const checkpoint::Bundle& bun
         scale->storage != weights::Storage::fp8_e4m3 ||
         !weights::is_float_storage(global_scale->storage)) {
         return std::nullopt;
+    }
+    const std::string in_scale_name = base + "input_global_scale";
+    if (const checkpoint::TensorInfo* in_scale = bundle.find(in_scale_name);
+        in_scale != nullptr && weights::is_float_storage(in_scale->storage)) {
+        names.input_global_scale = in_scale_name;
     }
     return names;
 }
@@ -139,6 +146,51 @@ inline std::optional<ModelOptNvfp4Names> detect_modelopt_nvfp4(const checkpoint:
     return names;
 }
 
+struct Nvfp4DenseNames {
+    std::string weight;
+    std::string weight_scale;
+    std::string weight_global_scale;
+    std::string input_scale;
+    bool invert_global = false;
+};
+
+inline std::optional<Nvfp4DenseNames> detect_nvfp4_dense(const checkpoint::Bundle& bundle,
+                                                         std::string_view module_prefix) {
+    if (auto mo = detect_modelopt_nvfp4(bundle, module_prefix); mo.has_value()) {
+        return Nvfp4DenseNames{std::move(mo->weight), std::move(mo->weight_scale),
+                               std::move(mo->weight_scale_2), std::move(mo->input_scale), false};
+    }
+    if (auto ct = detect_ct_nvfp4(bundle, module_prefix); ct.has_value()) {
+        return Nvfp4DenseNames{std::move(ct->weight_packed), std::move(ct->weight_scale),
+                               std::move(ct->weight_global_scale),
+                               std::move(ct->input_global_scale), true};
+    }
+    return std::nullopt;
+}
+
+struct Nvfp4DenseScales {
+    float global_scale = 1.0f;
+    float act_scale = 0.0f;
+};
+
+struct Nvfp4SwizzleJob {
+    const uint8_t* src_scales = nullptr;
+    uint8_t* dst_swizzled = nullptr;
+    int rows = 0;
+    int cols = 0;
+};
+
+constexpr float decode_nvfp4_scale(float raw, bool invert_global) noexcept {
+    return invert_global ? (1.0f / raw) : raw;
+}
+
+constexpr bool should_swizzle_nvfp4_dense(int rows, int cols, float act_scale,
+                                          weights::Nvfp4ActMode act_mode,
+                                          bool allow_nvfp4_lt) noexcept {
+    return allow_nvfp4_lt && act_mode == weights::Nvfp4ActMode::auto_pick && act_scale > 0.0f &&
+           rows > 0 && (rows % 16) == 0 && cols > 0 && (cols % 32) == 0;
+}
+
 inline float read_scalar_f32(const checkpoint::Bundle& bundle, std::string_view name) {
     const checkpoint::TensorInfo& ti = bundle.require(name);
     SEPPIA_CHECK(weights::is_float_storage(ti.storage),
@@ -149,6 +201,34 @@ inline float read_scalar_f32(const checkpoint::Bundle& bundle, std::string_view 
     SEPPIA_CHECK(vals.size() == 1 && std::isfinite(vals[0]),
                  "weight_layout: invalid scalar value in " + std::string(name));
     return vals[0];
+}
+
+inline float read_nvfp4_input_scale(const checkpoint::Bundle& bundle, std::string_view name,
+                                    bool invert_global) {
+    if (name.empty()) return 0.0f;
+    const float raw_in = read_scalar_f32(bundle, name);
+    SEPPIA_CHECK(raw_in >= 0.0f,
+                 "weight_layout: nvfp4 input scale must be >= 0: " + std::string(name));
+    if (raw_in == 0.0f) return 0.0f;
+    const float decoded = decode_nvfp4_scale(raw_in, invert_global);
+    SEPPIA_CHECK(std::isfinite(decoded) && decoded > 0.0f && std::isfinite(1.0f / decoded),
+                 "weight_layout: nvfp4 decoded input scale must be finite and invertible: " +
+                     std::string(name));
+    return decoded;
+}
+
+inline Nvfp4DenseScales read_nvfp4_dense_scales(const checkpoint::Bundle& bundle,
+                                                const Nvfp4DenseNames& names) {
+    const float raw_w = read_scalar_f32(bundle, names.weight_global_scale);
+    SEPPIA_CHECK(raw_w > 0.0f,
+                 "weight_layout: nvfp4 global scale must be > 0: " + names.weight_global_scale);
+    Nvfp4DenseScales out{};
+    out.global_scale = decode_nvfp4_scale(raw_w, names.invert_global);
+    SEPPIA_CHECK(std::isfinite(out.global_scale) && out.global_scale > 0.0f,
+                 "weight_layout: nvfp4 decoded global scale must be finite and > 0: " +
+                     names.weight_global_scale);
+    out.act_scale = read_nvfp4_input_scale(bundle, names.input_scale, names.invert_global);
+    return out;
 }
 
 inline std::vector<uint64_t> gguf_u64_array(const gguf::File& file, std::string_view key) {

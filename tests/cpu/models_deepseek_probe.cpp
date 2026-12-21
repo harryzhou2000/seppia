@@ -352,6 +352,18 @@ void test_v41_schedule_gguf_aliases_quant_and_suffix_bounds() {
     const LayerTensorMap l2_fused = resolve_layer_tensors(b_fused, 2, true, true, false);
     SEPPIA_TEST_EQ(l2_fused.experts_w13_packed, "blk.2.ffn_gate_up_exps.weight");
 
+    write_st_names(td_names.path / "nvfp4_in.safetensors",
+                   {
+                       "model.layers.0.self_attn.wq_a.weight",
+                       "model.layers.0.self_attn.wq_a.weight_scale",
+                       "model.layers.0.self_attn.wq_a.weight_scale_2",
+                       "model.layers.0.self_attn.wq_a.input_scale",
+                   });
+    const checkpoint::Bundle b_nv_in(td_names.path / "nvfp4_in.safetensors");
+    const LayerTensorMap l0_nv = resolve_layer_tensors(b_nv_in, 0, false, false, false);
+    SEPPIA_TEST_EQ(l0_nv.wq_a.factor, "model.layers.0.self_attn.wq_a.weight_scale_2");
+    SEPPIA_TEST_EQ(l0_nv.wq_a.input_scale, "model.layers.0.self_attn.wq_a.input_scale");
+
     SEPPIA_TEST_EQ(model::storage_to_dense(weights::Storage::iq1_s), weights::DenseFormat::iq1_s);
     SEPPIA_TEST_EQ(model::storage_to_dense(weights::Storage::iq2_xxs), weights::DenseFormat::iq2_xxs);
     SEPPIA_TEST_EQ(model::storage_to_dense(weights::Storage::q6_k), weights::DenseFormat::q6_k);

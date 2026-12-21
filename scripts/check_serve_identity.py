@@ -446,10 +446,11 @@ def _check_batch_equal(
         return _check_equal(label, ref, got, failures), None
 
     solo_lp = fetch_solo_logprobs()
-    if not isinstance(solo_lp, dict) or solo_lp.get("text") != ref["text"]:
+    if not isinstance(solo_lp, dict):
         return _check_equal(label, ref, got, failures), None
+    lp_text = solo_lp.get("text")
     ref_lps = solo_lp.get("logprobs")
-    if not (isinstance(ref_lps, list) and ref_lps):
+    if not isinstance(lp_text, str) or not (isinstance(ref_lps, list) and ref_lps):
         return _check_equal(label, ref, got, failures), None
 
     lp_full = "".join(
@@ -457,18 +458,25 @@ def _check_batch_equal(
     )
     aligned_ref = ref["text"]
     aligned_got = got["text"]
+    aligned_lp = lp_text
     if aligned_ref.startswith("<think>") and not lp_full.startswith("<think>"):
-        if not aligned_got.startswith("<think>"):
+        if not aligned_got.startswith("<think>") or not aligned_lp.startswith("<think>"):
             return _check_equal(label, ref, got, failures), None
         aligned_ref = aligned_ref[len("<think>") :]
         aligned_got = aligned_got[len("<think>") :]
+        aligned_lp = aligned_lp[len("<think>") :]
 
     pos = 0
     for div_idx, ref_entry in enumerate(ref_lps):
         if not isinstance(ref_entry, dict):
             return _check_equal(label, ref, got, failures), None
         tok_s = ref_entry.get("token")
-        if not isinstance(tok_s, str) or not tok_s or not aligned_ref[pos:].startswith(tok_s):
+        if (
+            not isinstance(tok_s, str)
+            or not tok_s
+            or not aligned_ref[pos:].startswith(tok_s)
+            or not aligned_lp[pos:].startswith(tok_s)
+        ):
             return _check_equal(label, ref, got, failures), None
         if aligned_got[pos:].startswith(tok_s):
             pos += len(tok_s)

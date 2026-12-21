@@ -39,6 +39,9 @@ TensorSlot slot_from(const checkpoint::Bundle& b, std::initializer_list<std::str
                                s.weight + "_scale_2",
                                stem + ".weight_scale_2",
                            });
+    s.input_scale = find_any(b, {
+                                    stem + ".input_scale",
+                                });
     return s;
 }
 

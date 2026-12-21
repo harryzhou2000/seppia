@@ -1424,6 +1424,75 @@ void test_blas_nvfp4_gemm_and_linear_lt(Rng& rng, const gpu::Facts& facts, const
     }
 }
 
+void test_blas_fp8_splitk_invariance(Rng& rng, const gpu::Facts& facts, const gpu::Paths& paths,
+                                     Stream stream) {
+    if (!facts.has_fp8) return;
+    constexpr int k_n = 272;
+    constexpr int k_k = 8192;
+    constexpr int k_max_m = 256;
+    constexpr int k_ms[] = {64, 80, 96, 112, 128, 144, 160, 192, 256};
+
+    std::vector<uint8_t> w_host(sz(k_n, k_k));
+    std::vector<uint8_t> x_host(sz(k_max_m, k_k));
+    const uint8_t e4m3_pos_big = f32_to_e4m3(448.0f);
+    const uint8_t e4m3_neg_big = f32_to_e4m3(-448.0f);
+
+    for (int c = 0; c < k_k; ++c) {
+        if (c < 512) {
+            x_host[sz(c)] = e4m3_pos_big;
+        } else if (c >= k_k - 512) {
+            x_host[sz(c)] = e4m3_neg_big;
+        } else {
+            x_host[sz(c)] = f32_to_e4m3(static_cast<float>(rng.normal() * 0.5));
+        }
+    }
+    for (int r = 1; r < k_max_m; ++r) {
+        for (int c = 0; c < k_k; ++c) {
+            x_host[sz(r, k_k) + sz(c)] = f32_to_e4m3(static_cast<float>(rng.normal() * 0.5));
+        }
+    }
+    for (int r = 0; r < k_n; ++r) {
+        for (int c = 0; c < k_k; ++c) {
+            if (c < 512 || c >= k_k - 512) {
+                w_host[sz(r, k_k) + sz(c)] = ((r & 1) == 0) ? e4m3_pos_big : e4m3_neg_big;
+            } else {
+                w_host[sz(r, k_k) + sz(c)] = f32_to_e4m3(static_cast<float>(rng.normal() * 0.5));
+            }
+        }
+    }
+
+    DeviceArray<uint8_t> w_dev(w_host);
+    DeviceArray<uint8_t> x_dev(x_host);
+    DeviceArray<uint16_t> y_dev(sz(k_max_m, k_n));
+    DeviceArray<uint8_t> ws_dev(kernels::blas::k_default_workspace_bytes);
+
+    std::vector<uint16_t> ref_row0;
+    for (int m : k_ms) {
+        const bool ok = kernels::blas::fp8_gemm(
+            x_dev.get(), k_k, w_dev.get(), k_k, y_dev.get(), k_n, false, m, k_n, k_k, false,
+            ws_dev.get(), ws_dev.bytes(), stream, paths.prefill_gemm, facts.sms);
+        SEPPIA_TEST_CHECK(ok);
+        cuda::sync_download(stream);
+        const auto row0 = download_vec<uint16_t>(y_dev.get(), sz(k_n));
+        if (ref_row0.empty()) {
+            ref_row0 = row0;
+            continue;
+        }
+        int bit_diffs = 0;
+        for (int i = 0; i < k_n; ++i) {
+            if (row0[sz(i)] != ref_row0[sz(i)]) ++bit_diffs;
+        }
+        if (facts.cc() == 89) {
+            if (bit_diffs != 0) {
+                std::fprintf(stderr, "FAIL fp8_gemm sm_89 M=%d row0 bit_diffs=%d/%d\n", m,
+                             bit_diffs, k_n);
+            }
+            SEPPIA_TEST_EQ(bit_diffs, 0);
+        }
+    }
+    std::printf("PASS blas::fp8_gemm splitk invariance (272x8192, cc=%d)\n", facts.cc());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1446,6 +1515,7 @@ int main(int argc, char** argv) {
         test_nvfp4_quant_and_swizzle_oracle(facts, stream);
         test_nvfp4_dequant_fp8_and_linear_a16_only(rng, facts, paths, stream);
         test_blas_nvfp4_gemm_and_linear_lt(rng, facts, paths, stream);
+        test_blas_fp8_splitk_invariance(rng, facts, paths, stream);
         test_moe_quant_matrix(rng, facts, paths, stream, fast);
         test_graph_nn_and_vram_leak(rng, facts, paths, stream);
     });

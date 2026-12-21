@@ -92,17 +92,17 @@ const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle,
     throw std::runtime_error("dflash2: missing required tensor " + std::string(name));
 }
 
-std::optional<model::ModelOptNvfp4Names> detect_nvfp4_module(const checkpoint::Bundle& bundle,
-                                                             std::string_view weight_name) {
+std::optional<model::Nvfp4DenseNames> detect_nvfp4_module(const checkpoint::Bundle& bundle,
+                                                          std::string_view weight_name) {
     if (bundle.container() == weights::Container::gguf) return std::nullopt;
     constexpr std::string_view k_sfx = ".weight";
     if (!weight_name.ends_with(k_sfx)) return std::nullopt;
     const std::string_view stem = weight_name.substr(0, weight_name.size() - k_sfx.size());
-    if (auto m = model::detect_modelopt_nvfp4(bundle, stem)) return m;
+    if (auto m = model::detect_nvfp4_dense(bundle, stem)) return m;
     const std::string prefixed = "model." + std::string(stem);
-    if (auto m = model::detect_modelopt_nvfp4(bundle, prefixed)) return m;
+    if (auto m = model::detect_nvfp4_dense(bundle, prefixed)) return m;
     if (weight_name == "fc.weight") {
-        if (auto m = model::detect_modelopt_nvfp4(bundle, "encoder.fc")) return m;
+        if (auto m = model::detect_nvfp4_dense(bundle, "encoder.fc")) return m;
     }
     return std::nullopt;
 }
@@ -216,7 +216,7 @@ void read_f32_as_bf16_into(const checkpoint::Bundle& bundle, const checkpoint::T
 }
 
 weights::Dense load_nvfp4_matrix(const checkpoint::Bundle& bundle,
-                                 const model::ModelOptNvfp4Names& names, int rows, int cols,
+                                 const model::Nvfp4DenseNames& names, int rows, int cols,
                                  cuda::Heap& heap, cuda::Uploader& uploader, Stream stream) {
     const checkpoint::TensorInfo& tw = bundle.require(names.weight);
     const checkpoint::TensorInfo& ts = bundle.require(names.weight_scale);
@@ -225,9 +225,7 @@ weights::Dense load_nvfp4_matrix(const checkpoint::Bundle& bundle,
                  "dflash2: nvfp4 weight size mismatch for " + names.weight);
     SEPPIA_CHECK(ts.storage == weights::Storage::fp8_e4m3 && ts.bytes == slice.scale_bytes,
                  "dflash2: nvfp4 scale size mismatch for " + names.weight_scale);
-    const float global_scale = model::read_scalar_f32(bundle, names.weight_scale_2);
-    SEPPIA_CHECK(global_scale > 0.0f,
-                 "dflash2: nvfp4 weight_scale_2 must be positive for " + names.weight_scale_2);
+    const model::Nvfp4DenseScales scales = model::read_nvfp4_dense_scales(bundle, names);
     void* w_dst = heap.alloc(slice.data_bytes, 256);
     void* s_dst = heap.alloc(slice.scale_bytes, 256);
     upload_raw_tensor(tw, w_dst, uploader, stream);
@@ -238,24 +236,27 @@ weights::Dense load_nvfp4_matrix(const checkpoint::Bundle& bundle,
     out.rows = rows;
     out.cols = cols;
     out.format = weights::DenseFormat::nvfp4;
-    out.global_scale = global_scale;
+    out.global_scale = scales.global_scale;
+    out.act_scale = scales.act_scale;
     return out;
 }
 
 std::optional<weights::Dense> try_load_stacked_nvfp4(
-    const checkpoint::Bundle& bundle, std::span<const model::ModelOptNvfp4Names> names_list,
+    const checkpoint::Bundle& bundle, std::span<const model::Nvfp4DenseNames> names_list,
     std::span<const int> row_counts, int cols, cuda::Heap& heap, cuda::Uploader& uploader,
     Stream stream) {
     int total_rows = 0;
-    float ref_scale2 = 0.0f;
+    model::Nvfp4DenseScales ref{};
+    auto close_f32 = [](float a, float b) noexcept {
+        return ((a == 0.0f) == (b == 0.0f)) &&
+               std::fabs(a - b) <= 1e-7f * std::max(1.0f, std::fabs(b));
+    };
     for (std::size_t i = 0; i < names_list.size(); ++i) {
-        const float gs = model::read_scalar_f32(bundle, names_list[i].weight_scale_2);
-        SEPPIA_CHECK(gs > 0.0f,
-                     "dflash2: nvfp4 weight_scale_2 must be positive for " +
-                         names_list[i].weight_scale_2);
+        const model::Nvfp4DenseScales s = model::read_nvfp4_dense_scales(bundle, names_list[i]);
         if (i == 0) {
-            ref_scale2 = gs;
-        } else if (std::fabs(gs - ref_scale2) > 1e-7f * std::max(1.0f, std::fabs(ref_scale2))) {
+            ref = s;
+        } else if (!close_f32(s.global_scale, ref.global_scale) ||
+                   !close_f32(s.act_scale, ref.act_scale)) {
             return std::nullopt;
         }
         total_rows += row_counts[i];
@@ -287,7 +288,8 @@ std::optional<weights::Dense> try_load_stacked_nvfp4(
     out.rows = total_rows;
     out.cols = cols;
     out.format = weights::DenseFormat::nvfp4;
-    out.global_scale = ref_scale2;
+    out.global_scale = ref.global_scale;
+    out.act_scale = ref.act_scale;
     return out;
 }
 
@@ -920,7 +922,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         const auto k_nv = detect_nvfp4_module(bundle, k_name);
         const auto v_nv = detect_nvfp4_module(bundle, v_name);
         if (q_nv.has_value() && k_nv.has_value() && v_nv.has_value()) {
-            const std::array<model::ModelOptNvfp4Names, 3> nv_parts = {*q_nv, *k_nv, *v_nv};
+            const std::array<model::Nvfp4DenseNames, 3> nv_parts = {*q_nv, *k_nv, *v_nv};
             if (auto stacked =
                     try_load_stacked_nvfp4(bundle, nv_parts, qkv_rows, hidden, heap_, uploader,
                                            stream)) {
@@ -936,7 +938,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
             } else {
                 if (!logged_nvfp4_mismatch) {
                     perf::state().note("dflash2_nvfp4_scale2_mismatch",
-                                       "nvfp4 Q/K/V weight_scale_2 differs; using split projections");
+                                       "nvfp4 Q/K/V scales differ; using split projections");
                     logged_nvfp4_mismatch = true;
                 }
                 ly.q_proj =
@@ -996,7 +998,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         const auto gate_nv = detect_nvfp4_module(bundle, gate_name);
         const auto up_nv = detect_nvfp4_module(bundle, up_name);
         if (gate_nv.has_value() && up_nv.has_value()) {
-            const std::array<model::ModelOptNvfp4Names, 2> nv_gu = {*gate_nv, *up_nv};
+            const std::array<model::Nvfp4DenseNames, 2> nv_gu = {*gate_nv, *up_nv};
             if (auto stacked =
                     try_load_stacked_nvfp4(bundle, nv_gu, gu_rows, hidden, heap_, uploader,
                                            stream)) {
@@ -1007,7 +1009,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                 if (!logged_nvfp4_mismatch) {
                     perf::state().note(
                         "dflash2_nvfp4_scale2_mismatch",
-                        "nvfp4 gate/up weight_scale_2 differs; using split projections");
+                        "nvfp4 gate/up scales differ; using split projections");
                     logged_nvfp4_mismatch = true;
                 }
                 ly.mlp.fc1 =
