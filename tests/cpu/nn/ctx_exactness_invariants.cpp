@@ -1,0 +1,425 @@
+#include "nn/ctx.h"
+#include "nn/head.h"
+#include "nn/linear.h"
+#include "nn/mlp.h"
+#include "nn/moe.h"
+#include "test_support.h"
+
+#include <cuda_bf16.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+using namespace seppia;
+
+gpu::Facts make_facts(int cc_major, int cc_minor, bool block_scaled) {
+    gpu::Facts f{};
+    f.cc_major = cc_major;
+    f.cc_minor = cc_minor;
+    f.sms = cc_major >= 12 ? 170 : 128;
+    f.vram_bytes = std::size_t{24} << 30;
+    f.has_fp8 = (cc_major > 8) || (cc_major == 8 && cc_minor >= 9);
+    f.has_block_scaled_mma = block_scaled;
+    f.has_l2_evict_first = true;
+    f.has_coop_launch = true;
+    return f;
+}
+
+std::size_t measure_linear(int rows, int in_cols, int out_cols, weights::DenseFormat fmt,
+                           const gpu::Facts& facts, const gpu::Paths& paths) {
+    alignas(16) static const std::byte k_dummy_data[64]{};
+    alignas(16) static const float k_dummy_scales[16]{};
+    nn::Linear lin{};
+    lin.w.data = k_dummy_data;
+    lin.w.scales = k_dummy_scales;
+    lin.w.rows = out_cols;
+    lin.w.cols = in_cols;
+    lin.w.format = fmt;
+    lin.w.group_elems = (fmt == weights::DenseFormat::int4) ? 128 : 0;
+    lin.facts = &facts;
+    lin.paths = &paths;
+    lin.blas_workspace_bytes = std::size_t{4} << 20;
+
+    nn::Ctx mc = nn::Ctx::measure();
+    const nn::Tensor<const __nv_bfloat16> x{nullptr, rows, in_cols};
+    const nn::Tensor<__nv_bfloat16> y{nullptr, rows, out_cols};
+    lin.forward(mc, x, y);
+    return mc.total_bytes();
+}
+
+std::size_t measure_lm_head(int rows, int in_cols, int vocab, weights::DenseFormat fmt,
+                            const gpu::Facts& facts, const gpu::Paths& paths) {
+    alignas(16) static const std::byte k_dummy_data[64]{};
+    alignas(16) static const float k_dummy_scales[16]{};
+    nn::LmHead head{};
+    head.w.data = k_dummy_data;
+    head.w.scales = k_dummy_scales;
+    head.w.rows = vocab;
+    head.w.cols = in_cols;
+    head.w.format = fmt;
+    head.facts = &facts;
+    head.paths = &paths;
+
+    nn::Ctx mc = nn::Ctx::measure();
+    const nn::Tensor<const __nv_bfloat16> x{nullptr, rows, in_cols};
+    const nn::Tensor<float> logits{nullptr, rows, vocab};
+    head.forward(mc, x, logits);
+    return mc.total_bytes();
+}
+
+std::size_t measure_moe(int rows, weights::ExpertFormat fmt, const gpu::Facts& facts,
+                        const gpu::Paths& paths) {
+    alignas(16) static const std::byte k_dummy_data[64]{};
+    alignas(16) static const __nv_bfloat16 k_dummy_router[64]{};
+    nn::MoE moe{};
+    moe.experts.w13 = k_dummy_data;
+    moe.experts.w2 = k_dummy_data;
+    moe.experts.w13_format = fmt;
+    moe.experts.w2_format = fmt;
+    moe.router_w = k_dummy_router;
+    moe.facts = &facts;
+    moe.paths = &paths;
+    moe.shape = kernels::moe::Shape{
+        .hidden = 2048,
+        .inter = 512,
+        .experts = 64,
+        .top_k = 8,
+    };
+    moe.blas_workspace_bytes = std::size_t{4} << 20;
+
+    nn::Ctx mc = nn::Ctx::measure();
+    const nn::Tensor<const __nv_bfloat16> x{nullptr, rows, 2048};
+    const nn::Tensor<__nv_bfloat16> out{nullptr, rows, 2048};
+    moe.prefill(mc, x, nullptr, out);
+    return mc.total_bytes();
+}
+
+void test_issue433_2047_spike_covered_by_grid() {
+    const gpu::Facts sm120 = make_facts(12, 0, true);
+    const gpu::Paths paths{};
+    const int cap = 2048;
+    const auto grid = nn::prefill_measure_grid(cap);
+
+    bool has_2047 = false;
+    for (int m : grid) {
+        if (m == 2047) has_2047 = true;
+    }
+    SEPPIA_TEST_CHECK(has_2047);
+
+    for (weights::DenseFormat fmt :
+         {weights::DenseFormat::fp8, weights::DenseFormat::q4_k, weights::DenseFormat::nvfp4}) {
+        std::size_t alloc = 0;
+        for (int g : grid) {
+            alloc = std::max(alloc, measure_linear(g, 2048, 4096, fmt, sm120, paths));
+        }
+        const std::size_t peak_2047 = measure_linear(2047, 2048, 4096, fmt, sm120, paths);
+        const std::size_t peak_2048 = measure_linear(2048, 2048, 4096, fmt, sm120, paths);
+        if (fmt == weights::DenseFormat::fp8 || fmt == weights::DenseFormat::q4_k) {
+            SEPPIA_TEST_CHECK(peak_2047 > peak_2048);
+        }
+        SEPPIA_TEST_CHECK(peak_2047 <= alloc);
+    }
+}
+
+void test_exhaustive_m_sweep_linear_moe_head() {
+    const std::array<gpu::Facts, 4> archs = {
+        make_facts(8, 6, false),
+        make_facts(8, 9, false),
+        make_facts(12, 0, false),
+        make_facts(12, 0, true),
+    };
+    const gpu::Paths paths{};
+    const std::array<int, 6> caps = {64, 256, 512, 1024, 2048, 4096};
+    const std::array<weights::DenseFormat, 9> dense_fmts = {
+        weights::DenseFormat::bf16,  weights::DenseFormat::fp8,   weights::DenseFormat::int8,
+        weights::DenseFormat::q4_k,  weights::DenseFormat::q6_k,  weights::DenseFormat::iq4_xs,
+        weights::DenseFormat::nvfp4, weights::DenseFormat::mxfp4, weights::DenseFormat::mxfp8,
+    };
+    const std::array<weights::ExpertFormat, 7> expert_fmts = {
+        weights::ExpertFormat::bf16,  weights::ExpertFormat::fp8,   weights::ExpertFormat::int8,
+        weights::ExpertFormat::q4_k,  weights::ExpertFormat::nvfp4, weights::ExpertFormat::mxfp4,
+        weights::ExpertFormat::mxfp8,
+    };
+
+    for (const gpu::Facts& facts : archs) {
+        for (int cap : caps) {
+            const auto grid = nn::prefill_measure_grid(cap);
+            for (weights::DenseFormat fmt : dense_fmts) {
+                std::size_t alloc = 0;
+                for (int g : grid) {
+                    alloc = std::max(alloc, measure_linear(g, 2048, 4096, fmt, facts, paths));
+                }
+                for (int m = 1; m <= cap; ++m) {
+                    if (cap > 512 && m > 140 && m < cap - 32 && (m % 16) != 15 && (m % 16) != 0 &&
+                        (m % 16) != 1 && (m % 64) != 63) {
+                        continue;
+                    }
+                    const std::size_t need = measure_linear(m, 2048, 4096, fmt, facts, paths);
+                    SEPPIA_TEST_CHECK(need <= alloc);
+                }
+            }
+            for (weights::DenseFormat fmt : {weights::DenseFormat::bf16, weights::DenseFormat::fp8,
+                                             weights::DenseFormat::q6_k}) {
+                std::size_t alloc = 0;
+                for (int g : grid) {
+                    alloc = std::max(alloc, measure_lm_head(g, 2048, 4096, fmt, facts, paths));
+                }
+                for (int m : {1, 7, 8, 9, 15, 16, 17, 47, 48, 49, cap - 15, cap - 1, cap}) {
+                    if (m < 1 || m > cap) continue;
+                    SEPPIA_TEST_CHECK(measure_lm_head(m, 2048, 4096, fmt, facts, paths) <= alloc);
+                }
+            }
+            if (cap <= 1024) {
+                for (weights::ExpertFormat fmt : expert_fmts) {
+                    std::size_t alloc = 0;
+                    for (int g : grid) {
+                        alloc = std::max(alloc, measure_moe(g, fmt, facts, paths));
+                    }
+                    for (int m :
+                         {1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, cap - 15, cap - 1, cap}) {
+                        if (m < 1 || m > cap) continue;
+                        SEPPIA_TEST_CHECK(measure_moe(m, fmt, facts, paths) <= alloc);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void test_nvfp4_measure_null_data_parity_and_modes() {
+    alignas(16) static const std::byte k_dummy_data[64]{};
+    alignas(16) static const std::byte k_dummy_scales[64]{};
+    alignas(16) static const std::byte k_dummy_swz[512]{};
+
+    const std::array<gpu::Facts, 4> archs = {
+        make_facts(8, 6, false),
+        make_facts(8, 9, false),
+        make_facts(12, 0, false),
+        make_facts(12, 0, true),
+    };
+    gpu::Paths paths{};
+    paths.dense_mma = gpu::DenseMmaPath::block_scaled_120a;
+
+    struct Nvfp4Case {
+        weights::Nvfp4ActMode mode;
+        float act_scale;
+        bool has_swz;
+    };
+    constexpr std::array<Nvfp4Case, 4> k_cases{{
+        {weights::Nvfp4ActMode::auto_pick, 2.0f, false},
+        {weights::Nvfp4ActMode::auto_pick, 2.0f, true},
+        {weights::Nvfp4ActMode::auto_pick, 0.0f, false},
+        {weights::Nvfp4ActMode::a16_only, 0.0f, false},
+    }};
+    constexpr std::array<int, 9> k_ms{1, 8, 15, 16, 63, 64, 65, 131, 2047};
+
+    auto run_measure = [&](const weights::Dense& w, int m, const gpu::Facts& facts) -> std::size_t {
+        nn::Linear lin{};
+        lin.w = w;
+        lin.facts = &facts;
+        lin.paths = &paths;
+        lin.blas_workspace_bytes = std::size_t{4} << 20;
+        nn::Ctx mc = nn::Ctx::measure();
+        lin.forward(mc, nn::Tensor<const __nv_bfloat16>{nullptr, m, w.cols},
+                    nn::Tensor<__nv_bfloat16>{nullptr, m, w.rows});
+        return mc.total_bytes();
+    };
+
+    const auto grid = nn::prefill_measure_grid(2048);
+    for (const gpu::Facts& facts : archs) {
+        for (const Nvfp4Case& tc : k_cases) {
+            weights::Dense live{};
+            live.data = k_dummy_data;
+            live.scales = k_dummy_scales;
+            live.swizzled_scales = tc.has_swz ? k_dummy_swz : nullptr;
+            live.rows = 4096;
+            live.cols = 2048;
+            live.format = weights::DenseFormat::nvfp4;
+            live.nvfp4_act_mode = tc.mode;
+            live.act_scale = tc.act_scale;
+            weights::validate_dense(live);
+
+            weights::Dense null_both = live;
+            null_both.data = nullptr;
+            null_both.scales = nullptr;
+            SEPPIA_TEST_THROWS(weights::validate_dense(null_both), std::runtime_error);
+
+            weights::Dense null_data_only = live;
+            null_data_only.data = nullptr;
+            SEPPIA_TEST_THROWS(weights::validate_dense(null_data_only), std::runtime_error);
+
+            std::size_t grid_alloc = 0;
+            for (int g : grid) {
+                grid_alloc = std::max(grid_alloc, run_measure(live, g, facts));
+            }
+            for (int m : k_ms) {
+                const std::size_t bytes_live = run_measure(live, m, facts);
+                const std::size_t bytes_null_both = run_measure(null_both, m, facts);
+                const std::size_t bytes_null_data = run_measure(null_data_only, m, facts);
+                SEPPIA_TEST_EQ(bytes_null_both, bytes_live);
+                SEPPIA_TEST_EQ(bytes_null_data, bytes_live);
+                SEPPIA_TEST_CHECK(bytes_live <= grid_alloc);
+            }
+        }
+    }
+}
+
+void test_packed_swiglu_mlp_measure_parity() {
+    alignas(16) static const std::byte k_dummy_data[64]{};
+    alignas(16) static const std::byte k_dummy_scales[64]{};
+
+    const std::array<gpu::Facts, 4> archs = {
+        make_facts(8, 6, false),
+        make_facts(8, 9, false),
+        make_facts(12, 0, false),
+        make_facts(12, 0, true),
+    };
+    gpu::Paths paths{};
+    paths.dense_mma = gpu::DenseMmaPath::block_scaled_120a;
+
+    constexpr std::array<weights::DenseFormat, 5> k_fmts{
+        weights::DenseFormat::nvfp4,
+        weights::DenseFormat::mxfp8,
+        weights::DenseFormat::mxfp8_block32,
+        weights::DenseFormat::fp8_block,
+        weights::DenseFormat::bf16,
+    };
+    constexpr std::array<int, 9> k_ms{1, 8, 9, 16, 32, 63, 64, 65, 128};
+    const auto grid = nn::prefill_measure_grid(256);
+
+    auto measure_mlp = [&](const nn::Mlp& mlp, int m) -> std::size_t {
+        nn::Ctx mc = nn::Ctx::measure();
+        mlp.forward(mc, nn::Tensor<const __nv_bfloat16>{nullptr, m, mlp.in_features()},
+                    nn::Tensor<__nv_bfloat16>{nullptr, m, mlp.out_features()});
+        return mc.total_bytes();
+    };
+
+    for (const gpu::Facts& facts : archs) {
+        for (weights::DenseFormat fmt : k_fmts) {
+            const int hidden = (fmt == weights::DenseFormat::fp8_block) ? 512 : 48;
+            const int in_cols = 1024;
+            for (bool packed : {false, true}) {
+                auto make_w = [&](int rows, int cols, weights::DenseFormat wfmt, bool null_data) {
+                    weights::Dense w{};
+                    w.data = null_data ? nullptr : k_dummy_data;
+                    w.scales = (null_data || wfmt == weights::DenseFormat::bf16) ? nullptr
+                                                                                 : k_dummy_scales;
+                    w.rows = rows;
+                    w.cols = cols;
+                    w.format = wfmt;
+                    return w;
+                };
+                auto make_mlp = [&](bool null_data) {
+                    nn::Mlp mlp{};
+                    if (packed) {
+                        mlp.fc1.w = make_w(2 * hidden, in_cols, fmt, null_data);
+                    } else {
+                        mlp.fc1.w = make_w(hidden, in_cols, fmt, null_data);
+                        mlp.up.w = make_w(hidden, in_cols, fmt, null_data);
+                    }
+                    mlp.fc2.w = make_w(in_cols, hidden, weights::DenseFormat::bf16, null_data);
+                    mlp.fc1.facts = &facts;
+                    mlp.fc1.paths = &paths;
+                    mlp.up.facts = &facts;
+                    mlp.up.paths = &paths;
+                    mlp.fc2.facts = &facts;
+                    mlp.fc2.paths = &paths;
+                    mlp.act = nn::Activation::swiglu;
+                    return mlp;
+                };
+                const nn::Mlp live_mlp = make_mlp(false);
+                const nn::Mlp null_mlp = make_mlp(true);
+
+                std::size_t grid_alloc = 0;
+                for (int g : grid) grid_alloc = std::max(grid_alloc, measure_mlp(live_mlp, g));
+                for (int m : k_ms) {
+                    const std::size_t live_b = measure_mlp(live_mlp, m);
+                    const std::size_t null_b = measure_mlp(null_mlp, m);
+                    SEPPIA_TEST_EQ(null_b, live_b);
+                    SEPPIA_TEST_CHECK(live_b <= grid_alloc);
+                    if (packed && (m == 8 || m == 16) && fmt != weights::DenseFormat::bf16) {
+                        SEPPIA_TEST_EQ(nn::pick_split_mlp_path(live_mlp, m, facts, paths),
+                                       nn::SplitMlpPath::separate_linear_swiglu);
+                        SEPPIA_TEST_EQ(nn::pick_split_mlp_path(null_mlp, m, facts, paths),
+                                       nn::SplitMlpPath::separate_linear_swiglu);
+                    }
+                }
+            }
+        }
+    }
+
+    gpu::Facts sm120a_188 = make_facts(12, 0, true);
+    sm120a_188.sms = 188;
+    auto make_mxfp8 = [](int r, int c, bool null_data, bool swizzled) {
+        weights::Dense w{};
+        w.data = null_data ? nullptr : k_dummy_data;
+        w.scales = null_data ? nullptr : k_dummy_scales;
+        w.swizzled_scales = swizzled ? k_dummy_scales : nullptr;
+        w.rows = r;
+        w.cols = c;
+        w.format = weights::DenseFormat::mxfp8;
+        return w;
+    };
+    {
+        nn::Mlp lt_mlp{};
+        lt_mlp.fc1.w = make_mxfp8(4096, 2048, false, true);
+        lt_mlp.fc2.w = make_mxfp8(2048, 2048, false, true);
+        lt_mlp.fc1.facts = &sm120a_188;
+        lt_mlp.fc1.paths = &paths;
+        lt_mlp.fc2.facts = &sm120a_188;
+        lt_mlp.fc2.paths = &paths;
+        lt_mlp.act = nn::Activation::swiglu;
+        SEPPIA_TEST_EQ(nn::pick_linear_path(lt_mlp.fc1.w, 32, sm120a_188, paths),
+                       nn::LinearPath::mxfp8_lt);
+        SEPPIA_TEST_EQ(nn::pick_split_mlp_path(lt_mlp, 32, sm120a_188, paths),
+                       nn::SplitMlpPath::separate_linear_swiglu);
+    }
+#ifdef SEPPIA_HAS_SM120A
+    for (bool packed : {false, true}) {
+        auto make_wide_mlp = [&](bool null_data) {
+            nn::Mlp mlp{};
+            if (packed) {
+                mlp.fc1.w = make_mxfp8(19968, 6656, null_data, true);
+            } else {
+                mlp.fc1.w = make_mxfp8(9984, 6656, null_data, true);
+                mlp.up.w = make_mxfp8(9984, 6656, null_data, true);
+            }
+            mlp.fc2.w = make_mxfp8(6656, 9984, null_data, true);
+            mlp.fc1.facts = &sm120a_188;
+            mlp.fc1.paths = &paths;
+            mlp.up.facts = &sm120a_188;
+            mlp.up.paths = &paths;
+            mlp.fc2.facts = &sm120a_188;
+            mlp.fc2.paths = &paths;
+            mlp.act = nn::Activation::swiglu;
+            return mlp;
+        };
+        const nn::Mlp live_mlp = make_wide_mlp(false);
+        const nn::Mlp null_mlp = make_wide_mlp(true);
+        SEPPIA_TEST_EQ(nn::pick_linear_path(live_mlp.fc1.w, 32, sm120a_188, paths),
+                       nn::LinearPath::block_gemm_120a);
+        SEPPIA_TEST_EQ(nn::pick_split_mlp_path(live_mlp, 32, sm120a_188, paths),
+                       nn::SplitMlpPath::separate_linear_swiglu);
+        SEPPIA_TEST_EQ(nn::pick_split_mlp_path(null_mlp, 32, sm120a_188, paths),
+                       nn::SplitMlpPath::separate_linear_swiglu);
+        SEPPIA_TEST_EQ(measure_mlp(null_mlp, 32), measure_mlp(live_mlp, 32));
+    }
+#endif
+}
+
+}  // namespace
+
+int main() {
+    return seppia::test::run("nn_ctx_exactness_invariants", [] {
+        test_issue433_2047_spike_covered_by_grid();
+        test_exhaustive_m_sweep_linear_moe_head();
+        test_nvfp4_measure_null_data_parity_and_modes();
+        test_packed_swiglu_mlp_measure_parity();
+    });
+}

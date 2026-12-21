@@ -20,6 +20,24 @@ constexpr double k_mixed_decode_to_prefill_ratio = 1.0;
 constexpr double k_max_decode_credit_ms = 250.0;
 constexpr double k_min_credit_eps_ms = 1e-6;
 
+struct CheckpointSave {
+    KvPool& pool;
+    int32_t slot;
+
+    CheckpointSave(KvPool& owner, int32_t id) noexcept : pool(owner), slot(id) {}
+    CheckpointSave(const CheckpointSave&) = delete;
+    CheckpointSave& operator=(const CheckpointSave&) = delete;
+
+    void commit() noexcept { slot = -1; }
+    ~CheckpointSave() noexcept {
+        if (slot < 0) return;
+        try {
+            pool.discard_checkpoint(slot);
+        } catch (...) {
+        }
+    }
+};
+
 KvPoolConfig make_pool_config(const models::BatchSpec& spec, kv::Format kv_fmt,
                               tier::CacheIsolation isolation) noexcept {
     KvPoolConfig cfg{};
@@ -1116,25 +1134,29 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
         const auto ck = kv_pool_.attach_checkpoint(
             active_req.slot_id, split_prefix, active_req.req->image_digests,
             split.split_is_intermediate, split.split_is_prompt_end);
-        if (ck.evicted.has_value()) {
-            const uint64_t eff_tenant =
-                tier::effective_tenant_ns(cfg_.cache_isolation, active_req.req->tenant_ns);
-            const bool superseded_by_new =
-                ck.evicted->tenant_ns == eff_tenant &&
-                ck.evicted->tokens.size() <= split_prefix.size() &&
-                std::equal(ck.evicted->tokens.begin(), ck.evicted->tokens.end(),
-                           split_prefix.begin()) &&
-                ck.evicted->image_digests.size() <= active_req.req->image_digests.size() &&
-                std::equal(ck.evicted->image_digests.begin(), ck.evicted->image_digests.end(),
-                           active_req.req->image_digests.begin());
-            if (!superseded_by_new) park_evicted_checkpoint(*ck.evicted);
-        }
-        if (ck.checkpoint_slot >= 0) {
+        if (ck.is_newly_attached) {
+            CheckpointSave save(kv_pool_, ck.checkpoint_slot);
+            if (ck.evicted.has_value()) {
+                const uint64_t eff_tenant =
+                    tier::effective_tenant_ns(cfg_.cache_isolation, active_req.req->tenant_ns);
+                const bool superseded_by_new =
+                    ck.evicted->tenant_ns == eff_tenant &&
+                    ck.evicted->tokens.size() <= split_prefix.size() &&
+                    std::equal(ck.evicted->tokens.begin(), ck.evicted->tokens.end(),
+                               split_prefix.begin()) &&
+                    ck.evicted->image_digests.size() <= active_req.req->image_digests.size() &&
+                    std::equal(ck.evicted->image_digests.begin(), ck.evicted->image_digests.end(),
+                               active_req.req->image_digests.begin());
+                if (!superseded_by_new) park_evicted_checkpoint(*ck.evicted);
+            }
             runtime_.copy_slot(models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint},
                                models::SlotRef{active_req.slot_id, models::SlotKind::active});
             if (!ck.tail_dst_pages.empty()) {
                 runtime_.copy_kv_pages(ck.tail_dst_pages, ck.tail_src_pages);
             }
+            save.commit();
+        }
+        if (ck.checkpoint_slot >= 0) {
             active_req.highest_saved_split =
                 std::max(active_req.highest_saved_split, split.split_to_save);
         }
