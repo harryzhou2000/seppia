@@ -249,12 +249,6 @@ constexpr bool moe_cache_fits_decode(bool cache_active, int live_slots, int fetc
            static_cast<int64_t>(live_slots) + fetch_scratch_slots;
 }
 
-constexpr bool overlap_expert_fill(int rows, int live_slots, int experts, bool fused_s8tc,
-                                   bool early_shared, bool pdl) noexcept {
-    return rows > 1 && rows <= k_max_decode_m && live_slots < experts && fused_s8tc &&
-           early_shared && !pdl;
-}
-
 constexpr bool should_use_prefill_moe(bool is_prefill, int tokens, int decode_limit,
                                       bool cache_active, int live_slots, int fetch_scratch_slots,
                                       int experts, int top_k) noexcept {
