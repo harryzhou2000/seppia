@@ -347,6 +347,7 @@ void KvPool::release_checkpoint_locked(RadixNode& node) noexcept {
     free_checkpoint_slots_.push_back(node.checkpoint_slot);
     node.checkpoint_slot = -1;
     node.is_intermediate_checkpoint = false;
+    node.checkpoint_images.clear();
 }
 
 void KvPool::release_seal_checkpoint_locked(int32_t ckpt_id) {
@@ -1396,6 +1397,20 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
     res.checkpoint_slot = ckpt_id;
     res.is_newly_attached = true;
     return res;
+}
+
+void KvPool::discard_checkpoint(int32_t checkpoint_slot) {
+    std::lock_guard lock(mu_);
+    require_arg(checkpoint_slot >= 0 && checkpoint_slot < cfg_.checkpoint_slots,
+                "KvPool::discard_checkpoint: slot out of range");
+    if (kv::is_sealed(cfg_.kv_format)) {
+        release_seal_checkpoint_locked(checkpoint_slot);
+        return;
+    }
+    const int32_t owner = checkpoint_owner_node_[static_cast<std::size_t>(checkpoint_slot)];
+    if (owner <= 0) return;
+    release_checkpoint_locked(nodes_[static_cast<std::size_t>(owner)]);
+    schedule_evict_if_eligible_locked(owner);
 }
 
 void KvPool::release_slot_locked(int32_t slot_id) {
