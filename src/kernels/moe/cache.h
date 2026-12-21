@@ -74,6 +74,6 @@ void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
                  const StagePlanes& stage, int sms, cudaStream_t stream);
 void fill(const Table& t, int sms, cudaStream_t stream, bool enable_pdl = false);
 void fill_split(const Table& t, int sms, cudaStream_t stream, cudaStream_t aux,
-                cudaEvent_t up_ready = nullptr, cudaEvent_t down_ready = nullptr);
+                cudaEvent_t up_ready, cudaEvent_t down_ready);
 
 }  // namespace seppia::kernels::moe::cache
