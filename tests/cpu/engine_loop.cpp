@@ -104,6 +104,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     void copy_kv_pages(std::span<const int32_t> dst_pages,
                        std::span<const int32_t> src_pages) override {
         SEPPIA_TEST_EQ(dst_pages.size(), src_pages.size());
+        if (fail_page_copy) throw std::runtime_error("injected tail copy failure");
         ++copy_kv_pages_calls;
         copied_kv_page_count += static_cast<int>(dst_pages.size());
     }
@@ -386,6 +387,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     int spec_verify_steps = 0;
     int copy_slot_calls = 0;
     int copy_kv_pages_calls = 0;
+    bool fail_page_copy = false;
     int copied_kv_page_count = 0;
     kv::Format kv_format_override = kv::Format::fp8;
     int max_observed_active_slots = 0;
@@ -3444,6 +3446,89 @@ void test_loop_terminal_finish_callback_false_matrix() {
     batch_loop.kv_pool().verify_invariants();
 }
 
+void test_checkpoint_save_rollback() {
+    const std::vector<int32_t> prefix(64, 7);
+    const std::vector<int32_t> retry(65, 7);
+    const std::vector<int32_t> other(64, 8);
+    for (const auto& [name, fmt] : kv::k_format_names) {
+        (void)name;
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                     .max_slots = 2,
+                                     .recommended_max_slots = 2,
+                                     .max_kv_pages = 512,
+                                     .mapped_kv_pages = 512,
+                                     .checkpoint_slots = 1};
+        FakeBatchRuntime runtime(spec, 4096);
+        runtime.kv_format_override = fmt;
+        runtime.init_batch_pool({2, 512, 512, 1, 0});
+        FakeHostRamStore store;
+        engine::LoopHostOps ops{};
+        bool fail_park = false;
+        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t>,
+                             std::optional<models::SlotRef> slot, uint64_t, uint64_t&) {
+            if (fail_park && !entry.warmed_prefix && slot &&
+                slot->kind == models::SlotKind::checkpoint) {
+                throw std::runtime_error("injected victim park failure");
+            }
+            return false;
+        };
+        engine::Loop loop(runtime, nullptr, &store, {.min_park_tokens = 64}, std::move(ops));
+        const auto check_failed_save = [&](const std::vector<int32_t>& tokens) {
+            const auto& pool = loop.kv_pool();
+            const auto after = pool.stats();
+            SEPPIA_TEST_EQ(after.checkpoint_slots_used, 0);
+            SEPPIA_TEST_EQ(after.active_slots, 0);
+            SEPPIA_TEST_EQ(after.active_pages, 0);
+            SEPPIA_TEST_EQ(after.free_pages + after.cached_unpinned_pages, after.mapped_pages);
+            if (kv::is_sealed(fmt)) SEPPIA_TEST_EQ(after.free_pages, after.mapped_pages);
+            SEPPIA_TEST_EQ(pool.find_checkpoint_slot(tokens, {}, 1), -1);
+            pool.verify_invariants();
+        };
+
+        runtime.on_copy_slot = [](models::SlotRef dst, models::SlotRef) {
+            if (dst.kind == models::SlotKind::checkpoint) {
+                throw std::runtime_error("injected checkpoint save failure");
+            }
+        };
+        SEPPIA_TEST_THROWS(loop.warm_prefix(prefix, 1), std::runtime_error);
+        runtime.on_copy_slot = {};
+        check_failed_save(prefix);
+        if (kv::is_sealed(fmt)) {
+            runtime.fail_page_copy = true;
+            SEPPIA_TEST_THROWS(loop.warm_prefix(prefix, 1), std::runtime_error);
+            runtime.fail_page_copy = false;
+            check_failed_save(prefix);
+        }
+        SEPPIA_TEST_EQ(loop.warm_prefix(retry, 1).reused_tokens, 0);
+        const int copies = runtime.copy_slot_calls;
+        (void)loop.warm_prefix(prefix, 1);
+        SEPPIA_TEST_EQ(runtime.copy_slot_calls, copies);
+        if (kv::is_sealed(fmt)) {
+            runtime.fail_page_copy = true;
+            SEPPIA_TEST_THROWS(loop.warm_prefix(retry, 1), std::runtime_error);
+            runtime.fail_page_copy = false;
+            const auto after = loop.kv_pool().stats();
+            SEPPIA_TEST_EQ(after.checkpoint_slots_used, 1);
+            SEPPIA_TEST_EQ(after.active_slots, 0);
+            SEPPIA_TEST_EQ(after.active_pages, 0);
+            SEPPIA_TEST_EQ(after.free_pages, after.mapped_pages - 4);
+            loop.kv_pool().verify_invariants();
+        }
+        SEPPIA_TEST_EQ(loop.warm_prefix(retry, 1).reused_tokens, 64);
+        const int before_park = runtime.copy_slot_calls;
+        fail_park = true;
+        SEPPIA_TEST_THROWS(loop.warm_prefix(other, 1), std::runtime_error);
+        fail_park = false;
+        SEPPIA_TEST_EQ(runtime.copy_slot_calls, before_park);
+        check_failed_save(other);
+        SEPPIA_TEST_EQ(loop.warm_prefix(std::vector<int32_t>(65, 8), 1).reused_tokens, 0);
+        loop.clear_caches();
+        const auto cleared = loop.kv_pool().stats();
+        SEPPIA_TEST_EQ(cleared.free_pages, cleared.mapped_pages);
+        loop.kv_pool().verify_invariants();
+    }
+}
+
 void test_loop_checkpoint_all_kv_formats() {
     for (const auto& [name, fmt] : kv::k_format_names) {
         (void)name;
@@ -4772,6 +4857,7 @@ int main() {
         test_loop_l123_host_spill_disk_restore_and_restart();
         test_loop_l123_concurrent_tsan();
         test_loop_terminal_finish_callback_false_matrix();
+        test_checkpoint_save_rollback();
         test_loop_checkpoint_all_kv_formats();
         test_loop_want_logprobs_without_top_k();
         test_loop_spec_gate_warm_hysteresis_and_request_reset();
