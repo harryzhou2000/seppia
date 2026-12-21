@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_quant_helpers.h"
 
 #include "kernels/moe/cache.h"
 
@@ -93,6 +93,124 @@ struct Fixture {
         SEPPIA_TEST_EQ(f, static_cast<float>(expert) + 0.5f);
     }
 };
+
+void test_split_fill_graph_replay(const GpuContext& ctx) {
+    constexpr moe::Shape sh{512, 512, 24, 4, false};
+    constexpr int m = 2;
+    constexpr int pairs = m * sh.top_k;
+    constexpr int capacity = 2 * pairs;
+    const auto stream = ctx.stream.get();
+    const auto aux = cuda::OwnedStream::create();
+    auto up_ready = cuda::Event::create();
+    auto down_ready = cuda::Event::create();
+    Rng rng(74);
+    const auto packed = [&](weights::ExpertFormat fmt, int rows) {
+        const auto spec = weights::expert_spec(fmt);
+        const std::size_t stride = sz(sh.hidden / spec.qk) * spec.block_bytes;
+        const int count = rows * sh.experts;
+        std::vector<uint8_t> data(sz(count) * stride);
+        for (int row = 0; row < count; ++row) {
+            fill_gguf_row(rng, gguf_storage_of(fmt), data.data() + sz(row) * stride,
+                          sh.hidden, 0.03, GgufProfile::moe);
+        }
+        DeviceArray<uint8_t> device(data);
+        moe::repack_s8tc_inplace(device.get(), sh.experts, rows, sh.hidden, fmt, stream);
+        auto host = cuda::try_map(data.size());
+        SEPPIA_TEST_CHECK(host.has_value());
+        CUDA_CHECK(cudaMemcpyAsync(host->data(), device.get(), data.size(), cudaMemcpyDeviceToHost,
+                                   stream));
+        ctx.sync();
+        return std::move(*host);
+    };
+    weights::Expert ex{};
+    ex.w13_format = weights::ExpertFormat::iq4_xs;
+    ex.w2_format = weights::ExpertFormat::q4_k;
+    ex.w13_layout = ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
+    ex.gate_up = weights::GateUpLayout::split;
+    auto up = packed(ex.w13_format, 2 * sh.inter);
+    auto down = packed(ex.w2_format, sh.hidden);
+    const auto up_stride = up.bytes() / sh.experts;
+    const auto down_stride = down.bytes() / sh.experts;
+    DeviceArray<uint16_t> x(to_bf16(randn_bf16(rng, sz(m, sh.hidden), 0.5)));
+    DeviceArray<float> wts(std::vector<float>(pairs, 0.25f));
+    DeviceArray<int32_t> ids(std::vector<int32_t>{8, 9, 10, 11, 12, 13, 14, 15});
+    const moe::LaunchPolicy policy{.cc = ctx.facts.cc(),
+                                   .sms = ctx.facts.sms,
+                                   .smem_block_optin_bytes = ctx.facts.smem_block_optin_bytes};
+    struct Replay {
+        DeviceArray<uint8_t> meta;
+        DeviceArray<uint8_t> pool;
+        DeviceArray<uint8_t> scratch;
+        DeviceArray<int32_t> routes;
+        cache::Table table;
+        const float* out = nullptr;
+        cuda::Graph graph;
+    };
+    Replay paths[2];
+    for (auto& p : paths) {
+        const bool split = &p == &paths[1];
+        p.meta = DeviceArray<uint8_t>(cache::bytes(sh.experts, pairs, pairs));
+        p.pool = DeviceArray<uint8_t>(capacity * (up_stride + down_stride));
+        p.scratch = DeviceArray<uint8_t>(moe::s8tc_decode_scratch_bytes(m, sh));
+        p.routes = DeviceArray<int32_t>(pairs);
+        p.table = cache::bind(p.meta.get(), sh.experts, pairs, pairs);
+        auto* dst = reinterpret_cast<std::byte*>(p.pool.get());
+        p.table.planes[0] = {static_cast<const std::byte*>(up.device_ptr()), dst, up_stride};
+        p.table.planes[1] = {static_cast<const std::byte*>(down.device_ptr()),
+                             dst + capacity * up_stride, down_stride};
+        p.table.plane_count = 2;
+        cache::seed(p.table, stream);
+        ex.w13 = p.table.planes[0].dst;
+        ex.w2 = p.table.planes[1].dst;
+        const moe::Workspace ws{p.scratch.get(), p.scratch.bytes(), nullptr, 0};
+        const auto run = [&] {
+            cache::remap(p.table, ids.get(), pairs, p.routes.get(), stream);
+            if (split) {
+                cache::fill_split(p.table, ctx.facts.sms, stream, aux.get(), up_ready, down_ready);
+            } else {
+                cache::fill(p.table, ctx.facts.sms, stream);
+            }
+            p.out = moe::up_down_s8tc_slots(x.get(), m, p.routes.get(), wts.get(), ex, ws, policy,
+                                             stream, sh, nullptr, nullptr, nullptr, nullptr,
+                                             split ? down_ready.get() : nullptr);
+        };
+        run();
+        ctx.sync();
+        p.graph.capture(stream, run);
+        p.graph.instantiate(stream);
+    }
+    const auto& a = paths[0];
+    const auto& b = paths[1];
+    SEPPIA_TEST_THROWS(cache::fill_split(b.table, ctx.facts.sms, stream, stream, up_ready, down_ready),
+                       std::runtime_error);
+    SEPPIA_TEST_THROWS(cache::fill_split(b.table, ctx.facts.sms, stream, aux.get(), up_ready, up_ready),
+                       std::runtime_error);
+    const auto check = [&] {
+        ctx.sync();
+        SEPPIA_TEST_CHECK(a.meta.download() == b.meta.download());
+        SEPPIA_TEST_CHECK(a.pool.download() == b.pool.download());
+        SEPPIA_TEST_CHECK(a.routes.download() == b.routes.download());
+        const auto ref = download_vec<float>(a.out, sz(pairs, sh.hidden));
+        const auto got = download_vec<float>(b.out, ref.size());
+        SEPPIA_TEST_CHECK(std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0);
+        SEPPIA_TEST_CHECK(std::all_of(got.begin(), got.end(), [](float v) { return std::isfinite(v); }));
+        SEPPIA_TEST_CHECK(std::any_of(got.begin(), got.end(), [](float v) { return v != 0; }));
+    };
+    check();
+    const auto replay = [&](int live, const std::vector<int32_t>& experts) {
+        ids.upload(experts);
+        for (auto& p : paths) {
+            if (p.table.live_slots != live) cache::resize(p.table, live, stream);
+            p.graph.launch(stream);
+        }
+        check();
+    };
+    replay(8, {8, 9, 10, 11, 12, 13, 14, 15});
+    replay(8, {7, 1, 9, 1, 12, 3, 0, 14});
+    replay(4, {16, 17, 18, 19, 20, 21, 22, 23});
+    replay(0, {10, 11, 12, 13, 14, 15, 0, 1});
+    replay(8, {8, 7, 6, 5, 4, 3, 2, 1});
+}
 
 void test_seed_and_hits(Fixture& fx) {
     for (int s = 0; s < k_slots; ++s) fx.expect_slot_holds(s, s);
@@ -487,6 +605,7 @@ int main(int argc, char** argv) {
     return seppia::test::run("kernels_moe_cache", [fast] {
         Fixture fx;
         test_seed_and_hits(fx);
+        test_split_fill_graph_replay(fx.ctx);
         test_lru_eviction(fx);
         test_active_set_pinning(fx);
         test_split_tiles_preserves_cache(fx);

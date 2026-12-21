@@ -7,6 +7,10 @@
 #include <cstdint>
 #include <type_traits>
 
+namespace seppia::cuda {
+class Event;
+}
+
 namespace seppia::kernels::moe::cache {
 
 inline constexpr int k_max_experts = 1024;
@@ -73,5 +77,7 @@ void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
                  TileDesc* out_tiles, int32_t* out_n, int32_t* batch_count,
                  const StagePlanes& stage, int sms, cudaStream_t stream);
 void fill(const Table& t, int sms, cudaStream_t stream, bool enable_pdl = false);
+void fill_split(const Table& t, int sms, cudaStream_t stream, cudaStream_t aux,
+                cuda::Event& up_ready, cuda::Event& down_ready);
 
 }  // namespace seppia::kernels::moe::cache

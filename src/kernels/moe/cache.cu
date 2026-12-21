@@ -1,6 +1,7 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
+#include "core/stream.h"
 #include "kernels/common/pdl.cuh"
 #include "kernels/moe/cache.h"
 
@@ -614,6 +615,21 @@ void fill(const Table& t, int sms, cudaStream_t stream, bool enable_pdl) {
     const uint32_t zero_opaque = 0u;
     CUDA_CHECK(pdl_launch(fill_kernel, dim3(grid), dim3(k_fill_threads), 0, stream, enable_pdl, t,
                           zero_opaque));
+}
+
+void fill_split(const Table& t, int sms, cudaStream_t stream, cudaStream_t aux,
+                cuda::Event& up_ready, cuda::Event& down_ready) {
+    SEPPIA_CHECK(t.plane_count == 2 && aux && aux != stream && up_ready && down_ready &&
+                     &up_ready != &down_ready,
+                 "moe::cache::fill_split: expected two planes and distinct streams and events");
+    Table plane = t;
+    plane.plane_count = 1;
+    fill(plane, sms, stream);
+    up_ready.record(stream);
+    up_ready.wait(aux);
+    plane.planes[0] = t.planes[1];
+    fill(plane, sms, aux);
+    down_ready.record(aux);
 }
 
 }  // namespace seppia::kernels::moe::cache

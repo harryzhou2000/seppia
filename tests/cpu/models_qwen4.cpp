@@ -1297,6 +1297,14 @@ void test_spilled_moe_decode_routing_sweep() {
             }
         }
     }
+    SEPPIA_TEST_CHECK(q4::overlap_expert_fill(8, 96, k_exp, true, true, false));
+    SEPPIA_TEST_CHECK(q4::overlap_expert_fill(5, 0, k_exp, true, true, false));
+    SEPPIA_TEST_CHECK(!q4::overlap_expert_fill(1, 96, k_exp, true, true, false));
+    SEPPIA_TEST_CHECK(!q4::overlap_expert_fill(16, 96, k_exp, true, true, false));
+    SEPPIA_TEST_CHECK(!q4::overlap_expert_fill(8, k_exp, k_exp, true, true, false));
+    SEPPIA_TEST_CHECK(!q4::overlap_expert_fill(8, 96, k_exp, false, true, false));
+    SEPPIA_TEST_CHECK(!q4::overlap_expert_fill(8, 96, k_exp, true, false, false));
+    SEPPIA_TEST_CHECK(!q4::overlap_expert_fill(8, 96, k_exp, true, true, true));
     SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(true, 1, 32, false, 256, 0, k_exp, k_tk));
     SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 16, 32, false, 256, 0, k_exp, k_tk));
     SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 16, 32, true, 19, 64, k_exp, k_tk));
