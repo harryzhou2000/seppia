@@ -2,10 +2,12 @@
 
 #include "core/arena.h"
 #include "core/convert.h"
+#include "core/perf.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "models/inkling2/arch.h"
 #include "nn/linear.h"
+#include "nn/mlp.h"
 
 #include <algorithm>
 #include <array>
@@ -2501,6 +2503,321 @@ bool test_bf16_splitk_and_wide(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_mx_mma_m1_to_m63_and_mw2(const GpuContext& ctx, Rng& rng, bool fast_mode) {
+    using F = weights::DenseFormat;
+    using K = dense::DenseEpilogueKind;
+    bool ok = true;
+
+    const DenseMat mxfp4_mat = make_dense(rng, 48, 256, F::mxfp4, 0.2);
+    for (int m : {1, 8, 16, 63}) {
+        SEPPIA_TEST_CHECK(!dense::supports_mx_mma(mxfp4_mat.desc(), m, ctx.facts, ctx.paths));
+    }
+
+    const std::vector<int> full_ms = {1, 2, 4, 8, 9, 16, 17, 24, 32, 33, 48, 63};
+    const std::vector<int> fast_ms = {1, 2, 8, 9, 16, 17, 33, 63};
+    const auto& ms = fast_mode ? fast_ms : full_ms;
+
+    struct ShapeCase {
+        int rows;
+        int cols;
+        int sms;
+        bool all_fmts;
+    };
+    const std::vector<ShapeCase> shapes =
+        fast_mode ? std::vector<ShapeCase>{{17, 256, 128, true},
+                                           {33, 1024, 170, true},
+                                           {48, 288, 128, true},
+                                           {528, 1024, 82, false}}
+                  : std::vector<ShapeCase>{{17, 256, 82, true},
+                                           {33, 1024, 128, true},
+                                           {48, 288, 128, true},
+                                           {48, 1024, 170, true},
+                                           {528, 1024, 128, false},
+                                           {4096, 1024, 128, false}};
+
+    const std::array<F, 5> all_fmts{F::nvfp4, F::mxfp8, F::mxfp8_block32, F::fp8_block, F::bf16};
+    const std::array<F, 2> big_fmts{F::nvfp4, F::mxfp8};
+
+    for (const ShapeCase& sc : shapes) {
+        gpu::Facts f = ctx.facts;
+        f.sms = sc.sms;
+        const std::size_t n_fmts = sc.all_fmts ? all_fmts.size() : big_fmts.size();
+        for (std::size_t fi = 0; fi < n_fmts; ++fi) {
+            const F fmt = sc.all_fmts ? all_fmts[fi] : big_fmts[fi];
+            gpu::Paths p = ctx.paths;
+            if (fmt == F::bf16) p.dense_m1 = gpu::DenseM1Path::tensor_core;
+            const DenseMat mat = make_dense(rng, sc.rows, sc.cols, fmt, 0.25);
+            const weights::Dense w = mat.desc();
+
+            for (int m : ms) {
+                const bool fast_w = (fmt != F::bf16) && ((sc.cols % 256) == 0);
+                const bool expect_supported =
+                    (f.cc() >= 80) && (m <= dense::k_mx_mma_max_m) &&
+                    (fast_w || m <= dense::k_max_decode_m);
+                SEPPIA_TEST_EQ(dense::supports_mx_mma(w, m, f, p), expect_supported);
+                if (!expect_supported) continue;
+                if (sc.rows >= 4096 && m != 16 && m != 33 && m != 63) continue;
+
+                const auto x = randn_bf16(rng, sz(m, sc.cols), 0.5);
+                DeviceArray<uint16_t> dx(to_bf16(x));
+                DeviceArray<uint16_t> dy(sz(m, sc.rows));
+                const std::size_t ws_b = dense::mx_mma_scratch_bytes(sc.rows, sc.cols, m, f, false);
+                DeviceArray<uint8_t> d_ws(std::max<std::size_t>(ws_b, 256u));
+                const dense::MxMmaWorkspace mws{ws_b > 0 ? d_ws.get() : nullptr, ws_b};
+
+                dense::mx_mma_bf16(dx.get(), m, w, dy.get(), f, p, ctx.stream.get(), mws);
+                ctx.sync();
+                const auto got = bf16_download(dy);
+                const auto ref = matvec_ref(mat, x, m);
+                const double l2 = rel_l2(got, ref);
+                const bool pass = std::isfinite(l2) && l2 <= 1.5e-2;
+                if (!pass) {
+                    const auto fn = weights::name_of(fmt);
+                    std::printf("FAIL mx_mma %.*s [%d,%d] sms=%d m=%d ws=%zu: rel_l2=%.6f\n",
+                                static_cast<int>(fn.size()), fn.data(), sc.rows, sc.cols, sc.sms, m,
+                                ws_b, l2);
+                }
+                ok &= pass;
+
+                if (sc.rows == 33 && sc.cols == 1024 && fmt == F::nvfp4 &&
+                    (m == 16 || m == 33 || m == 63)) {
+                    const auto h_res = randn_bf16(rng, sz(m, sc.rows), 0.3);
+                    DeviceArray<uint16_t> d_res(to_bf16(h_res));
+                    DeviceArray<uint16_t> d_sq(sz(m, sc.rows));
+                    dense::mx_mma_bf16(dx.get(), m, w, d_res.get(), f, p, ctx.stream.get(), mws,
+                                       dense::DenseEpilogue{K::add_residual, 0.0f});
+                    dense::mx_mma_bf16(dx.get(), m, w, d_sq.get(), f, p, ctx.stream.get(), mws,
+                                       dense::DenseEpilogue{K::squared_relu_tanh, 16.0f});
+                    ctx.sync();
+                    std::vector<double> ref_res(ref.size()), ref_sq(ref.size());
+                    for (std::size_t i = 0; i < ref.size(); ++i) {
+                        ref_res[i] = static_cast<double>(h_res[i]) + ref[i];
+                        const double r = std::max(0.0, ref[i]);
+                        const double t = 16.0 * std::tanh(r / 16.0);
+                        ref_sq[i] = t * t;
+                    }
+                    const double l2_res = rel_l2(bf16_download(d_res), ref_res);
+                    const double l2_sq = rel_l2(bf16_download(d_sq), ref_sq);
+                    if (!(l2_res <= 1.5e-2 && l2_sq <= 2.0e-2)) {
+                        std::printf("FAIL mx_mma epi m=%d: l2_res=%.6f l2_sq=%.6f\n", m, l2_res,
+                                    l2_sq);
+                    }
+                    ok &= (l2_res <= 1.5e-2);
+                    ok &= (l2_sq <= 2.0e-2);
+                }
+            }
+        }
+    }
+
+    {
+        gpu::Facts f188 = ctx.facts;
+        f188.sms = 188;
+        SEPPIA_TEST_EQ(dense::mx_mma_scratch_bytes(6656, 19968, 8, f188, false),
+                       std::size_t{638976});
+        SEPPIA_TEST_EQ(dense::mx_mma_scratch_bytes(6656, 512, 8, f188, false), std::size_t{0});
+
+        gpu::Facts f32 = ctx.facts;
+        f32.sms = 32;
+        const std::size_t tail_ws = dense::mx_mma_scratch_bytes(1280, 4096, 8, f32, false);
+        SEPPIA_TEST_EQ(tail_ws, std::size_t{81920});
+        const auto tx = randn_bf16(rng, sz(8, 4096), 0.5);
+        DeviceArray<uint16_t> dtx(to_bf16(tx)), dty(sz(8, 1280));
+        DeviceArray<uint8_t> dtws(tail_ws);
+        for (F fmt : {F::nvfp4, F::mxfp8}) {
+            const DenseMat tail_mat = make_dense(rng, 1280, 4096, fmt, 0.2);
+            dense::mx_mma_bf16(dtx.get(), 8, tail_mat.desc(), dty.get(), f32, ctx.paths,
+                               ctx.stream.get(), dense::MxMmaWorkspace{dtws.get(), tail_ws});
+            ctx.sync();
+            ok &= (rel_l2(bf16_download(dty), matvec_ref(tail_mat, tx, 8)) <= 1.5e-2);
+        }
+    }
+
+    {
+        gpu::Facts f = ctx.facts;
+        f.sms = 170;
+        const DenseMat mat = make_dense(rng, 48, 1024, F::nvfp4, 0.25);
+        const weights::Dense w = mat.desc();
+        const int m = 16;
+        const std::size_t need_ws = dense::mx_mma_scratch_bytes(48, 1024, m, f, false);
+        SEPPIA_TEST_CHECK(need_ws > 256u);
+        const auto x = randn_bf16(rng, sz(m, 1024), 0.5);
+        DeviceArray<uint16_t> dx(to_bf16(x));
+        DeviceArray<uint16_t> dy_small(sz(m, 48)), dy_eager(sz(m, 48)), dy_graph(sz(m, 48));
+        DeviceArray<uint8_t> d_ws(need_ws);
+
+        perf::set_console_echo(false);
+        perf::state().reset_request();
+        dense::mx_mma_bf16(dx.get(), m, w, dy_small.get(), f, ctx.paths, ctx.stream.get(),
+                           dense::MxMmaWorkspace{d_ws.get(), need_ws - 256u});
+        ctx.sync();
+        SEPPIA_TEST_CHECK(perf::state().format_warnings().find("mx_mma_splitk_ws_small") !=
+                          std::string::npos);
+        perf::state().reset_request();
+        perf::set_console_echo(true);
+
+        const dense::MxMmaWorkspace mws{d_ws.get(), need_ws};
+        dense::mx_mma_bf16(dx.get(), m, w, dy_eager.get(), f, ctx.paths, ctx.stream.get(), mws);
+        ctx.sync();
+        capture_and_run_once(ctx.stream.get(), [&] {
+            dense::mx_mma_bf16(dx.get(), m, w, dy_graph.get(), f, ctx.paths, ctx.stream.get(), mws);
+        });
+        SEPPIA_TEST_CHECK(dy_graph.download() == dy_eager.download());
+        ok &= (rel_l2(bf16_download(dy_small), matvec_ref(mat, x, m)) <= 1.5e-2);
+
+        std::size_t free0 = 0, total0 = 0, free1 = 0, total1 = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free0, &total0));
+        for (int i = 0; i < 8; ++i) {
+            dense::mx_mma_bf16(dx.get(), m, w, dy_eager.get(), f, ctx.paths, ctx.stream.get(), mws);
+        }
+        ctx.sync();
+        CUDA_CHECK(cudaMemGetInfo(&free1, &total1));
+        SEPPIA_TEST_EQ(free0, free1);
+    }
+
+    std::printf("%s test_mx_mma_m1_to_m63_and_mw2\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool test_mx_mma_packed_swiglu_mlp(const GpuContext& ctx, Rng& rng, bool fast_mode) {
+    using F = weights::DenseFormat;
+    bool ok = true;
+    const std::vector<int> ms =
+        fast_mode ? std::vector<int>{1, 8, 16, 63} : std::vector<int>{1, 2, 8, 16, 24, 32, 63};
+    const std::vector<int> hiddens = fast_mode ? std::vector<int>{48} : std::vector<int>{48, 528};
+    constexpr int k_cols = 1024;
+
+    for (F fmt : {F::nvfp4, F::mxfp8}) {
+        for (int hidden : hiddens) {
+            const DenseMat fc1_packed = make_dense(rng, 2 * hidden, k_cols, fmt, 0.2);
+            const DenseMat fc2_mat = make_dense(rng, k_cols, hidden, F::bf16, 0.2);
+            weights::Dense fc1_desc = fc1_packed.desc();
+            if (fmt == F::nvfp4) fc1_desc.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+            const auto gate_w = weights::slice_rows(fc1_desc, 0, hidden);
+            const auto up_w = weights::slice_rows(fc1_desc, hidden, hidden);
+            SEPPIA_TEST_CHECK(gate_w.has_value() && up_w.has_value());
+
+            nn::Mlp packed_mlp{};
+            packed_mlp.fc1.w = fc1_desc;
+            packed_mlp.fc2.w = fc2_mat.desc();
+            packed_mlp.fc1.facts = &ctx.facts;
+            packed_mlp.fc1.paths = &ctx.paths;
+            packed_mlp.fc2.facts = &ctx.facts;
+            packed_mlp.fc2.paths = &ctx.paths;
+            packed_mlp.act = nn::Activation::swiglu;
+
+            nn::Mlp split_mlp = packed_mlp;
+            split_mlp.fc1.w = *gate_w;
+            split_mlp.up.w = *up_w;
+            split_mlp.up.facts = &ctx.facts;
+            split_mlp.up.paths = &ctx.paths;
+
+            for (int m : ms) {
+                const bool split_want_fused =
+                    nn::pick_linear_path(split_mlp.fc1.w, m, ctx.facts, ctx.paths) ==
+                    nn::LinearPath::mx_mma;
+                const bool packed_want_fused =
+                    (m == 1 || m > 16) &&
+                    nn::pick_linear_path(packed_mlp.fc1.w, m, ctx.facts, ctx.paths) ==
+                        nn::LinearPath::mx_mma;
+                SEPPIA_TEST_EQ(nn::pick_split_mlp_path(packed_mlp, m, ctx.facts, ctx.paths),
+                               packed_want_fused ? nn::SplitMlpPath::fused_mx_mma_pair
+                                                 : nn::SplitMlpPath::separate_linear_swiglu);
+                SEPPIA_TEST_EQ(nn::pick_split_mlp_path(split_mlp, m, ctx.facts, ctx.paths),
+                               split_want_fused ? nn::SplitMlpPath::fused_mx_mma_pair
+                                                : nn::SplitMlpPath::separate_linear_swiglu);
+
+                const auto x = randn_bf16(rng, sz(m, k_cols), 0.5);
+                DeviceArray<uint16_t> dx(to_bf16(x));
+                DeviceArray<uint16_t> dy_packed(sz(m, k_cols));
+                DeviceArray<uint16_t> dy_split(sz(m, k_cols));
+                DeviceArray<uint16_t> dy_graph(sz(m, k_cols));
+
+                nn::Ctx mp = nn::Ctx::measure();
+                nn::Ctx ms_ctx = nn::Ctx::measure();
+                packed_mlp.forward(
+                    mp, nn::Tensor<const __nv_bfloat16>{nullptr, m, k_cols},
+                    nn::Tensor<__nv_bfloat16>{nullptr, m, k_cols});
+                split_mlp.forward(
+                    ms_ctx, nn::Tensor<const __nv_bfloat16>{nullptr, m, k_cols},
+                    nn::Tensor<__nv_bfloat16>{nullptr, m, k_cols});
+                if (packed_want_fused && split_want_fused) {
+                    SEPPIA_TEST_EQ(mp.total_bytes(), ms_ctx.total_bytes());
+                }
+
+                const std::size_t scratch_b =
+                    std::max({mp.total_bytes(), ms_ctx.total_bytes(), std::size_t{256}});
+                cuda::Arena scratch(scratch_b);
+                auto run_mlp = [&](const nn::Mlp& mlp, DeviceArray<uint16_t>& dst) {
+                    nn::Ctx live =
+                        nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), ctx.stream.get());
+                    mlp.forward(
+                        live,
+                        nn::Tensor<const __nv_bfloat16>{
+                            reinterpret_cast<const __nv_bfloat16*>(dx.get()), m, k_cols},
+                        nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(dst.get()), m,
+                                                  k_cols});
+                };
+
+                run_mlp(packed_mlp, dy_packed);
+                run_mlp(split_mlp, dy_split);
+                ctx.sync();
+                if (packed_want_fused && split_want_fused) {
+                    SEPPIA_TEST_CHECK(dy_packed.download() == dy_split.download());
+                }
+
+                std::vector<double> mid(sz(m, hidden), 0.0);
+                for (int t = 0; t < m; ++t) {
+                    for (int h = 0; h < hidden; ++h) {
+                        const double g = fc1_packed.dot(h, &x[sz(t, k_cols)]);
+                        const double u = fc1_packed.dot(hidden + h, &x[sz(t, k_cols)]);
+                        mid[sz(t, hidden) + sz(h)] = (g / (1.0 + std::exp(-g))) * u;
+                    }
+                }
+                std::vector<float> mid_f32(mid.size());
+                for (std::size_t i = 0; i < mid.size(); ++i) {
+                    mid_f32[i] = static_cast<float>(mid[i]);
+                }
+                const auto ref = matvec_ref(fc2_mat, mid_f32, m);
+                const double l2_packed = rel_l2(bf16_download(dy_packed), ref);
+                const double l2_split = rel_l2(bf16_download(dy_split), ref);
+                const nn::LinearPath fc1_path =
+                    nn::pick_linear_path(packed_mlp.fc1.w, m, ctx.facts, ctx.paths);
+                const double bar_packed =
+                    (fc1_path == nn::LinearPath::mx_mma) ? 2e-2 : 5e-2;
+                const nn::LinearPath gate_path =
+                    nn::pick_linear_path(split_mlp.fc1.w, m, ctx.facts, ctx.paths);
+                const double bar_split =
+                    (gate_path == nn::LinearPath::mx_mma) ? 2e-2 : 5e-2;
+                const bool pass_packed = std::isfinite(l2_packed) && l2_packed <= bar_packed;
+                const bool pass_split = std::isfinite(l2_split) && l2_split <= bar_split;
+                if (!pass_packed || !pass_split) {
+                    const auto fn = weights::name_of(fmt);
+                    std::printf(
+                        "FAIL mx_mma_packed_swiglu_mlp %.*s hidden=%d m=%d l2_packed=%.6f (bar=%.3f) "
+                        "l2_split=%.6f (bar=%.3f)\n",
+                        static_cast<int>(fn.size()), fn.data(), hidden, m, l2_packed, bar_packed,
+                        l2_split, bar_split);
+                }
+                ok &= pass_packed;
+                ok &= pass_split;
+
+                if (fmt == F::nvfp4 && hidden == 48 && (m == 16 || m == 63)) {
+                    capture_and_run_once(ctx.stream.get(), [&] { run_mlp(packed_mlp, dy_graph); });
+                    SEPPIA_TEST_CHECK(dy_graph.download() == dy_packed.download());
+                    std::size_t free0 = 0, total0 = 0, free1 = 0, total1 = 0;
+                    CUDA_CHECK(cudaMemGetInfo(&free0, &total0));
+                    for (int i = 0; i < 6; ++i) run_mlp(packed_mlp, dy_packed);
+                    ctx.sync();
+                    CUDA_CHECK(cudaMemGetInfo(&free1, &total1));
+                    SEPPIA_TEST_EQ(free0, free1);
+                }
+            }
+        }
+    }
+    std::printf("%s test_mx_mma_packed_swiglu_mlp\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 bool test_solo_m8_vs_batch_m20_bit_identity(const GpuContext& ctx, Rng& rng) {
@@ -3885,6 +4202,8 @@ int main(int argc, char** argv) {
         }
 
         ok &= test_dense_epilogue_matrix(ctx, rng, fast_mode);
+        ok &= test_mx_mma_m1_to_m63_and_mw2(ctx, rng, fast_mode);
+        ok &= test_mx_mma_packed_swiglu_mlp(ctx, rng, fast_mode);
 
         {
             const Stream s = ctx.stream.get();
