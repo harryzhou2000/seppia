@@ -357,11 +357,11 @@ struct StreamDriver {
 
     bool should_bypass_framing_for_json_string(int32_t token) const noexcept {
         if (!tool_in_json_string()) return false;
-        if (std::holds_alternative<JsonToolParser>(tool_parser)) {
-            if ((fmt->turn_open_id >= 0 && token == fmt->turn_open_id) ||
-                (fmt->turn_close_id >= 0 && token == fmt->turn_close_id)) {
-                return false;
-            }
+        if ((!fmt->dialect.turn_open.empty() && fmt->turn_open_id >= 0 &&
+             token == fmt->turn_open_id) ||
+            (!fmt->dialect.turn_close.empty() && fmt->turn_close_id >= 0 &&
+             token == fmt->turn_close_id)) {
+            return false;
         }
         return true;
     }
@@ -583,6 +583,11 @@ struct StreamDriver {
 
     void flush_pipeline(std::vector<Delta>& out) {
         const FrameSink frame_sink{this, &out};
+        if (auto* tag_framer = std::get_if<TagFramer>(&framer);
+            tag_framer != nullptr && tag_framer->has_active_probe()) {
+            tag_framer->flush_probe(frame_sink);
+            drain_pending_text(out);
+        }
         const std::string tail = utf8.flush();
         if (!tail.empty() && !is_stopped()) {
             if (!std::holds_alternative<std::monostate>(tool_parser)) {
@@ -680,6 +685,10 @@ std::string FrameSink::detok_flush() const { return driver->utf8.flush(); }
 bool FrameSink::has_tools() const noexcept { return !driver->tools.empty(); }
 bool FrameSink::is_stopped() const noexcept { return driver->is_stopped(); }
 bool FrameSink::is_in_think_tag() const noexcept { return driver->think_filter.in_think(); }
+bool FrameSink::is_in_xml_param_value() const noexcept {
+    const auto* tag_parser = std::get_if<TagToolParser>(&driver->tool_parser);
+    return tag_parser != nullptr && tag_parser->is_in_param_value();
+}
 
 }  // namespace detail
 

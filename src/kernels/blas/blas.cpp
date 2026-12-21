@@ -9,6 +9,7 @@
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <mutex>
 #include <stdexcept>
@@ -23,7 +24,13 @@ namespace {
 inline constexpr std::size_t k_max_cached_algos = 1024;
 inline constexpr int k_pinned_algo_id = 21;
 inline constexpr int k_pinned_min_k = 1024;
-inline constexpr int k_fp8_heuristic_candidates = 16;
+inline constexpr int k_heuristic_candidates = 16;
+
+enum class BlockScaleMode : uint8_t {
+    none = 0,
+    mxfp8_vec32 = 1,
+    nvfp4_vec16 = 2,
+};
 
 void check(cublasStatus_t status, const char* what) {
     if (status != CUBLAS_STATUS_SUCCESS) {
@@ -72,9 +79,10 @@ struct Gemm {
     int64_t ldy = 0;
     void* workspace = nullptr;
     std::size_t workspace_bytes = 0;
+    float alpha = 1.0f;
     bool fast_accum = false;
     bool trans_w = true;
-    bool mxfp8_vec32 = false;
+    BlockScaleMode block_scale = BlockScaleMode::none;
     gpu::PrefillGemmPath gemm_path = gpu::PrefillGemmPath::heuristic;
     int sms = 0;
 };
@@ -177,7 +185,7 @@ struct AlgoKey {
     bool fast_accum = false;
     bool want_pinned = false;
     bool trans_w = true;
-    bool mxfp8_vec32 = false;
+    BlockScaleMode block_scale = BlockScaleMode::none;
 
     bool operator==(const AlgoKey&) const = default;
 };
@@ -195,7 +203,7 @@ struct AlgoKeyHash {
         mix(static_cast<uint64_t>(a.ldy));
         mix((static_cast<uint64_t>(a.ab_type) << 16) | (static_cast<uint64_t>(a.cd_type) << 8) |
             static_cast<uint64_t>(a.compute));
-        mix((static_cast<uint64_t>(a.mxfp8_vec32) << 3) | (static_cast<uint64_t>(a.fast_accum) << 2) |
+        mix((static_cast<uint64_t>(a.block_scale) << 3) | (static_cast<uint64_t>(a.fast_accum) << 2) |
             (static_cast<uint64_t>(a.want_pinned) << 1) | static_cast<uint64_t>(a.trans_w));
         mix(static_cast<uint64_t>(a.workspace_bytes));
         return h;
@@ -329,9 +337,11 @@ void build_descs(const Gemm& g, Descs& d, int64_t ldw, int64_t ldx, int64_t ldy)
     const cublasOperation_t op_x = CUBLAS_OP_N;
     check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_w, sizeof(op_w)), "TRANSA");
     check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_x, sizeof(op_x)), "TRANSB");
-    if (g.mxfp8_vec32) {
+    if (g.block_scale != BlockScaleMode::none) {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-        const int32_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        const int32_t sm = (g.block_scale == BlockScaleMode::nvfp4_vec16)
+                               ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
+                               : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
         check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm,
                                              sizeof(sm)),
               "A_SCALE_MODE");
@@ -418,8 +428,9 @@ CachedAlgo select_algo(int device, const Gemm& g, Descs& d, std::size_t ws_bytes
     };
     if (ws_bytes > 0) set_workspace(ws_bytes);
     const bool scan_fp8 = want_pinned && g.ab_type == CUDA_R_8F_E4M3;
-    const int req_count = scan_fp8 ? k_fp8_heuristic_candidates : 1;
-    cublasLtMatmulHeuristicResult_t picks[k_fp8_heuristic_candidates]{};
+    const bool scan_nvfp4 = (g.block_scale == BlockScaleMode::nvfp4_vec16);
+    const int req_count = (scan_fp8 || scan_nvfp4) ? k_heuristic_candidates : 1;
+    cublasLtMatmulHeuristicResult_t picks[k_heuristic_candidates]{};
     int found = 0;
     auto query_heuristic = [&]() {
         found = 0;
@@ -448,6 +459,15 @@ CachedAlgo select_algo(int device, const Gemm& g, Descs& d, std::size_t ws_bytes
     if (entry.found) {
         if (scan_fp8 && pick_fp8_tile_candidate(picks, found, ws_bytes, entry.algo)) {
             entry.used_pinned = true;
+        } else if (scan_nvfp4) {
+            entry.found = false;
+            for (int i = 0; i < found; ++i) {
+                if (picks[i].state == CUBLAS_STATUS_SUCCESS && picks[i].workspaceSize <= ws_bytes) {
+                    entry.algo = picks[i].algo;
+                    entry.found = true;
+                    break;
+                }
+            }
         } else {
             entry.algo = picks[0].algo;
         }
@@ -468,10 +488,11 @@ bool run_gemm(const Gemm& g, Stream stream) {
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));
     const int cc = device_cc(device);
+    if (g.block_scale != BlockScaleMode::none && cc < 120) return false;
     const Int8Pin sm86_pin = (cc == 86) ? pick_sm86_int8_pin(g) : Int8Pin{};
     const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
-    const bool want_pinned =
-        !g.mxfp8_vec32 && (cc < 120) && (qualifies_for_pinned(g) || sm86_pin.valid);
+    const bool want_pinned = (g.block_scale == BlockScaleMode::none) && (cc < 120) &&
+                             (qualifies_for_pinned(g) || sm86_pin.valid);
     const AlgoKey key{device,
                       g.m,
                       g.n,
@@ -486,7 +507,7 @@ bool run_gemm(const Gemm& g, Stream stream) {
                       g.fast_accum,
                       want_pinned,
                       g.trans_w,
-                      g.mxfp8_vec32};
+                      g.block_scale};
 
     thread_local std::unordered_map<AlgoKey, CachedAlgo, AlgoKeyHash> algo_cache;
     auto it = algo_cache.find(key);
@@ -509,7 +530,7 @@ bool run_gemm(const Gemm& g, Stream stream) {
     if (!entry.found) return false;
     if (want_pinned && entry.used_pinned) perf::state().prefill_gemm_pin.hit(true);
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-    if (g.mxfp8_vec32) {
+    if (g.block_scale != BlockScaleMode::none) {
         const void* ptr_a = g.w_scales;
         const void* ptr_b = g.x_scales;
         check(cublasLtMatmulDescSetAttribute(entry.descs.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
@@ -521,7 +542,7 @@ bool run_gemm(const Gemm& g, Stream stream) {
     }
 #endif
 
-    const float alpha_f = 1.0f;
+    const float alpha_f = g.alpha;
     const float beta_f = 0.0f;
     const int32_t alpha_i = 1;
     const int32_t beta_i = 0;
@@ -534,6 +555,83 @@ bool run_gemm(const Gemm& g, Stream stream) {
                          &entry.algo, g.workspace, ws_bytes, stream),
           "cublasLtMatmul");
     return true;
+}
+
+bool probe_block_scaled_gemm(int device_id, BlockScaleMode mode) noexcept {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    try {
+        if (mode == BlockScaleMode::none) return false;
+        int dev = device_id;
+        if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        const uint64_t cache_key =
+            (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 8) | static_cast<uint8_t>(mode);
+        static std::mutex probe_mu;
+        static std::unordered_map<uint64_t, bool> probe_cache;
+        {
+            std::lock_guard lock(probe_mu);
+            if (auto it = probe_cache.find(cache_key); it != probe_cache.end()) return it->second;
+        }
+        bool supported = false;
+        if (device_cc(dev) >= 120) {
+            cuda::DeviceGuard guard(dev);
+            Descs d;
+            constexpr int k_dim = 128;
+            constexpr int k_mn = 16;
+            alignas(16) static const uint8_t dummy_sc[512] = {};
+            const void* ptr = dummy_sc;
+            const cublasOperation_t op_t = CUBLAS_OP_T;
+            const cublasOperation_t op_n = CUBLAS_OP_N;
+            const cudaDataType ab_type =
+                (mode == BlockScaleMode::nvfp4_vec16) ? CUDA_R_4F_E2M1 : CUDA_R_8F_E4M3;
+            const int32_t sm = (mode == BlockScaleMode::nvfp4_vec16)
+                                   ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
+                                   : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+            if (cublasLtMatmulDescCreate(&d.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) ==
+                    CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_t,
+                                               sizeof(op_t)) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_n,
+                                               sizeof(op_n)) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm,
+                                               sizeof(sm)) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm,
+                                               sizeof(sm)) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &ptr,
+                                               sizeof(ptr)) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &ptr,
+                                               sizeof(ptr)) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatrixLayoutCreate(&d.w, ab_type, k_dim, k_mn, k_dim) ==
+                    CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatrixLayoutCreate(&d.x, ab_type, k_dim, k_mn, k_dim) ==
+                    CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatrixLayoutCreate(&d.y, CUDA_R_16BF, k_mn, k_mn, k_mn) ==
+                    CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatmulPreferenceCreate(&d.pref) == CUBLAS_STATUS_SUCCESS) {
+                const std::size_t ws = k_default_workspace_bytes;
+                (void)cublasLtMatmulPreferenceSetAttribute(
+                    d.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+                cublasLtMatmulHeuristicResult_t res{};
+                int found = 0;
+                supported = (cublasLtMatmulAlgoGetHeuristic(handle(dev), d.op, d.w, d.x, d.y, d.y,
+                                                            d.pref, 1, &res, &found) ==
+                             CUBLAS_STATUS_SUCCESS) &&
+                            found > 0 && res.state == CUBLAS_STATUS_SUCCESS;
+            }
+        }
+        std::lock_guard lock(probe_mu);
+        probe_cache[cache_key] = supported;
+        return supported;
+    } catch (...) {
+        return false;
+    }
+#else
+    (void)device_id;
+    (void)mode;
+    return false;
+#endif
 }
 
 }  // namespace
@@ -653,72 +751,7 @@ bool int8_gemm(const void* x_i8, int ldx, const void* w_i8, int ldw, int32_t* y_
 }
 
 bool supports_mxfp8_gemm(int device_id) noexcept {
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-    try {
-        int dev = device_id;
-        if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        static std::mutex probe_mu;
-        static std::unordered_map<int, bool> probe_cache;
-        {
-            std::lock_guard lock(probe_mu);
-            if (auto it = probe_cache.find(dev); it != probe_cache.end()) return it->second;
-        }
-        bool supported = false;
-        if (device_cc(dev) >= 120) {
-            cuda::DeviceGuard guard(dev);
-            Descs d;
-            constexpr int k_dim = 128;
-            constexpr int k_mn = 16;
-            alignas(16) static const uint8_t dummy_sc[64] = {};
-            const void* ptr = dummy_sc;
-            const cublasOperation_t op_t = CUBLAS_OP_T;
-            const cublasOperation_t op_n = CUBLAS_OP_N;
-            const int32_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-            if (cublasLtMatmulDescCreate(&d.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) ==
-                    CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_t,
-                                               sizeof(op_t)) == CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_n,
-                                               sizeof(op_n)) == CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm,
-                                               sizeof(sm)) == CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm,
-                                               sizeof(sm)) == CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &ptr,
-                                               sizeof(ptr)) == CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &ptr,
-                                               sizeof(ptr)) == CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatrixLayoutCreate(&d.w, CUDA_R_8F_E4M3, k_dim, k_mn, k_dim) ==
-                    CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatrixLayoutCreate(&d.x, CUDA_R_8F_E4M3, k_dim, k_mn, k_dim) ==
-                    CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatrixLayoutCreate(&d.y, CUDA_R_16BF, k_mn, k_mn, k_mn) ==
-                    CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatmulPreferenceCreate(&d.pref) == CUBLAS_STATUS_SUCCESS) {
-                const std::size_t ws = k_default_workspace_bytes;
-                (void)cublasLtMatmulPreferenceSetAttribute(
-                    d.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
-                cublasLtMatmulHeuristicResult_t res{};
-                int found = 0;
-                supported = (cublasLtMatmulAlgoGetHeuristic(handle(dev), d.op, d.w, d.x, d.y, d.y,
-                                                            d.pref, 1, &res, &found) ==
-                             CUBLAS_STATUS_SUCCESS) &&
-                            found > 0;
-            }
-        }
-        std::lock_guard lock(probe_mu);
-        probe_cache[dev] = supported;
-        return supported;
-    } catch (...) {
-        return false;
-    }
-#else
-    (void)device_id;
-    return false;
-#endif
+    return probe_block_scaled_gemm(device_id, BlockScaleMode::mxfp8_vec32);
 }
 
 bool mxfp8_gemm(const void* x_fp8, const void* x_scales_swz, int ldx, const void* w_fp8,
@@ -745,12 +778,54 @@ bool mxfp8_gemm(const void* x_fp8, const void* x_scales_swz, int ldx, const void
                          .ldy = ldy,
                          .workspace = workspace,
                          .workspace_bytes = workspace_bytes,
-                         .mxfp8_vec32 = true},
+                         .block_scale = BlockScaleMode::mxfp8_vec32},
                     stream);
 #else
     (void)x_fp8; (void)x_scales_swz; (void)ldx; (void)w_fp8; (void)w_scales_swz; (void)ldw;
     (void)y_bf16; (void)ldy; (void)m; (void)n; (void)k; (void)workspace; (void)workspace_bytes;
     (void)stream;
+    return false;
+#endif
+}
+
+bool supports_nvfp4_gemm(int device_id) noexcept {
+    return probe_block_scaled_gemm(device_id, BlockScaleMode::nvfp4_vec16);
+}
+
+bool nvfp4_gemm(const void* x_fp4, const void* x_scales_swz, int ldx, const void* w_fp4,
+                const void* w_scales_swz, int ldw, void* y_bf16, int ldy, int m, int n, int k,
+                float alpha_scale, void* workspace, std::size_t workspace_bytes, Stream stream) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (m < 0 || n < 0 || k < 0) return false;
+    if (m == 0 || n == 0 || k == 0) return true;
+    if (x_fp4 == nullptr || w_fp4 == nullptr || y_bf16 == nullptr || x_scales_swz == nullptr ||
+        w_scales_swz == nullptr || !std::isfinite(alpha_scale) || (m % 16) != 0 || (n % 16) != 0 ||
+        (k % 32) != 0 || ldx < k || ldw < k || ldy < n) {
+        return false;
+    }
+    return run_gemm(Gemm{.w = w_fp4,
+                         .x = x_fp4,
+                         .y = y_bf16,
+                         .w_scales = w_scales_swz,
+                         .x_scales = x_scales_swz,
+                         .m = m,
+                         .n = n,
+                         .k = k,
+                         .ab_type = CUDA_R_4F_E2M1,
+                         .cd_type = CUDA_R_16BF,
+                         .compute = CUBLAS_COMPUTE_32F,
+                         .ldw = ldw,
+                         .ldx = ldx,
+                         .ldy = ldy,
+                         .workspace = workspace,
+                         .workspace_bytes = workspace_bytes,
+                         .alpha = alpha_scale,
+                         .block_scale = BlockScaleMode::nvfp4_vec16},
+                    stream);
+#else
+    (void)x_fp4; (void)x_scales_swz; (void)ldx; (void)w_fp4; (void)w_scales_swz; (void)ldw;
+    (void)y_bf16; (void)ldy; (void)m; (void)n; (void)k; (void)alpha_scale; (void)workspace;
+    (void)workspace_bytes; (void)stream;
     return false;
 #endif
 }

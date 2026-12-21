@@ -674,19 +674,6 @@ void launch_quantize_act_8bit(const uint16_t* x, int slots, int slot_rows, int s
     }
 }
 
-__device__ __forceinline__ std::size_t mxfp8_sf_swizzle_idx(int r, int k_blk, int k_sf_tiles) {
-    const int r_tile = r >> 7;
-    const int r_in = r & 127;
-    const int k_tile = k_blk >> 2;
-    const int k_in = k_blk & 3;
-    const int sub_r = r_in & 31;
-    const int grp4 = r_in >> 5;
-    return (static_cast<std::size_t>(r_tile) * static_cast<std::size_t>(k_sf_tiles) +
-            static_cast<std::size_t>(k_tile)) *
-               512u +
-           static_cast<std::size_t>(sub_r * 16 + grp4 * 4 + k_in);
-}
-
 __global__ void __launch_bounds__(256)
 quantize_mxfp8_rows_kernel(const uint16_t* __restrict__ x_bf16, int rows, int rows_pad, int cols,
                            uint8_t* __restrict__ out_fp8, uint8_t* __restrict__ out_scales_linear,
@@ -712,13 +699,13 @@ quantize_mxfp8_rows_kernel(const uint16_t* __restrict__ x_bf16, int rows, int ro
             }
         }
         if (out_scales_swz != nullptr && sub == 0) {
-            out_scales_swz[mxfp8_sf_swizzle_idx(r, kb, k_sf_tiles)] = 0x7Fu;
+            out_scales_swz[fp8x::sf_128x4_swizzle_idx(r, kb, k_sf_tiles)] = 0x7Fu;
         }
         return;
     }
     if (kb >= n_blks) {
         if (out_scales_swz != nullptr && sub == 0) {
-            out_scales_swz[mxfp8_sf_swizzle_idx(r, kb, k_sf_tiles)] = 0x7Fu;
+            out_scales_swz[fp8x::sf_128x4_swizzle_idx(r, kb, k_sf_tiles)] = 0x7Fu;
         }
         return;
     }
@@ -752,9 +739,24 @@ quantize_mxfp8_rows_kernel(const uint16_t* __restrict__ x_bf16, int rows, int ro
                               static_cast<std::size_t>(kb)] = ue8m0;
         }
         if (out_scales_swz != nullptr) {
-            out_scales_swz[mxfp8_sf_swizzle_idx(r, kb, k_sf_tiles)] = ue8m0;
+            out_scales_swz[fp8x::sf_128x4_swizzle_idx(r, kb, k_sf_tiles)] = ue8m0;
         }
     }
+}
+
+__global__ void __launch_bounds__(256)
+swizzle_nvfp4_scales_128x4_kernel(const uint8_t* __restrict__ scales_flat, int rows, int n_blks,
+                                  int k_sf_tiles, uint8_t* __restrict__ scales_swz) {
+    const int n_blks_pad = k_sf_tiles << 2;
+    const int kb = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
+    const int r = static_cast<int>(blockIdx.x);
+    if (kb >= n_blks_pad) return;
+    const uint8_t val =
+        (r < rows && kb < n_blks)
+            ? scales_flat[static_cast<std::size_t>(r) * static_cast<std::size_t>(n_blks) +
+                          static_cast<std::size_t>(kb)]
+            : 0u;
+    scales_swz[fp8x::sf_128x4_swizzle_idx(r, kb, k_sf_tiles)] = val;
 }
 
 }  // namespace
@@ -930,6 +932,31 @@ void quantize_mxfp8_rows(const void* x_bf16, int rows, int rows_pad, int cols, u
         out_scales_swz);
     CUDA_CHECK(cudaGetLastError());
 }
+
+void swizzle_nvfp4_scales_128x4(const uint8_t* scales_flat, int rows, int cols, uint8_t* scales_swz,
+                                Stream stream) {
+    SEPPIA_CHECK(rows >= 0 && cols > 0 && (cols % 16) == 0,
+                 "dense::swizzle_nvfp4_scales_128x4: invalid shape");
+    if (rows == 0) return;
+    SEPPIA_CHECK(scales_flat != nullptr && scales_swz != nullptr,
+                 "dense::swizzle_nvfp4_scales_128x4: null pointer");
+    const int n_blks = cols >> 4;
+    const int k_sf_tiles = (n_blks + 3) >> 2;
+    const int n_blks_pad = k_sf_tiles << 2;
+    const int rows_pad = (rows + 127) & ~127;
+    const dim3 grid(static_cast<unsigned>(rows_pad),
+                    static_cast<unsigned>((n_blks_pad + 255) / 256));
+    swizzle_nvfp4_scales_128x4_kernel<<<grid, 256, 0, stream>>>(scales_flat, rows, n_blks,
+                                                                k_sf_tiles, scales_swz);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+#ifndef SEPPIA_HAS_SM120A
+void quantize_bf16_to_nvfp4_swz(const void*, int, int, float, void*, uint8_t*, Stream) {
+    SEPPIA_CHECK(false,
+                 "dense::quantize_bf16_to_nvfp4_swz: binary built without sm_120a/sm_120f support");
+}
+#endif
 
 void quantize_act_int8(const void* x_bf16, int slots, int slot_rows, int slot_stride, int cols,
                        int8_t* out_i8, float* out_scales, Stream stream) {

@@ -49,6 +49,26 @@ bool is_ascii_whitespace(char ch) noexcept {
     return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
 }
 
+enum class InvokeHeaderMatch : uint8_t { incomplete, matched, rejected };
+
+InvokeHeaderMatch match_invoke_header(std::string_view after_open, const TagToolSpec& tag_spec) {
+    if (after_open.size() < tag_spec.invoke_open.size()) {
+        return tag_spec.invoke_open.starts_with(after_open) ? InvokeHeaderMatch::incomplete
+                                                            : InvokeHeaderMatch::rejected;
+    }
+    if (!after_open.starts_with(tag_spec.invoke_open)) return InvokeHeaderMatch::rejected;
+    const std::string_view name_tail = after_open.substr(tag_spec.invoke_open.size());
+    const std::size_t close_pos = name_tail.find(tag_spec.invoke_name_close);
+    const std::string_view scan_span =
+        close_pos == std::string_view::npos ? name_tail : name_tail.substr(0, close_pos);
+    for (const char ch : scan_span) {
+        if (ch == '\r' || ch == '\n' || ch == '<') return InvokeHeaderMatch::rejected;
+    }
+    if (close_pos == std::string_view::npos) return InvokeHeaderMatch::incomplete;
+    return uni::py_strip(scan_span).empty() ? InvokeHeaderMatch::rejected
+                                            : InvokeHeaderMatch::matched;
+}
+
 }  // namespace
 
 void HeaderFramer::on_tool_closed() {
@@ -150,13 +170,40 @@ void HeaderFramer::flush(const FrameSink& sink) { close_body(sink); }
 void TagFramer::on_tool_closed() {
     body_kind_ = BodyKind::content;
     tool_tag_buf_.clear();
+    probe_.reset();
 }
 
 void TagFramer::release_probe(const FrameSink& sink) {
     if (!probe_.has_value()) return;
     const std::string held = std::move(probe_->held);
     probe_.reset();
-    if (!held.empty()) feed(held, sink);
+    if (!held.empty()) {
+        feed(held, sink);
+        sink.drain_pending_text();
+    }
+}
+
+void TagFramer::flush_probe(const FrameSink& sink) {
+    if (!probe_.has_value()) return;
+    if (probe_->origin == ProbeOrigin::tool_close) {
+        probe_.reset();
+        close_body(sink);
+        return;
+    }
+    release_probe(sink);
+}
+
+void TagFramer::commit_probe_as_tool(const FrameSink& sink) {
+    const std::string body = probe_->held.substr(probe_->trigger_tag_bytes);
+    const int rollback_tokens =
+        probe_->origin == ProbeOrigin::thinking ? (probe_->probed_tokens + 1) : 0;
+    probe_.reset();
+    if (rollback_tokens > 0) sink.adjust_reasoning_tokens(-rollback_tokens);
+    close_body(sink);
+    if (sink.is_stopped()) return;
+    body_kind_ = BodyKind::tool;
+    sink.on_tool_begin(ToolFraming::inline_xml);
+    if (!body.empty()) sink.on_tool_chunk(body);
 }
 
 bool TagFramer::probe_token(int32_t token, const FrameSink& sink) {
@@ -165,34 +212,47 @@ bool TagFramer::probe_token(int32_t token, const FrameSink& sink) {
     if (!probe_.has_value()) return false;
     if (!tag_spec.active() || fmt.tokenizer.is_special(token) || fmt.stop_ids.contains(token) ||
         fmt.content_kind.contains(token)) {
+        const bool closes_tool_body =
+            !tag_spec.active() || fmt.stop_ids.contains(token) ||
+            (fmt.turn_close_id >= 0 && token == fmt.turn_close_id);
+        if (probe_->origin == ProbeOrigin::tool_close && closes_tool_body) {
+            probe_.reset();
+            close_body(sink);
+            return sink.is_stopped();
+        }
         release_probe(sink);
-        return false;
+        return sink.is_stopped();
     }
-    sink.adjust_reasoning_tokens(1);
+    if (probe_->origin == ProbeOrigin::thinking) sink.adjust_reasoning_tokens(1);
     ++probe_->probed_tokens;
     probe_->held += sink.detok_push(token);
     const std::string_view after =
-        lstrip_unicode(std::string_view(probe_->held).substr(probe_->open_tag_bytes));
-    if (after.size() < tag_spec.invoke_open.size()) {
-        if (!tag_spec.invoke_open.starts_with(after) ||
-            probe_->probed_tokens > k_max_think_tool_probe_tokens) {
-            release_probe(sink);
+        lstrip_unicode(std::string_view(probe_->held).substr(probe_->trigger_tag_bytes));
+    const bool hit_cap = probe_->probed_tokens >= k_max_tag_probe_tokens ||
+                         probe_->held.size() > k_max_tag_probe_bytes;
+    if (probe_->origin == ProbeOrigin::tool_close) {
+        if (!after.empty() || hit_cap) release_probe(sink);
+        return true;
+    }
+    if (probe_->origin == ProbeOrigin::thinking) {
+        if (after.size() < tag_spec.invoke_open.size()) {
+            if (!tag_spec.invoke_open.starts_with(after) || hit_cap) release_probe(sink);
+            return true;
         }
+        if (!after.starts_with(tag_spec.invoke_open)) {
+            release_probe(sink);
+            return true;
+        }
+        commit_probe_as_tool(sink);
         return true;
     }
-    if (!after.starts_with(tag_spec.invoke_open)) {
-        release_probe(sink);
+
+    const InvokeHeaderMatch match = match_invoke_header(after, tag_spec);
+    if (match == InvokeHeaderMatch::matched) {
+        commit_probe_as_tool(sink);
         return true;
     }
-    const std::string body = probe_->held.substr(probe_->open_tag_bytes);
-    const int rollback_tokens = probe_->probed_tokens;
-    probe_.reset();
-    sink.adjust_reasoning_tokens(-rollback_tokens);
-    close_body(sink);
-    if (sink.is_stopped()) return true;
-    body_kind_ = BodyKind::tool;
-    sink.on_tool_begin(ToolFraming::inline_xml);
-    sink.on_tool_chunk(body);
+    if (match == InvokeHeaderMatch::rejected || hit_cap) release_probe(sink);
     return true;
 }
 
@@ -255,19 +315,51 @@ void TagFramer::feed_token(int32_t token, const FrameSink& sink) {
     const FormatData& fmt = *fmt_;
     if (const auto it = fmt.content_kind.find(token); it != fmt.content_kind.end()) {
         const bool is_inline_xml = fmt.effective_tool_framing() == ToolFraming::inline_xml;
+        const bool has_tag_tools = is_inline_xml && fmt.dialect.tag_tools.active();
+        const bool probe_from_thinking = body_kind_ == BodyKind::thinking &&
+                                         token == fmt.tool_open_id && sink.has_tools() &&
+                                         has_tag_tools;
+        const bool probe_from_tool_open =
+            body_kind_ == BodyKind::tool && token == fmt.tool_open_id && has_tag_tools;
+        const bool probe_from_tool_close = body_kind_ == BodyKind::tool &&
+                                           token == fmt.tool_close_id && has_tag_tools &&
+                                           sink.is_in_xml_param_value();
+        if (probe_from_thinking || probe_from_tool_open || probe_from_tool_close) {
+            const std::string tail = sink.detok_flush();
+            if (!tail.empty()) {
+                feed(tail, sink);
+                sink.drain_pending_text();
+                if (sink.is_stopped()) return;
+            }
+            if (probe_from_thinking) sink.adjust_reasoning_tokens(1);
+            std::string decoded = sink.detok_push(token);
+            if (decoded.size() <= k_max_tag_probe_bytes) {
+                const ProbeOrigin origin = probe_from_thinking   ? ProbeOrigin::thinking
+                                           : probe_from_tool_open ? ProbeOrigin::tool_open
+                                                                  : ProbeOrigin::tool_close;
+                const std::size_t tag_bytes = decoded.size();
+                probe_.emplace(TagProbe{
+                    origin,
+                    std::move(decoded),
+                    tag_bytes,
+                    0,
+                });
+                return;
+            }
+            if (probe_from_tool_close) {
+                close_body(sink);
+            } else if (!decoded.empty()) {
+                feed(decoded, sink);
+            }
+            return;
+        }
         const bool stay_literal =
             (body_kind_ == BodyKind::thinking && token != fmt.think_close_id) ||
             (body_kind_ == BodyKind::tool && is_inline_xml && token != fmt.tool_close_id &&
              token != fmt.tool_open_id);
         if (stay_literal) {
             if (body_kind_ == BodyKind::thinking) sink.adjust_reasoning_tokens(1);
-            std::string decoded = sink.detok_push(token);
-            if (body_kind_ == BodyKind::thinking && token == fmt.tool_open_id && sink.has_tools() &&
-                is_inline_xml) {
-                const std::size_t tag_bytes = decoded.size();
-                probe_.emplace(ThinkToolProbe{std::move(decoded), tag_bytes, 1});
-                return;
-            }
+            const std::string decoded = sink.detok_push(token);
             if (!decoded.empty()) feed(decoded, sink);
             return;
         }
@@ -322,7 +414,7 @@ void TagFramer::feed(std::string_view chunk, const FrameSink& sink) {
 }
 
 void TagFramer::flush(const FrameSink& sink) {
-    if (probe_.has_value()) release_probe(sink);
+    if (probe_.has_value()) flush_probe(sink);
     close_body(sink);
 }
 

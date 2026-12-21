@@ -88,6 +88,7 @@ constexpr int linear_tier_rank(nn::LinearPath p) noexcept {
         case nn::LinearPath::mx_mma:          return 3;
         case nn::LinearPath::block_gemm_120a: return 3;
         case nn::LinearPath::mxfp8_lt:        return 3;
+        case nn::LinearPath::nvfp4_lt:        return 3;
     }
     return -1;
 }
@@ -292,6 +293,7 @@ void test_linear_dispatch_matrix() {
                 nn::pick_linear_path(w, m, profiles[2].facts, aggressive, true, nullptr, true);
             SEPPIA_TEST_CHECK(plain120 != nn::LinearPath::block_gemm_120a);
             SEPPIA_TEST_CHECK(plain120 != nn::LinearPath::mxfp8_lt);
+            SEPPIA_TEST_CHECK(plain120 != nn::LinearPath::nvfp4_lt);
 
             if (m <= kernels::dense::k_max_decode_m) {
                 for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
@@ -309,7 +311,8 @@ void test_linear_dispatch_matrix() {
                     }
                 }
 #ifdef SEPPIA_HAS_SM120A
-                if (w.format == weights::DenseFormat::nvfp4 ||
+                if ((w.format == weights::DenseFormat::nvfp4 &&
+                     w.nvfp4_act_mode == weights::Nvfp4ActMode::auto_pick) ||
                     w.format == weights::DenseFormat::mxfp8 ||
                     w.format == weights::DenseFormat::mxfp8_block32 ||
                     w.format == weights::DenseFormat::fp8_block) {
@@ -342,7 +345,8 @@ void test_linear_dispatch_matrix() {
                     SEPPIA_TEST_CHECK(chosen[0] != nn::LinearPath::bf16_dequant);
                 }
 #ifdef SEPPIA_HAS_SM120A
-                if (w.format == weights::DenseFormat::nvfp4 ||
+                if ((w.format == weights::DenseFormat::nvfp4 &&
+                     w.nvfp4_act_mode == weights::Nvfp4ActMode::auto_pick) ||
                     w.format == weights::DenseFormat::mxfp8 ||
                     w.format == weights::DenseFormat::mxfp8_block32 ||
                     w.format == weights::DenseFormat::fp8_block) {
@@ -363,6 +367,50 @@ void test_linear_dispatch_matrix() {
                 check_weight(
                     make_dense_weight(buf, fmt, weights::DenseLayout::row_major, rows, cols, true),
                     "q8_0/row_major_split");
+            }
+            if (fmt == weights::DenseFormat::nvfp4) {
+                weights::Dense nv_lt =
+                    make_dense_weight(buf, fmt, weights::DenseLayout::row_major, rows, cols);
+                nv_lt.act_scale = 2.0f;
+                check_weight(nv_lt, "nvfp4/act_scale");
+
+                weights::Dense nv_a16 =
+                    make_dense_weight(buf, fmt, weights::DenseLayout::row_major, rows, cols);
+                nv_a16.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+                check_weight(nv_a16, "nvfp4/a16_only");
+
+                for (int m : k_ms) {
+                    if (m >= 64) {
+                        SEPPIA_TEST_EQ(
+                            nn::pick_linear_path(nv_lt, m, profiles[3].facts, profiles[3].paths,
+                                                 true, nullptr, true),
+                            nn::LinearPath::nvfp4_lt);
+#ifdef SEPPIA_HAS_SM120A
+                        SEPPIA_TEST_EQ(
+                            nn::pick_linear_path(nv_lt, m, profiles[3].facts, profiles[3].paths,
+                                                 true, nullptr, false),
+                            nn::LinearPath::block_gemm_120a);
+#endif
+                        for (std::size_t gi = 1; gi < profiles.size(); ++gi) {
+                            SEPPIA_TEST_EQ(
+                                nn::pick_linear_path(nv_a16, m, profiles[gi].facts,
+                                                     profiles[gi].paths, true, nullptr, true),
+                                nn::LinearPath::fp8_dequant);
+                        }
+                        if (m >= 128) {
+                            SEPPIA_TEST_EQ(
+                                nn::pick_linear_path(nv_a16, m, profiles[0].facts,
+                                                     profiles[0].paths, true, nullptr, true),
+                                nn::LinearPath::w8a8);
+                        }
+                    }
+                    for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
+                        const nn::LinearPath p = nn::pick_linear_path(
+                            nv_a16, m, profiles[gi].facts, profiles[gi].paths, true, nullptr, true);
+                        SEPPIA_TEST_CHECK(p != nn::LinearPath::block_gemm_120a);
+                        SEPPIA_TEST_CHECK(p != nn::LinearPath::nvfp4_lt);
+                    }
+                }
             }
             if (kernels::dense::s8tc_supports_format(fmt)) {
                 check_weight(
@@ -634,6 +682,7 @@ const char* linear_path_name(nn::LinearPath p) noexcept {
     switch (p) {
         case nn::LinearPath::bf16_row1:       return "bf16_row1";
         case nn::LinearPath::mxfp8_lt:        return "mxfp8_lt";
+        case nn::LinearPath::nvfp4_lt:        return "nvfp4_lt";
         case nn::LinearPath::block_gemm_120a: return "block_gemm_120a";
         case nn::LinearPath::mx_mma:          return "mx_mma";
         case nn::LinearPath::fp8_a16:         return "fp8_a16";
@@ -753,6 +802,18 @@ int audit_linear_reachability_2d() {
             for (int m : k_ms) {
                 for (const auto& gp : profiles) record(w_rm, m, gp);
             }
+            if (rows > 1 && fmt == F::nvfp4) {
+                weights::Dense w_lt = w_rm;
+                w_lt.act_scale = 2.0f;
+                weights::Dense w_a16 = w_rm;
+                w_a16.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+                for (int m : k_ms) {
+                    for (const auto& gp : profiles) {
+                        record(w_lt, m, gp);
+                        record(w_a16, m, gp);
+                    }
+                }
+            }
             if (rows > 1 && kernels::dense::s8tc_supports_format(fmt)) {
                 const auto w_s8 =
                     make_dense_weight(buf, fmt, weights::DenseLayout::s8tc_16x32, rows, cols);
@@ -766,6 +827,7 @@ int audit_linear_reachability_2d() {
     std::vector<std::pair<P, F>> expected{
         {P::bf16_row1, F::bf16},
         {P::mxfp8_lt, F::mxfp8},
+        {P::nvfp4_lt, F::nvfp4},
 #ifdef SEPPIA_HAS_SM120A
         {P::block_gemm_120a, F::nvfp4},
         {P::block_gemm_120a, F::mxfp8},
@@ -786,8 +848,10 @@ int audit_linear_reachability_2d() {
         {P::native_wide, F::bf16},
         {P::native_wide, F::int8},
         {P::fp8_dequant, F::q4_k},
+        {P::fp8_dequant, F::nvfp4},
         {P::q8_tc, F::q8_0},
         {P::w8a8, F::int8},
+        {P::w8a8, F::nvfp4},
         {P::small_gemm_q8, F::q4_k},
         {P::small_gemm_q8, F::q8_0},
         {P::bf16_dequant, F::bf16},

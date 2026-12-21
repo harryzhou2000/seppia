@@ -142,7 +142,16 @@ ChunkedEncoding make_chunked_encoding(std::span<const std::string_view> specials
     };
 }
 
-enum class ChunkRegime { whole, fixed_1, fixed_2, fixed_3, fixed_7, seeded_random };
+enum class ChunkRegime {
+    whole,
+    fixed_1,
+    fixed_2,
+    fixed_3,
+    fixed_5,
+    fixed_7,
+    fixed_13,
+    seeded_random,
+};
 
 std::vector<TokenPart> split_parts(const std::vector<TokenPart>& base, ChunkRegime regime,
                                    uint32_t seed = 1337u) {
@@ -160,7 +169,9 @@ std::vector<TokenPart> split_parts(const std::vector<TokenPart>& base, ChunkRegi
             if (regime == ChunkRegime::fixed_1) step = 1;
             else if (regime == ChunkRegime::fixed_2) step = 2;
             else if (regime == ChunkRegime::fixed_3) step = 3;
+            else if (regime == ChunkRegime::fixed_5) step = 5;
             else if (regime == ChunkRegime::fixed_7) step = 7;
+            else if (regime == ChunkRegime::fixed_13) step = 13;
             else step = 1u + static_cast<std::size_t>(rng() % 9u);
             const std::size_t take = std::min(step, part.bytes.size() - off);
             out.push_back(TokenPart{false, part.bytes.substr(off, take)});
@@ -1455,6 +1466,486 @@ void test_prompt_untrusted_payload_adversarial_torture() {
     }
 }
 
+void test_inline_xml_special_tokens_all_schema_classes() {
+    constexpr std::array<ChunkRegime, 8> k_all_regimes = {
+        ChunkRegime::whole,   ChunkRegime::fixed_1, ChunkRegime::fixed_2,
+        ChunkRegime::fixed_3, ChunkRegime::fixed_5, ChunkRegime::fixed_7,
+        ChunkRegime::fixed_13, ChunkRegime::seeded_random,
+    };
+    constexpr std::array<ChunkRegime, 6> k_multi_byte_regimes = {
+        ChunkRegime::whole,   ChunkRegime::fixed_2, ChunkRegime::fixed_3,
+        ChunkRegime::fixed_5, ChunkRegime::fixed_7, ChunkRegime::fixed_13,
+    };
+
+    const auto make_tools_for_schema = [](int schema_kind) -> OJson {
+        if (schema_kind == 3) return OJson();
+        OJson param_type;
+        if (schema_kind == 0) {
+            param_type = OJson{{"type", "string"}};
+        } else if (schema_kind == 1) {
+            param_type = OJson{{"type", "object"}};
+        } else {
+            param_type = OJson{{"type", OJson::array({"string", "integer"})}};
+        }
+        return OJson::array({
+            OJson{{"type", "function"},
+                  {"function",
+                   {{"name", "emit"},
+                    {"parameters",
+                     {{"type", "object"},
+                      {"properties", {{"payload", std::move(param_type)}}}}}}}},
+            OJson{{"type", "function"},
+                  {"function",
+                   {{"name", "bash"},
+                    {"parameters",
+                     {{"type", "object"}, {"properties", {{"cmd", {{"type", "string"}}}}}}}}}},
+        });
+    };
+
+    struct InlineXmlCase {
+        const ChatDialect& dialect;
+        std::span<const std::string_view> specials;
+        std::string_view tool_open;
+        std::string_view tool_close;
+        std::string_view think_open;
+        std::string_view think_close;
+        std::string_view eos;
+        std::string_view stray_special;
+        std::string_view non_stop_turn_close;
+        bool use_dsml_attr = false;
+        bool check_recovery_in_fixed_1 = true;
+    };
+
+    const std::array<InlineXmlCase, 3> cases = {
+        InlineXmlCase{
+            models::qwen4::chat_dialect(),
+            test::k_qwen4_specials,
+            models::qwen4::k_tool_open,
+            models::qwen4::k_tool_close,
+            models::qwen4::k_think_open,
+            models::qwen4::k_think_close,
+            models::qwen4::k_im_end,
+            models::qwen4::k_im_start,
+            {},
+            false,
+            true,
+        },
+        InlineXmlCase{
+            models::qwen35::chat_dialect(),
+            k_qwen35_specials,
+            models::qwen35::k_tool_open,
+            models::qwen35::k_tool_close,
+            models::qwen35::k_think_open,
+            models::qwen35::k_think_close,
+            models::qwen35::k_im_end,
+            models::qwen35::k_im_start,
+            {},
+            false,
+            true,
+        },
+        InlineXmlCase{
+            models::deepseek::chat_dialect(),
+            k_deepseek_specials,
+            models::deepseek::k_dsml_calls_open,
+            models::deepseek::k_dsml_calls_close,
+            models::deepseek::k_think_open,
+            models::deepseek::k_think_close,
+            models::deepseek::k_eos_token,
+            models::deepseek::k_user_token,
+            models::deepseek::k_assistant_token,
+            true,
+            false,
+        },
+    };
+
+    for (const InlineXmlCase& c : cases) {
+        const TagToolSpec& spec = c.dialect.tag_tools;
+        const auto open_fn = [&](std::string_view fn_name) {
+            return std::string(spec.invoke_open) + std::string(fn_name) +
+                   std::string(spec.invoke_name_close);
+        };
+        const auto open_param = [&](std::string_view key, int schema_kind) {
+            std::string out = std::string(spec.param_open) + std::string(key);
+            if (c.use_dsml_attr && schema_kind == 0) out += spec.param_string_true_attr;
+            else if (c.use_dsml_attr && schema_kind == 1) out += spec.param_string_false_attr;
+            out += spec.param_name_close;
+            return out;
+        };
+
+        for (int schema_kind = 0; schema_kind < 4; ++schema_kind) {
+            StreamOptions opts;
+            opts.tools = make_tools_for_schema(schema_kind);
+
+            {
+                std::vector<TokenPart> seq = {
+                    {true, std::string(c.tool_open)},
+                    {false, open_fn("emit") + "\n" + open_param("payload", schema_kind) + "\n"},
+                };
+                if (schema_kind == 1) {
+                    seq.push_back({false, R"({"k":"path\\to\\file \"a )"});
+                    seq.push_back({true, std::string(c.tool_open)});
+                    seq.push_back({false, " is a tag "});
+                    seq.push_back({true, std::string(c.tool_close)});
+                    seq.push_back({false, " kept "});
+                    seq.push_back({true, std::string(c.think_open)});
+                    seq.push_back({false, "t"});
+                    seq.push_back({true, std::string(c.think_close)});
+                    seq.push_back({true, std::string(c.stray_special)});
+                    seq.push_back({false, R"( \\ end\"","ok":true})"});
+                } else {
+                    seq.push_back({false, "pre "});
+                    seq.push_back({true, std::string(c.tool_open)});
+                    seq.push_back({false, " is a tag "});
+                    seq.push_back({true, std::string(c.tool_close)});
+                    seq.push_back({false, " kept "});
+                    seq.push_back({true, std::string(c.think_open)});
+                    seq.push_back({false, "t"});
+                    seq.push_back({true, std::string(c.think_close)});
+                    seq.push_back({true, std::string(c.stray_special)});
+                    seq.push_back({false, " post"});
+                }
+                seq.push_back({false, "\n" + std::string(spec.param_close) + "\n" +
+                                          std::string(spec.invoke_close) + "\n"});
+                seq.push_back({true, std::string(c.tool_close)});
+                seq.push_back({true, std::string(c.eos)});
+
+                std::optional<Completion> oracle;
+                for (const ChunkRegime regime : k_all_regimes) {
+                    const auto enc = make_chunked_encoding(
+                        c.specials, c.dialect.fallback_template, c.dialect,
+                        split_parts(seq, regime, 701u + static_cast<uint32_t>(schema_kind)));
+                    const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids, {}, opts);
+                    const Completion& got = parsed.accumulated;
+                    if (!oracle.has_value()) {
+                        oracle = got;
+                    } else {
+                        SEPPIA_TEST_EQ(got.content, oracle->content);
+                        SEPPIA_TEST_CHECK(got.tool_calls == oracle->tool_calls);
+                        SEPPIA_TEST_CHECK(got.finish_reason == oracle->finish_reason);
+                    }
+                    SEPPIA_TEST_EQ(got.content, "");
+                    SEPPIA_TEST_EQ(got.tool_calls.size(), std::size_t{1});
+                    SEPPIA_TEST_EQ(got.tool_calls[0].name, "emit");
+                    SEPPIA_TEST_EQ(*got.finish_reason, "tool_calls");
+                    SEPPIA_TEST_CHECK(got.tool_calls[0].arguments.find(c.stray_special) ==
+                                      std::string::npos);
+                    const OJson args = OJson::parse(got.tool_calls[0].arguments);
+                    const std::string expected_inner =
+                        std::string(c.tool_open) + " is a tag " + std::string(c.tool_close) +
+                        " kept " + std::string(c.think_open) + "t" + std::string(c.think_close);
+                    if (schema_kind == 1) {
+                        SEPPIA_TEST_CHECK(args.at("payload").is_object());
+                        SEPPIA_TEST_EQ(args.at("payload").at("ok").get<bool>(), true);
+                        const std::string k_val = args.at("payload").at("k").get<std::string>();
+                        SEPPIA_TEST_CHECK(k_val.find(expected_inner) != std::string::npos);
+                        SEPPIA_TEST_CHECK(k_val.find(R"(path\to\file)") != std::string::npos);
+                        SEPPIA_TEST_CHECK(k_val.find(c.stray_special) == std::string::npos);
+                    } else {
+                        SEPPIA_TEST_EQ(args.at("payload").get<std::string>(),
+                                       "pre " + expected_inner + " post");
+                    }
+                }
+            }
+
+            {
+                std::vector<TokenPart> blank_fn_seq = {
+                    {true, std::string(c.tool_open)},
+                    {false, open_fn("emit") + "\n" + open_param("payload", schema_kind) + "\n"},
+                };
+                if (schema_kind == 1) {
+                    blank_fn_seq.push_back({false, R"({"s":")"});
+                    blank_fn_seq.push_back({true, std::string(c.tool_open)});
+                    blank_fn_seq.push_back({false, open_fn("   ") + R"( ok"})"});
+                } else {
+                    blank_fn_seq.push_back({false, "head "});
+                    blank_fn_seq.push_back({true, std::string(c.tool_open)});
+                    blank_fn_seq.push_back({false, open_fn("   ") + " tail"});
+                }
+                blank_fn_seq.push_back({false, "\n" + std::string(spec.param_close) + "\n" +
+                                                   std::string(spec.invoke_close) + "\n"});
+                blank_fn_seq.push_back({true, std::string(c.tool_close)});
+                blank_fn_seq.push_back({true, std::string(c.eos)});
+
+                for (const ChunkRegime regime : k_all_regimes) {
+                    const auto enc = make_chunked_encoding(
+                        c.specials, c.dialect.fallback_template, c.dialect,
+                        split_parts(blank_fn_seq, regime, 809u + static_cast<uint32_t>(schema_kind)));
+                    const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids, {}, opts);
+                    const Completion& got = parsed.accumulated;
+                    SEPPIA_TEST_EQ(got.content, "");
+                    SEPPIA_TEST_EQ(got.tool_calls.size(), std::size_t{1});
+                    SEPPIA_TEST_EQ(got.tool_calls[0].name, "emit");
+                    const OJson args = OJson::parse(got.tool_calls[0].arguments);
+                    const std::string want = std::string(c.tool_open) + open_fn("   ");
+                    if (schema_kind == 1 && !c.use_dsml_attr) {
+                        SEPPIA_TEST_EQ(args.at("payload").at("s").get<std::string>(), want + " ok");
+                    } else if (schema_kind == 1) {
+                        SEPPIA_TEST_CHECK(args.at("payload").get<std::string>().find(want) !=
+                                          std::string::npos);
+                    } else {
+                        SEPPIA_TEST_EQ(args.at("payload").get<std::string>(),
+                                       "head " + want + " tail");
+                    }
+                }
+            }
+
+            {
+                std::vector<TokenPart> recover_seq = {
+                    {true, std::string(c.tool_open)},
+                    {false, open_fn("emit") + "\n" + open_param("payload", schema_kind) + "\n"},
+                    {false, schema_kind == 1 ? R"({"a":1})" : "partial"},
+                    {true, std::string(c.tool_open)},
+                    {false, open_fn("bash") + "\n" + open_param("cmd", 0) + "\nls\n" +
+                                std::string(spec.param_close) + "\n" +
+                                std::string(spec.invoke_close) + "\n"},
+                    {true, std::string(c.tool_close)},
+                    {true, std::string(c.eos)},
+                };
+                const std::span<const ChunkRegime> regimes =
+                    c.check_recovery_in_fixed_1
+                        ? std::span<const ChunkRegime>(k_all_regimes)
+                        : std::span<const ChunkRegime>(k_multi_byte_regimes);
+                for (const ChunkRegime regime : regimes) {
+                    const auto enc = make_chunked_encoding(
+                        c.specials, c.dialect.fallback_template, c.dialect,
+                        split_parts(recover_seq, regime, 911u + static_cast<uint32_t>(schema_kind)));
+                    const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids, {}, opts);
+                    const Completion& got = parsed.accumulated;
+                    SEPPIA_TEST_EQ(got.content, "");
+                    SEPPIA_TEST_EQ(got.tool_calls.size(), std::size_t{2});
+                    SEPPIA_TEST_EQ(got.tool_calls[0].name, "emit");
+                    SEPPIA_TEST_EQ(got.tool_calls[1].name, "bash");
+                    SEPPIA_TEST_EQ(
+                        OJson::parse(got.tool_calls[1].arguments).at("cmd").get<std::string>(),
+                        "ls");
+                    SEPPIA_TEST_EQ(*got.finish_reason, "tool_calls");
+                }
+            }
+
+            if (!c.non_stop_turn_close.empty()) {
+                std::vector<TokenPart> turn_close_seq = {
+                    {true, std::string(c.tool_open)},
+                    {false, open_fn("emit") + "\n" + open_param("payload", schema_kind) + "\n"},
+                    {false, schema_kind == 1 ? R"({"a":1})" : "cut"},
+                    {true, std::string(c.non_stop_turn_close)},
+                    {false, R"(Recovered "}, ", ": "] ok)"},
+                    {true, std::string(c.eos)},
+                };
+                for (const ChunkRegime regime : k_all_regimes) {
+                    const auto enc = make_chunked_encoding(
+                        c.specials, c.dialect.fallback_template, c.dialect,
+                        split_parts(turn_close_seq, regime, 977u + static_cast<uint32_t>(schema_kind)));
+                    const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids, {}, opts);
+                    const Completion& got = parsed.accumulated;
+                    SEPPIA_TEST_EQ(got.tool_calls.size(), std::size_t{1});
+                    SEPPIA_TEST_EQ(got.tool_calls[0].name, "emit");
+                    SEPPIA_TEST_EQ(got.content, R"(Recovered "}, ", ": "] ok)");
+                    SEPPIA_TEST_EQ(*got.finish_reason, "tool_calls");
+                }
+            }
+        }
+    }
+}
+
+void test_write_file_with_literal_tool_and_think_tags() {
+    const ChatFormat qwen4 = test::make_qwen4_chat_format();
+    const OJson tools = OJson::parse(
+        R"([{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}])");
+
+    const std::string user_prompt =
+        "Write tags.txt with exact content: <think>hello</think> and <tool_call>x</tool_call>.";
+    const RenderedPrompt rp = qwen4.render(
+        OJson::array({{{"role", "user"}, {"content", user_prompt}}}), tools, ChatOptions{});
+    const std::size_t prompt_pos = rp.text.find(user_prompt);
+    SEPPIA_TEST_CHECK(prompt_pos != std::string::npos);
+    {
+        const Tokenizer& tok = qwen4.tokenizer();
+        std::size_t off = 0;
+        for (const int32_t id : rp.ids) {
+            const std::size_t next = off + tok.token_bytes_view(id).size();
+            if (off < prompt_pos + user_prompt.size() && next > prompt_pos) {
+                SEPPIA_TEST_CHECK(!tok.is_special(id));
+                SEPPIA_TEST_CHECK(!tok.is_added(id));
+            }
+            off = next;
+        }
+    }
+
+    const ChatDialect& q4 = models::qwen4::chat_dialect();
+    const std::string expected_file = "<think>hello</think>\n<tool_call>x</tool_call>\n";
+    const std::string expected_reversed =
+        "<tool_call>x</tool_call>\n<think>hello</think>\n<tool_call>y</tool_call>\n";
+
+    const std::vector<TokenPart> text_tags_seq = {
+        {false, "planning with "},
+        {true, "<tool_call>"},
+        {false, " mention"},
+        {true, "</think>"},
+        {true, "<tool_call>"},
+        {false, "\n<function=write_file>\n<parameter=path>\ntags.txt\n</parameter>\n"
+                "<parameter=content>\n<think>hello</think>\n<tool_call>x</tool_call>\n\n"
+                "</parameter>\n</function>\n"},
+        {true, "</tool_call>"},
+        {true, "<|im_end|>"},
+    };
+
+    const std::vector<TokenPart> special_tags_seq = {
+        {false, "planning with "},
+        {true, "<tool_call>"},
+        {false, " mention"},
+        {true, "</think>"},
+        {true, "<tool_call>"},
+        {false, "\n<function=write_file>\n<parameter=path>\ntags.txt\n</parameter>\n"
+                "<parameter=content>\n"},
+        {true, "<think>"},
+        {false, "hello"},
+        {true, "</think>"},
+        {false, "\n"},
+        {true, "<tool_call>"},
+        {false, "x"},
+        {true, "</tool_call>"},
+        {false, "\n\n</parameter>\n</function>\n"},
+        {true, "</tool_call>"},
+        {true, "<|im_end|>"},
+    };
+
+    const std::vector<TokenPart> special_reversed_seq = {
+        {false, "planning with "},
+        {true, "<tool_call>"},
+        {false, " mention"},
+        {true, "</think>"},
+        {true, "<tool_call>"},
+        {false, "\n<function=write_file>\n<parameter=path>\ntags.txt\n</parameter>\n"
+                "<parameter=content>\n"},
+        {true, "<tool_call>"},
+        {false, "x"},
+        {true, "</tool_call>"},
+        {false, "\n"},
+        {true, "<think>"},
+        {false, "hello"},
+        {true, "</think>"},
+        {false, "\n"},
+        {true, "<tool_call>"},
+        {false, "y"},
+        {true, "</tool_call>"},
+        {false, "\n"},
+        {true, "<|im_start|>"},
+        {false, "\n</parameter>\n</function>\n"},
+        {true, "</tool_call>"},
+        {true, "<|im_end|>"},
+    };
+
+    struct WriteFileCase {
+        const std::vector<TokenPart>* seq;
+        const std::string* expected_content;
+    };
+    const std::array<WriteFileCase, 3> write_cases = {{
+        {&text_tags_seq, &expected_file},
+        {&special_tags_seq, &expected_file},
+        {&special_reversed_seq, &expected_reversed},
+    }};
+
+    for (const WriteFileCase& wc : write_cases) {
+        for (const bool with_schema : {true, false}) {
+            StreamOptions opts;
+            if (with_schema) opts.tools = tools;
+            for (const ChunkRegime regime :
+                 {ChunkRegime::whole, ChunkRegime::fixed_1, ChunkRegime::fixed_2,
+                  ChunkRegime::fixed_3, ChunkRegime::fixed_5, ChunkRegime::fixed_7,
+                  ChunkRegime::fixed_13, ChunkRegime::seeded_random}) {
+                const auto enc = make_chunked_encoding(
+                    test::k_qwen4_specials, q4.fallback_template, q4,
+                    split_parts(*wc.seq, regime, 404u));
+                const std::vector<int32_t> prefill = {*enc.fmt.tokenizer().token_id("<think>")};
+                const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids, prefill, opts);
+                const Completion& c = parsed.accumulated;
+                SEPPIA_TEST_EQ(c.reasoning_content, "planning with <tool_call> mention");
+                SEPPIA_TEST_EQ(c.content, "");
+                SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+                SEPPIA_TEST_EQ(c.tool_calls[0].name, "write_file");
+                const OJson args = OJson::parse(c.tool_calls[0].arguments);
+                SEPPIA_TEST_EQ(args.at("path").get<std::string>(), "tags.txt");
+                SEPPIA_TEST_EQ(args.at("content").get<std::string>(), *wc.expected_content);
+                SEPPIA_TEST_EQ(*c.finish_reason, "tool_calls");
+
+                StreamParser step_p = enc.fmt.parser(prefill, opts);
+                std::vector<Delta> step_deltas;
+                for (const int32_t id : enc.ids) {
+                    step_p.feed(id, step_deltas);
+                    SEPPIA_TEST_CHECK(step_p.pending_tag_bytes() <= std::size_t{256});
+                }
+                step_p.finish(step_deltas);
+                SEPPIA_TEST_EQ(step_p.pending_tag_bytes(), std::size_t{0});
+            }
+        }
+    }
+
+    for (const bool special_close : {true, false}) {
+        for (const bool with_eos : {true, false}) {
+            std::vector<TokenPart> trunc_seq = {
+                {true, "<tool_call>"},
+                {false, "<function=write_file><parameter=content>trunc"},
+                {special_close, "</tool_call>"},
+            };
+            if (with_eos) trunc_seq.push_back({true, "<|im_end|>"});
+            for (const bool with_schema : {true, false}) {
+                StreamOptions opts;
+                if (with_schema) opts.tools = tools;
+                for (const ChunkRegime regime :
+                     {ChunkRegime::whole, ChunkRegime::fixed_1, ChunkRegime::fixed_3,
+                      ChunkRegime::seeded_random}) {
+                    const auto enc = make_chunked_encoding(
+                        test::k_qwen4_specials, q4.fallback_template, q4,
+                        split_parts(trunc_seq, regime, 505u));
+                    const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids, {}, opts);
+                    const Completion& c = parsed.accumulated;
+                    SEPPIA_TEST_EQ(c.content, "");
+                    SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+                    SEPPIA_TEST_EQ(c.tool_calls[0].name, "write_file");
+                    SEPPIA_TEST_EQ(
+                        OJson::parse(c.tool_calls[0].arguments).at("content").get<std::string>(),
+                        "trunc");
+                    SEPPIA_TEST_EQ(*c.finish_reason, with_eos ? "tool_calls" : "length");
+                }
+            }
+        }
+    }
+
+    const std::vector<TokenPart> trunc_then_second_tool = {
+        {true, "<tool_call>"},
+        {false, "<function=write_file><parameter=content>trunc"},
+        {true, "</tool_call>"},
+        {false, "\n"},
+        {true, "<tool_call>"},
+        {false, "<function=write_file>\n<parameter=path>\nok.txt\n</parameter>\n"
+                "<parameter=content>\ndone\n</parameter>\n</function>\n"},
+        {true, "</tool_call>"},
+        {true, "<|im_end|>"},
+    };
+    for (const bool with_schema : {true, false}) {
+        StreamOptions opts;
+        if (with_schema) opts.tools = tools;
+        for (const ChunkRegime regime :
+             {ChunkRegime::whole, ChunkRegime::fixed_2, ChunkRegime::fixed_3,
+              ChunkRegime::seeded_random}) {
+            const auto enc = make_chunked_encoding(
+                test::k_qwen4_specials, q4.fallback_template, q4,
+                split_parts(trunc_then_second_tool, regime, 606u));
+            const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids, {}, opts);
+            const Completion& c = parsed.accumulated;
+            SEPPIA_TEST_EQ(c.content, "");
+            SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{2});
+            SEPPIA_TEST_EQ(
+                OJson::parse(c.tool_calls[0].arguments).at("content").get<std::string>(), "trunc");
+            SEPPIA_TEST_EQ(
+                OJson::parse(c.tool_calls[1].arguments).at("path").get<std::string>(), "ok.txt");
+            SEPPIA_TEST_EQ(
+                OJson::parse(c.tool_calls[1].arguments).at("content").get<std::string>(), "done");
+            SEPPIA_TEST_EQ(*c.finish_reason, "tool_calls");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1467,5 +1958,7 @@ int main() {
         test_history_roundtrip_all_dialects();
         test_prompt_untrusted_payload_special_token_isolation();
         test_prompt_untrusted_payload_adversarial_torture();
+        test_inline_xml_special_tokens_all_schema_classes();
+        test_write_file_with_literal_tool_and_think_tags();
     });
 }

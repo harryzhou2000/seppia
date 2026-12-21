@@ -1395,24 +1395,14 @@ class WeightLoader {
     std::optional<weights::Dense> upload_s8tc(
         std::span<const std::pair<const checkpoint::TensorInfo*, int>> parts, int total_rows,
         int cols, weights::DenseFormat fmt, std::size_t total_bytes) {
+        (void)total_bytes;
         const std::size_t packed_b = kernels::dense::s8tc_matrix_bytes(fmt, total_rows, cols);
         if (packed_b == 0) return std::nullopt;
-        cuda::DeviceBuffer temp_raw;
-        auto* raw_ptr = static_cast<std::byte*>(
-            acquire_stage(s8tc_stage_, total_bytes, k_quant_stage_cap_bytes, temp_raw));
-        std::vector<cuda::UploadSlice> slices;
-        slices.reserve(parts.size());
-        std::size_t off = 0;
-        for (const auto& [tp, rp] : parts) {
-            (void)rp;
-            slices.push_back(cuda::UploadSlice{tp->mapped, tp->file_offset, tp->bytes,
-                                               raw_ptr + off, tp->mapped ? nullptr : tp->data});
-            off += tp->bytes;
-        }
-        uploader_.upload(slices, stream_);
+        std::vector<model::TensorUploadPart> up_parts;
+        up_parts.reserve(parts.size());
+        for (const auto& [tp, rp] : parts) up_parts.push_back(model::TensorUploadPart{tp, rp});
         void* dst = heap_.alloc(packed_b, 256);
-        kernels::dense::repack_to_s8tc(raw_ptr, fmt, total_rows, cols, dst, stream_);
-        if (temp_raw) cuda::sync_setup(stream_);
+        model::upload_repack_s8tc_chunked(up_parts, total_rows, cols, fmt, dst, uploader_, stream_);
         weights::Dense out{dst, nullptr, nullptr, nullptr, total_rows, cols, 0, fmt};
         out.layout = weights::DenseLayout::s8tc_16x32;
         return out;
@@ -1425,23 +1415,13 @@ class WeightLoader {
         const std::size_t elems = static_cast<std::size_t>(total_rows) * cols;
         const std::size_t n_blk = elems / 32u;
         if (total_bytes != n_blk * 34u) return std::nullopt;
-        cuda::DeviceBuffer temp_raw;
-        auto* raw_ptr = static_cast<std::byte*>(
-            acquire_stage(s8tc_stage_, total_bytes, k_quant_stage_cap_bytes, temp_raw));
-        std::vector<cuda::UploadSlice> slices;
-        slices.reserve(parts.size());
-        std::size_t off = 0;
-        for (const auto& [tp, rp] : parts) {
-            (void)rp;
-            slices.push_back(cuda::UploadSlice{tp->mapped, tp->file_offset, tp->bytes,
-                                               raw_ptr + off, tp->mapped ? nullptr : tp->data});
-            off += tp->bytes;
-        }
-        uploader_.upload(slices, stream_);
+        std::vector<model::TensorUploadPart> up_parts;
+        up_parts.reserve(parts.size());
+        for (const auto& [tp, rp] : parts) up_parts.push_back(model::TensorUploadPart{tp, rp});
         const std::size_t ds_b = n_blk * sizeof(uint16_t);
         auto* dst = static_cast<std::byte*>(heap_.alloc(elems + ds_b, 256));
-        kernels::dense::split_q8_0(raw_ptr, n_blk, dst, dst + elems, stream_);
-        if (temp_raw) cuda::sync_setup(stream_);
+        model::upload_split_q8_0_chunked(up_parts, total_rows, cols, dst, dst + elems, uploader_,
+                                         stream_);
         return weights::Dense{dst, dst + elems, nullptr, nullptr, total_rows, cols, 0,
                               weights::DenseFormat::q8_0};
     }

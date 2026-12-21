@@ -16,8 +16,10 @@
 #include <cuda_fp16.h>
 
 #include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -134,6 +136,7 @@ void test_coded_tensor() {
     alignas(16) std::byte codes[64]{};
     alignas(16) std::byte scales[16]{};
     alignas(16) std::byte zeros[16]{};
+    alignas(16) std::byte swz[512]{};
     const std::int32_t row_map[2]{0, 1};
     const std::int32_t strip_map[2]{2, 3};
     const weights::Dense dense{
@@ -152,6 +155,9 @@ void test_coded_tensor() {
           .strip_map = strip_map,
           .map_strips = 2,
           .global_scale = 0.25f,
+          .swizzled_scales = swz,
+          .nvfp4_act_mode = weights::Nvfp4ActMode::a16_only,
+          .act_scale = 2.5f,
     };
     const nn::CodedTensor coded = nn::CodedTensor::from(dense);
     SEPPIA_TEST_CHECK(!coded.empty());
@@ -172,6 +178,55 @@ void test_coded_tensor() {
     SEPPIA_TEST_CHECK(roundtrip.strip_map == dense.strip_map);
     SEPPIA_TEST_EQ(roundtrip.map_strips, dense.map_strips);
     SEPPIA_TEST_EQ(roundtrip.global_scale, dense.global_scale);
+    SEPPIA_TEST_CHECK(roundtrip.swizzled_scales == dense.swizzled_scales);
+    SEPPIA_TEST_EQ(roundtrip.nvfp4_act_mode, dense.nvfp4_act_mode);
+    SEPPIA_TEST_EQ(roundtrip.act_scale, dense.act_scale);
+
+    weights::Dense nv{};
+    nv.data = codes;
+    nv.scales = scales;
+    nv.swizzled_scales = swz;
+    nv.rows = 256;
+    nv.cols = 64;
+    nv.format = weights::DenseFormat::nvfp4;
+    nv.global_scale = 0.25f;
+    nv.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+    nv.act_scale = 1.5f;
+    weights::validate_dense(nv);
+    const auto sl = weights::slice_rows(nv, 128, 128);
+    SEPPIA_TEST_CHECK(sl.has_value());
+    SEPPIA_TEST_EQ(sl->nvfp4_act_mode, weights::Nvfp4ActMode::a16_only);
+    SEPPIA_TEST_EQ(sl->act_scale, 1.5f);
+    SEPPIA_TEST_CHECK(sl->swizzled_scales == swz + 512);
+
+    weights::Dense bad = nv;
+    bad.act_scale = -0.1f;
+    SEPPIA_TEST_THROWS(weights::validate_dense(bad), std::runtime_error);
+    bad.act_scale = std::numeric_limits<float>::quiet_NaN();
+    SEPPIA_TEST_THROWS(weights::validate_dense(bad), std::runtime_error);
+    bad.act_scale = std::numeric_limits<float>::infinity();
+    SEPPIA_TEST_THROWS(weights::validate_dense(bad), std::runtime_error);
+    bad.act_scale = 0.0f;
+    bad.nvfp4_act_mode = static_cast<weights::Nvfp4ActMode>(2);
+    SEPPIA_TEST_THROWS(weights::validate_dense(bad), std::runtime_error);
+
+    weights::Dense non_nv{};
+    non_nv.data = codes;
+    non_nv.rows = 64;
+    non_nv.cols = 64;
+    non_nv.format = weights::DenseFormat::bf16;
+    non_nv.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+    SEPPIA_TEST_THROWS(weights::validate_dense(non_nv), std::runtime_error);
+    non_nv.nvfp4_act_mode = weights::Nvfp4ActMode::auto_pick;
+    non_nv.act_scale = 1.0f;
+    SEPPIA_TEST_THROWS(weights::validate_dense(non_nv), std::runtime_error);
+
+    weights::Dense null_nv = nv;
+    null_nv.data = nullptr;
+    SEPPIA_TEST_THROWS(weights::validate_dense(null_nv), std::runtime_error);
+    null_nv.data = codes;
+    null_nv.scales = nullptr;
+    SEPPIA_TEST_THROWS(weights::validate_dense(null_nv), std::runtime_error);
 }
 
 void test_ctx_measure_and_scope_peak() {
@@ -837,6 +892,16 @@ void test_nn_quant_act_fused_invariant_sweep() {
             const auto spec = weights::dense_spec(fmt);
             for (const auto& [rows, cols] : k_shapes) {
                 verify_weight(prof, make_dense(fmt, weights::DenseLayout::row_major, rows, cols));
+                if (fmt == weights::DenseFormat::nvfp4) {
+                    weights::Dense nv_lt =
+                        make_dense(fmt, weights::DenseLayout::row_major, rows, cols);
+                    nv_lt.act_scale = 2.0f;
+                    verify_weight(prof, nv_lt);
+                    weights::Dense nv_a16 =
+                        make_dense(fmt, weights::DenseLayout::row_major, rows, cols);
+                    nv_a16.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+                    verify_weight(prof, nv_a16);
+                }
                 if (spec.s8tc_tile_bytes > 0) {
                     verify_weight(prof,
                                   make_dense(fmt, weights::DenseLayout::s8tc_16x32, rows, cols));

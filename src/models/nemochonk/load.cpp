@@ -13,6 +13,7 @@
 #include "lora/lora.h"
 #include "models/common/exl3_load.h"
 #include "models/common/qcache.h"
+#include "models/common/stage.h"
 #include "models/common/weight_layout.h"
 #include "models/nemochonk/load_host.h"
 #include "models/nemochonk/names.h"
@@ -345,12 +346,19 @@ struct LoaderContext {
                         const std::size_t n_blk = elems / 32u;
                         SEPPIA_CHECK(ti->bytes == n_blk * 34u,
                                      "nemochonk::load: q8_0 byte size mismatch for " + raw_name);
-                        cuda::DeviceBuffer raw_tmp(ti->bytes);
-                        stream_tensor_to_dev(bundle, *ti, raw_tmp.data(), uploader, stream);
                         void* qs_dst = heap.alloc(elems, model::k_align_bytes);
                         void* ds_dst = heap.alloc(n_blk * sizeof(uint16_t), model::k_align_bytes);
-                        kernels::dense::split_q8_0(raw_tmp.data(), n_blk, qs_dst, ds_dst, stream);
-                        cuda::sync_setup(stream);
+                        std::vector<std::byte> host_raw;
+                        checkpoint::TensorInfo part_ti = *ti;
+                        if (part_ti.mapped == nullptr && part_ti.data == nullptr) {
+                            host_raw.resize(ti->bytes);
+                            bundle.read_bytes(ti->name, host_raw.data(), host_raw.size());
+                            part_ti.data = host_raw.data();
+                        }
+                        const model::TensorUploadPart part{&part_ti, rows};
+                        model::upload_split_q8_0_chunked(
+                            std::span<const model::TensorUploadPart>(&part, 1), rows, cols, qs_dst,
+                            ds_dst, uploader, stream);
                         return weights::Dense{qs_dst, ds_dst, nullptr, nullptr, rows, cols, 0,
                                               weights::DenseFormat::q8_0};
                     }
@@ -368,11 +376,9 @@ struct LoaderContext {
                     const std::size_t elems = checked_mul_bytes(
                         static_cast<std::size_t>(rows), static_cast<std::size_t>(cols),
                         "quant dense elems");
-                    cuda::DeviceBuffer raw_tmp(ti->bytes);
-                    stream_tensor_to_dev(bundle, *ti, raw_tmp.data(), uploader, stream);
+                    cuda::DeviceBuffer raw_tmp;
                     cuda::DeviceBuffer split_tmp;
-                    weights::Dense src{raw_tmp.data(), nullptr, nullptr, nullptr, rows, cols, 0,
-                                       *df};
+                    weights::Dense src{};
                     if (*df == weights::DenseFormat::q8_0) {
                         const std::size_t n_blk = elems / 32u;
                         const std::size_t qs_aligned = math::align_up(elems, std::size_t{256});
@@ -380,9 +386,24 @@ struct LoaderContext {
                         split_tmp = cuda::DeviceBuffer(qs_aligned + ds_bytes);
                         auto* qs_ptr = static_cast<std::byte*>(split_tmp.data());
                         std::byte* ds_ptr = qs_ptr + qs_aligned;
-                        kernels::dense::split_q8_0(raw_tmp.data(), n_blk, qs_ptr, ds_ptr, stream);
+                        std::vector<std::byte> host_raw;
+                        checkpoint::TensorInfo part_ti = *ti;
+                        if (part_ti.mapped == nullptr && part_ti.data == nullptr) {
+                            host_raw.resize(ti->bytes);
+                            bundle.read_bytes(ti->name, host_raw.data(), host_raw.size());
+                            part_ti.data = host_raw.data();
+                        }
+                        const model::TensorUploadPart part{&part_ti, rows};
+                        model::upload_split_q8_0_chunked(
+                            std::span<const model::TensorUploadPart>(&part, 1), rows, cols, qs_ptr,
+                            ds_ptr, uploader, stream);
                         src = weights::Dense{qs_ptr, ds_ptr, nullptr, nullptr, rows, cols, 0,
                                              weights::DenseFormat::q8_0};
+                    } else {
+                        raw_tmp = cuda::DeviceBuffer(ti->bytes);
+                        stream_tensor_to_dev(bundle, *ti, raw_tmp.data(), uploader, stream);
+                        src = weights::Dense{raw_tmp.data(), nullptr, nullptr, nullptr, rows, cols,
+                                             0, *df};
                     }
                     return finish_dequant_dense(heap, canonical, src, rows, cols,
                                                 reorder_gdp_updates, gdp_heads, gdp_head_dim);

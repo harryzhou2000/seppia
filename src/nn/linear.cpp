@@ -47,6 +47,26 @@ bool can_native_mxfp8_lt(const weights::Dense& w, int step, const gpu::Facts& fa
            kernels::blas::supports_mxfp8_gemm();
 }
 
+bool can_block_scaled_lt(const weights::Dense& w, int step, const gpu::Facts& facts) noexcept {
+    if (w.format == weights::DenseFormat::nvfp4) {
+        return facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
+    }
+    return can_native_mxfp8_lt(w, step, facts);
+}
+
+bool can_nvfp4_lt(const weights::Dense& w, int step, const gpu::Facts& facts,
+                  bool allow_block_scaled_lt) noexcept {
+    return allow_block_scaled_lt && facts.has_block_scaled_mma &&
+           w.format == weights::DenseFormat::nvfp4 &&
+           w.layout == weights::DenseLayout::row_major &&
+           w.nvfp4_act_mode == weights::Nvfp4ActMode::auto_pick && w.act_scale > 0.0f &&
+           step >= 64 && w.row_map == nullptr && w.rows > 0 && (w.rows % 16) == 0 && w.cols > 0 &&
+           (w.cols % 32) == 0 && (w.data == nullptr || w.scales != nullptr) &&
+           (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) &&
+           (w.swizzled_scales == nullptr ||
+            (reinterpret_cast<std::uintptr_t>(w.swizzled_scales) & 15u) == 0u);
+}
+
 bool supports_row_dequant_8bit_format(const weights::Dense& w) noexcept {
     switch (w.format) {
         case weights::DenseFormat::q4_0:
@@ -77,6 +97,9 @@ bool supports_row_dequant_8bit_format(const weights::Dense& w) noexcept {
         case weights::DenseFormat::int4:
             return w.layout == weights::DenseLayout::row_major && w.group_elems == 128 &&
                    w.scales != nullptr && (w.cols % 128) == 0;
+        case weights::DenseFormat::nvfp4:
+            return w.layout == weights::DenseLayout::row_major &&
+                   (w.data == nullptr || w.scales != nullptr) && (w.cols % 16) == 0;
         case weights::DenseFormat::exl3:
             return w.strip_map == nullptr && (w.rows % 128) == 0 && (w.cols % 128) == 0 &&
                    (w.exl3_bits == 2 || w.exl3_bits == 3 || w.exl3_bits == 4 || w.exl3_bits == 6 ||
@@ -197,13 +220,15 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     const int step = has_prefill_act ? rows : detail::effective_chunk(rows, lin.chunk_rows);
     const bool x_aligned16 =
         c.is_measuring() || norm.active() || (reinterpret_cast<std::uintptr_t>(x.data) & 15u) == 0u;
+    const bool allow_block_scaled_lt =
+        (c.is_measuring() && !has_prefill_act) ? true : can_block_scaled_lt(lin.w, step, facts);
     const LinearPath path =
         pick_linear_path(lin.w, step, facts, paths, x_aligned16,
-                         has_prefill_act ? prefill_act : nullptr,
-                         can_native_mxfp8_lt(lin.w, step, facts));
+                         has_prefill_act ? prefill_act : nullptr, allow_block_scaled_lt);
 
     const bool use_bf16_row1 = (path == LinearPath::bf16_row1);
     const bool use_mxfp8_lt = (path == LinearPath::mxfp8_lt);
+    const bool use_nvfp4_lt = (path == LinearPath::nvfp4_lt);
     const bool use_block_120a = (path == LinearPath::block_gemm_120a);
     const bool use_mx_mma = (path == LinearPath::mx_mma);
     const bool use_fp8_a16 = (path == LinearPath::fp8_a16);
@@ -269,6 +294,8 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                      "nn::Linear: fallback requires valid BF16 source");
     };
 
+    if (!c.is_measuring() && use_nvfp4_lt) weights::validate_dense(lin.w, in_cols, false);
+
     auto outer = c.scope();
     auto w_bf16_buf = (need_dequant || pad_bf16_n) ? c.alloc<__nv_bfloat16>(bf16_n_pad, in_cols)
                                                    : Tensor<__nv_bfloat16>{};
@@ -280,8 +307,13 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         (use_fp8 && !zero_copy_fp8_w) ? c.alloc<uint8_t>(fp8_n_pad, in_cols) : Tensor<uint8_t>{};
     auto w_fp8_scales_buf =
         (use_fp8_dequant || pad_fp8_n) ? c.alloc<float>(fp8_n_pad, 1) : Tensor<float>{};
-    auto blas_ws = (use_mxfp8_lt || use_fp8 || use_bf16) ? c.alloc_ws(lin.blas_workspace_bytes)
-                                                         : Workspace{};
+    const bool need_nvfp4_w_swz = use_nvfp4_lt && (lin.w.swizzled_scales == nullptr);
+    auto w_nvfp4_sc_ws =
+        need_nvfp4_w_swz ? c.alloc_ws(kernels::dense::nvfp4_swizzled_scale_bytes(out_cols, in_cols))
+                         : Workspace{};
+    auto blas_ws = (use_mxfp8_lt || use_nvfp4_lt || use_fp8 || use_bf16)
+                       ? c.alloc_ws(lin.blas_workspace_bytes)
+                       : Workspace{};
 
     const void* w_bf16 = lin.w.data;
     const void* w_fp8_ptr = zero_copy_fp8_w ? lin.w.data : w_fp8_buf.data;
@@ -291,6 +323,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     const void* w_i8_ptr = (w_native_i8 && !unpack_native_i8) ? lin.w.data : w_i8_buf.data;
     const float* w_i8_scales_ptr =
         w_native_i8 ? static_cast<const float*>(lin.w.scales) : w_i8_scales.data;
+    const void* w_nvfp4_scales_ptr = need_nvfp4_w_swz ? w_nvfp4_sc_ws.data : lin.w.swizzled_scales;
 
     if (use_w8a8 && !w_native_i8) {
         if (lin.w.format == weights::DenseFormat::exl3) {
@@ -342,6 +375,11 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             }
             zero_pad_tail(w_fp8_buf.data, out_cols, fp8_n_pad, in_cols, c.stream);
             zero_pad_tail(w_fp8_scales_buf.data, out_cols, fp8_n_pad, 1, c.stream);
+        } else if (need_nvfp4_w_swz) {
+            kernels::dense::swizzle_nvfp4_scales_128x4(static_cast<const uint8_t*>(lin.w.scales),
+                                                       out_cols, in_cols,
+                                                       static_cast<uint8_t*>(w_nvfp4_sc_ws.data),
+                                                       c.stream);
         }
     }
 
@@ -364,8 +402,9 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         auto fp8_a16_ws = fp8_a16_ws_bytes > 0 ? c.alloc_ws(fp8_a16_ws_bytes) : Workspace{};
         auto y_tmp = need_y_tmp ? c.alloc<__nv_bfloat16>(n, out_cols) : Tensor<__nv_bfloat16>{};
         const bool run_mxfp8 = use_mxfp8_lt && n >= kernels::dense::k_mxfp8_lt_min_m;
+        const bool run_nvfp4 = use_nvfp4_lt;
         const bool run_fp8 = use_fp8 && n >= 16;
-        const int m_pad = (run_mxfp8 || run_fp8) ? math::align_up(n, 16) : 0;
+        const int m_pad = (run_mxfp8 || run_nvfp4 || run_fp8) ? math::align_up(n, 16) : 0;
         const bool pad_y_fp8 = run_fp8 && (m_pad != n || pad_fp8_n);
         auto y_bf16_pad =
             pad_bf16_n ? c.alloc<__nv_bfloat16>(n, bf16_n_pad) : Tensor<__nv_bfloat16>{};
@@ -393,6 +432,12 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                 }
                 if (m_pad != n) (void)c.alloc<__nv_bfloat16>(m_pad, out_cols);
             }
+            if (run_nvfp4) {
+                auto nvfp4_sc = c.scope();
+                (void)c.alloc<uint8_t>(m_pad, in_cols / 2);
+                (void)c.alloc_ws(kernels::dense::nvfp4_swizzled_scale_bytes(m_pad, in_cols));
+                if (m_pad != n) (void)c.alloc<__nv_bfloat16>(m_pad, out_cols);
+            }
             if (run_fp8) {
                 auto fp8_sc = c.scope();
                 if (!reuse_fp8) {
@@ -401,7 +446,8 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                 }
                 if (pad_y_fp8) (void)c.alloc<__nv_bfloat16>(m_pad, fp8_n_pad);
             }
-            if ((use_fp8 || use_mxfp8_lt) && (prefill_act == nullptr || prefill_act->has_bf16_source)) {
+            if ((use_fp8 || use_mxfp8_lt || use_nvfp4_lt) &&
+                (prefill_act == nullptr || prefill_act->has_bf16_source)) {
                 auto fb_sc = c.scope();
                 (void)c.alloc<__nv_bfloat16>(out_cols, in_cols);
             }
@@ -459,6 +505,32 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                 require_bf16_source();
                 perf::state().note("mxfp8_gemm_fallback",
                                    "nn::Linear mxfp8_gemm unsupported; using bf16");
+            }
+        } else if (run_nvfp4) {
+            auto nvfp4_sc = c.scope();
+            require_bf16_source();
+            auto x_fp4 = c.alloc<uint8_t>(m_pad, in_cols / 2);
+            auto x_sc_ws = c.alloc_ws(kernels::dense::nvfp4_swizzled_scale_bytes(m_pad, in_cols));
+            auto y_nvfp4_pad = (m_pad != n) ? c.alloc<__nv_bfloat16>(m_pad, out_cols)
+                                            : Tensor<__nv_bfloat16>{};
+            kernels::dense::quantize_bf16_to_nvfp4_swz(
+                in.data, n, in_cols, 1.0f / lin.w.act_scale, x_fp4.data,
+                static_cast<uint8_t*>(x_sc_ws.data), c.stream);
+            Tensor<__nv_bfloat16> nv_dst = (m_pad != n) ? y_nvfp4_pad : gemm_dst;
+            if (kernels::blas::nvfp4_gemm(x_fp4.data, x_sc_ws.data, in_cols, lin.w.data,
+                                          w_nvfp4_scales_ptr, in_cols, nv_dst.data, out_cols, m_pad,
+                                          out_cols, in_cols, lin.w.global_scale * lin.w.act_scale,
+                                          blas_ws.data, blas_ws.bytes, c.stream)) {
+                if (m_pad != n) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        gemm_dst.data, nv_dst.data,
+                        static_cast<std::size_t>(n) * out_cols * sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToDevice, c.stream));
+                }
+                gemm_done = true;
+            } else {
+                perf::state().note("nvfp4_lt_fallback",
+                                   "nn::Linear nvfp4_gemm unsupported; using bf16");
             }
         } else if (use_block_120a) {
             require_bf16_source();
@@ -584,7 +656,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             require_bf16_source();
             auto fb_sc = c.scope();
             const void* w_ptr = w_bf16;
-            if (use_fp8 || use_mxfp8_lt) {
+            if (use_fp8 || use_mxfp8_lt || use_nvfp4_lt) {
                 auto w_tmp = c.alloc<__nv_bfloat16>(out_cols, in_cols);
                 kernels::dense::dequant_rows(lin.w, w_tmp.data, c.stream);
                 w_ptr = w_tmp.data;
@@ -611,32 +683,45 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
 
 LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts& facts,
                             const gpu::Paths& paths, bool x_aligned16, const QuantAct* prefill_act,
-                            bool allow_mxfp8_lt) noexcept {
+                            bool allow_block_scaled_lt) noexcept {
+    alignas(16) static constexpr std::byte k_measure_ptr[16]{};
+    weights::Dense measure_probe{};
+    const weights::Dense* mw = &w;
+    if (w.data == nullptr) {
+        measure_probe = w;
+        measure_probe.data = k_measure_ptr;
+        if (measure_probe.scales == nullptr && weights::dense_spec(w.format).needs_scales) {
+            measure_probe.scales = k_measure_ptr;
+        }
+        mw = &measure_probe;
+    }
     if (prefill_act != nullptr && prefill_act->kind == QuantActKind::int8 && facts.cc_major >= 8 &&
-        w.format == weights::DenseFormat::int8 && w.layout == weights::DenseLayout::row_major &&
-        w.row_map == nullptr && w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 &&
-        (w.cols % 32) == 0 &&
+        mw->format == weights::DenseFormat::int8 &&
+        mw->layout == weights::DenseLayout::row_major && mw->row_map == nullptr &&
+        mw->scales != nullptr && mw->zeros == nullptr && mw->group_elems == 0 &&
+        (mw->cols % 32) == 0 &&
         (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u)) {
         return LinearPath::w8a8;
     }
-    if (x_aligned16 && kernels::dense::supports_bf16_row1_dot(w)) return LinearPath::bf16_row1;
-    if (allow_mxfp8_lt && kernels::dense::supports_mxfp8_cublaslt_shape(w, step, facts)) {
+    if (x_aligned16 && kernels::dense::supports_bf16_row1_dot(*mw)) return LinearPath::bf16_row1;
+    if (allow_block_scaled_lt && kernels::dense::supports_mxfp8_cublaslt_shape(*mw, step, facts)) {
         return LinearPath::mxfp8_lt;
     }
-    if (kernels::dense::supports_block_gemm_120a(w, step, facts, paths)) {
+    if (can_nvfp4_lt(*mw, step, facts, allow_block_scaled_lt)) return LinearPath::nvfp4_lt;
+    if (kernels::dense::supports_block_gemm_120a(*mw, step, facts, paths)) {
         return LinearPath::block_gemm_120a;
     }
-    if (kernels::dense::supports_mx_mma(w, step, facts, paths)) return LinearPath::mx_mma;
-    if (kernels::dense::supports_fp8_a16(w, step)) return LinearPath::fp8_a16;
-    if (kernels::dense::supports_gemv(w, step)) return LinearPath::gemv;
-    if (can_native_fp8(w, step, facts)) return LinearPath::native_fp8;
-    if (facts.cc_major >= 8 && kernels::dense::supports_native_wide_gemv(w, step)) {
+    if (kernels::dense::supports_mx_mma(*mw, step, facts, paths)) return LinearPath::mx_mma;
+    if (kernels::dense::supports_fp8_a16(*mw, step)) return LinearPath::fp8_a16;
+    if (kernels::dense::supports_gemv(*mw, step)) return LinearPath::gemv;
+    if (can_native_fp8(*mw, step, facts)) return LinearPath::native_fp8;
+    if (facts.cc_major >= 8 && kernels::dense::supports_native_wide_gemv(*mw, step)) {
         return LinearPath::native_wide;
     }
-    if (can_prefill_fp8_dequant(w, step, facts)) return LinearPath::fp8_dequant;
-    if (kernels::dense::supports_q8_tc_gemm(w, step, facts)) return LinearPath::q8_tc;
-    if (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(w)) return LinearPath::w8a8;
-    if (facts.cc_major >= 8 && kernels::dense::supports_small_gemm_q8(w, step)) {
+    if (can_prefill_fp8_dequant(*mw, step, facts)) return LinearPath::fp8_dequant;
+    if (kernels::dense::supports_q8_tc_gemm(*mw, step, facts)) return LinearPath::q8_tc;
+    if (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(*mw)) return LinearPath::w8a8;
+    if (facts.cc_major >= 8 && kernels::dense::supports_small_gemm_q8(*mw, step)) {
         return LinearPath::small_gemm_q8;
     }
     return LinearPath::bf16_dequant;
@@ -646,7 +731,7 @@ QuantActKind preferred_quant_act_kind(const weights::Dense& w, int rows, const g
                                       const gpu::Paths& paths) noexcept {
     if (rows <= kernels::dense::k_max_decode_m || w.data == nullptr) return QuantActKind::none;
     switch (pick_linear_path(w, rows, facts, paths, true, nullptr,
-                             can_native_mxfp8_lt(w, rows, facts))) {
+                             can_block_scaled_lt(w, rows, facts))) {
         case LinearPath::mxfp8_lt:
             return QuantActKind::mxfp8;
         case LinearPath::native_fp8:
@@ -671,7 +756,7 @@ bool supports_fused_quant_act(const weights::Dense& w, int rows, QuantActKind ki
     }
     const QuantAct probe = QuantAct::fused(kind, nullptr, nullptr, rows, w.cols);
     const LinearPath path = pick_linear_path(w, rows, facts, paths, true, &probe,
-                                             can_native_mxfp8_lt(w, rows, facts));
+                                             can_block_scaled_lt(w, rows, facts));
     switch (kind) {
         case QuantActKind::mxfp8:
             return path == LinearPath::mxfp8_lt && rows >= kernels::dense::k_mxfp8_lt_min_m;

@@ -824,26 +824,31 @@ BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense& w, int m, cons
         return BlockGemm120aPath::none;
     }
     if (m <= 0 || !is_block_gemm_120a_format(w.format)) return BlockGemm120aPath::none;
-    if (w.layout != DenseLayout::row_major || w.row_map != nullptr || w.data == nullptr ||
-        w.scales == nullptr) {
+    if (w.layout != DenseLayout::row_major || w.row_map != nullptr ||
+        (w.data != nullptr && w.scales == nullptr)) {
         return BlockGemm120aPath::none;
     }
     if (w.rows <= 0 || w.cols <= 0 || (w.cols % 128) != 0) return BlockGemm120aPath::none;
-    if ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u) return BlockGemm120aPath::none;
+    if (w.data != nullptr && (reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u) {
+        return BlockGemm120aPath::none;
+    }
     const int limit_bytes =
         facts.smem_block_optin_bytes > 0 ? facts.smem_block_optin_bytes : 101376;
     const int need_smem = (w.format == DenseFormat::nvfp4) ? Nvfp4GemmCfg<128>::k_smem_bytes
                                                            : Mxfp8GemmCfg<128>::k_smem_bytes;
     if (need_smem > limit_bytes) return BlockGemm120aPath::none;
     if (w.format == DenseFormat::nvfp4) {
-        if ((reinterpret_cast<std::uintptr_t>(w.scales) & 7u) != 0u) {
+        if (w.nvfp4_act_mode == weights::Nvfp4ActMode::a16_only) {
+            return BlockGemm120aPath::none;
+        }
+        if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 7u) != 0u) {
             return BlockGemm120aPath::none;
         }
         if (nvfp4_prefers_mx_decode(w.rows, m, facts.sms)) return BlockGemm120aPath::none;
         return (m <= 32) ? BlockGemm120aPath::nvfp4_tile32 : BlockGemm120aPath::nvfp4_tile128;
     }
     if (w.format == DenseFormat::mxfp8 || w.format == DenseFormat::mxfp8_block32) {
-        if ((reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) {
+        if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) {
             return BlockGemm120aPath::none;
         }
         if (m <= k_max_decode_m) return BlockGemm120aPath::none;

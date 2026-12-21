@@ -111,6 +111,7 @@ class TagToolParser {
     bool in_json_string() const noexcept {
         return phase_ == Phase::raw && is_raw_json_ && raw_json_str_.is_in_string;
     }
+    bool is_in_param_value() const noexcept { return phase_ == Phase::value; }
 
   private:
     enum class Phase : uint8_t { open, invoke, value, raw };

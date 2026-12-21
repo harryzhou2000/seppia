@@ -37,26 +37,33 @@ void test_prefill_scratch_exactness_gpu(const GpuContext& ctx) {
     CUDA_CHECK(cudaMemsetAsync(y_dev.data(), 0, y_dev.bytes(), ctx.stream.get()));
     CUDA_CHECK(cudaMemsetAsync(logits_dev.data(), 0, logits_dev.bytes(), ctx.stream.get()));
 
-    // BF16 weights + FP8 weights (if GPU supports FP8)
     cuda::DeviceBuffer w_bf16_dev(static_cast<std::size_t>(k_out) * k_in * sizeof(__nv_bfloat16));
     cuda::DeviceBuffer w_fp8_dev(static_cast<std::size_t>(k_out) * k_in);
     cuda::DeviceBuffer s_fp8_dev(static_cast<std::size_t>(k_out) * sizeof(float));
+    cuda::DeviceBuffer w_nvfp4_dev(static_cast<std::size_t>(k_out) * (k_in / 2));
+    cuda::DeviceBuffer s_nvfp4_dev(static_cast<std::size_t>(k_out) * (k_in / 16));
     cuda::DeviceBuffer w_head_dev(static_cast<std::size_t>(k_vocab) * k_in * sizeof(__nv_bfloat16));
     CUDA_CHECK(cudaMemsetAsync(w_bf16_dev.data(), 0, w_bf16_dev.bytes(), ctx.stream.get()));
     CUDA_CHECK(cudaMemsetAsync(w_fp8_dev.data(), 0, w_fp8_dev.bytes(), ctx.stream.get()));
     std::vector<float> ones(k_out, 1.0f);
     CUDA_CHECK(cudaMemcpyAsync(s_fp8_dev.data(), ones.data(), ones.size() * sizeof(float),
                                cudaMemcpyHostToDevice, ctx.stream.get()));
+    CUDA_CHECK(cudaMemsetAsync(w_nvfp4_dev.data(), 0, w_nvfp4_dev.bytes(), ctx.stream.get()));
+    CUDA_CHECK(cudaMemsetAsync(s_nvfp4_dev.data(), 0x38, s_nvfp4_dev.bytes(), ctx.stream.get()));
     CUDA_CHECK(cudaMemsetAsync(w_head_dev.data(), 0, w_head_dev.bytes(), ctx.stream.get()));
     ctx.sync();
 
-    auto run_format = [&](weights::DenseFormat fmt, const void* w_ptr, const void* s_ptr) {
+    auto run_format = [&](weights::DenseFormat fmt, const void* w_ptr, const void* s_ptr,
+                          weights::Nvfp4ActMode nv_mode = weights::Nvfp4ActMode::auto_pick,
+                          float act_scale = 0.0f) {
         nn::Linear lin{};
         lin.w.data = w_ptr;
         lin.w.scales = s_ptr;
         lin.w.rows = k_out;
         lin.w.cols = k_in;
         lin.w.format = fmt;
+        lin.w.nvfp4_act_mode = nv_mode;
+        lin.w.act_scale = act_scale;
         lin.facts = &facts;
         lin.paths = &paths;
         lin.blas_workspace_bytes = std::size_t{4} << 20;
@@ -69,12 +76,12 @@ void test_prefill_scratch_exactness_gpu(const GpuContext& ctx) {
         head.facts = &facts;
         head.paths = &paths;
 
-        auto measure_m = [&](int m) -> std::size_t {
+        auto measure_with = [&](const nn::Linear& target, int m) -> std::size_t {
             nn::Ctx mc = nn::Ctx::measure();
             {
                 auto sc = mc.scope();
-                lin.forward(mc, nn::Tensor<const __nv_bfloat16>{nullptr, m, k_in},
-                            nn::Tensor<__nv_bfloat16>{nullptr, m, k_out});
+                target.forward(mc, nn::Tensor<const __nv_bfloat16>{nullptr, m, k_in},
+                               nn::Tensor<__nv_bfloat16>{nullptr, m, k_out});
             }
             {
                 auto sc = mc.scope();
@@ -84,15 +91,23 @@ void test_prefill_scratch_exactness_gpu(const GpuContext& ctx) {
             return mc.total_bytes();
         };
 
+        nn::Linear null_lin = lin;
+        null_lin.w.data = nullptr;
+        null_lin.w.scales = nullptr;
+
         std::size_t peak = 4096;
         for (int g : nn::prefill_measure_grid(k_cap)) {
-            peak = std::max(peak, measure_m(g));
+            const std::size_t live_m = measure_with(lin, g);
+            const std::size_t null_m = measure_with(null_lin, g);
+            SEPPIA_TEST_EQ(null_m, live_m);
+            peak = std::max(peak, live_m);
         }
 
         cuda::Arena arena(peak);
-        const std::array<int, 10> test_ms = {k_cap, k_cap - 1, k_cap - 15, 511, 255,
-                                             127,   63,        31,         17,  1};
+        const std::array<int, 13> test_ms = {k_cap, k_cap - 1, k_cap - 15, 511, 255, 131, 127,
+                                             65,    64,        63,         16,  15,  1};
         for (int m : test_ms) {
+            SEPPIA_TEST_EQ(measure_with(null_lin, m), measure_with(lin, m));
             nn::Ctx exec = nn::Ctx::over(arena.data(), arena.capacity_bytes(), ctx.stream.get());
             {
                 auto sc = exec.scope();
@@ -119,6 +134,10 @@ void test_prefill_scratch_exactness_gpu(const GpuContext& ctx) {
     if (facts.has_fp8) {
         run_format(weights::DenseFormat::fp8, w_fp8_dev.data(), s_fp8_dev.data());
     }
+    run_format(weights::DenseFormat::nvfp4, w_nvfp4_dev.data(), s_nvfp4_dev.data(),
+               weights::Nvfp4ActMode::auto_pick, 2.0f);
+    run_format(weights::DenseFormat::nvfp4, w_nvfp4_dev.data(), s_nvfp4_dev.data(),
+               weights::Nvfp4ActMode::a16_only, 0.0f);
 }
 
 }  // namespace

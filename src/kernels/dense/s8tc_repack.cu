@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/memory.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/quant_blocks.cuh"
@@ -798,6 +799,37 @@ void repack_to_s8tc(const void* src_raw, weights::DenseFormat fmt, int rows, int
         repack_s8tc_kernel<k_fmt><<<grid, 128, 0, stream>>>(raw, dst_tiles, rows, cols, row_bytes);
     });
     CUDA_CHECK(cudaGetLastError());
+}
+
+void pack_dense_to_q4_0_s8tc_chunked(const weights::Dense& src, void* dst_s8tc, Stream stream,
+                                     int chunk_rows) {
+    SEPPIA_CHECK(src.data != nullptr && dst_s8tc != nullptr,
+                 "dense::pack_dense_to_q4_0_s8tc_chunked: null pointer");
+    SEPPIA_CHECK(src.rows > 0 && src.cols > 0 && (src.cols % 32) == 0,
+                 "dense::pack_dense_to_q4_0_s8tc_chunked: invalid matrix dimensions");
+    SEPPIA_CHECK(chunk_rows >= 16 && (chunk_rows % 16) == 0,
+                 "dense::pack_dense_to_q4_0_s8tc_chunked: chunk_rows must be a positive multiple of 16");
+    SEPPIA_CHECK(s8tc_matrix_bytes(weights::DenseFormat::q4_0, src.rows, src.cols) > 0,
+                 "dense::pack_dense_to_q4_0_s8tc_chunked: unsupported s8tc dimensions");
+
+    const std::size_t scratch_bytes = q4_0_s8tc_chunk_scratch_bytes(src.rows, src.cols, chunk_rows);
+    SEPPIA_CHECK(scratch_bytes > 0,
+                 "dense::pack_dense_to_q4_0_s8tc_chunked: invalid scratch size");
+    cuda::DeviceBuffer scratch(scratch_bytes);
+    auto* dst_base = static_cast<uint8_t*>(dst_s8tc);
+
+    for (int r0 = 0; r0 < src.rows; r0 += chunk_rows) {
+        const int cur = std::min(chunk_rows, src.rows - r0);
+        const auto sliced = weights::slice_rows(src, r0, cur);
+        SEPPIA_CHECK(sliced.has_value(),
+                     "dense::pack_dense_to_q4_0_s8tc_chunked: failed to slice source rows");
+        pack_dense_to_q4_0(*sliced, scratch.data(), stream);
+        const std::size_t dst_off =
+            r0 > 0 ? s8tc_matrix_bytes(weights::DenseFormat::q4_0, r0, src.cols) : std::size_t{0};
+        repack_to_s8tc(scratch.data(), weights::DenseFormat::q4_0, cur, src.cols,
+                       dst_base + dst_off, stream);
+    }
+    cuda::sync_setup(stream);
 }
 
 namespace detail {
