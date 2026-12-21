@@ -78,14 +78,12 @@ void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const E
         SEPPIA_CHECK(delta_gu == nullptr, "moe::up: nongated MoE does not support gate_up delta");
     }
     const ExpertFormat fmt = expert.w13_format;
-    const bool wide_nvfp4 = (fmt == ExpertFormat::nvfp4) &&
-                            (static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
-                             static_cast<std::size_t>(k_nvfp4_max_slots));
-    const bool wide_mxfp4 = (fmt == ExpertFormat::mxfp4) &&
-                            (static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
-                             static_cast<std::size_t>(k_mxfp4_max_slots));
-    const int max_m = wide_nvfp4 ? k_nvfp4_max_decode_m
-                                 : (wide_mxfp4 ? k_mxfp4_max_decode_m : k_max_m);
+    Expert up_ex = expert;
+    up_ex.w2_format = fmt;
+    up_ex.w13_layout = ExpertLayout::row_major;
+    up_ex.w2_layout = ExpertLayout::row_major;
+    const int max_m = std::max(
+        k_max_m, decode_chunk_limit(up_ex, shape, false, false, delta_gu != nullptr, false));
     SEPPIA_CHECK(m >= 1 && m <= max_m, "moe::up: m out of range");
     SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr &&
                      out_bf16 != nullptr,

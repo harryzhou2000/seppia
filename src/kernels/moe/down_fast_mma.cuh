@@ -56,6 +56,12 @@ moe_down_fused_compact_kernel(const uint16_t* __restrict__ act, const int32_t* _
         load_wts_and_compact_warp0<kExperts>(idx, wts, nslots, uexp, umask, swts, &nuniq,
                                              first_lo_slot, hi_for_lo);
     }
+    auto* yslot_flat = &yslot[0][0][0];
+    const int yslot_count = m * k_topk * k_tile;
+    for (int i = static_cast<int>(threadIdx.x); i < yslot_count;
+         i += static_cast<int>(blockDim.x)) {
+        yslot_flat[i] = 0u;
+    }
     __syncthreads();
     const int u_count = nuniq;
 
@@ -160,8 +166,24 @@ moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
     }
     __syncthreads();
     const int u_count = nuniq;
+    const int my_n = 2 * t + (warp & 1);
+    const int my_r = g + ((warp & 2) ? 8 : 0);
 
     if constexpr (k_streamk) {
+        if (u_count == 0) {
+            pdl_wait();
+            pdl_trigger();
+            const int bid = static_cast<int>(blockIdx.x);
+            if (bid < D::k_down_tiles) {
+                if (warp < 4 && my_n < m) sbuf[my_n][my_r] = 0.0f;
+                __syncthreads();
+                if (warp == 0) {
+                    apply_down_epilogue<16, Tree, kH>(bid, m, sbuf, conv_w, conv_state, out,
+                                                      conv_hist, tree_mask);
+                }
+            }
+            return;
+        }
         if (threadIdx.x == 0) {
             const int total_work = D::k_down_tiles * u_count;
             const int grid_n = static_cast<int>(gridDim.x);
@@ -197,8 +219,6 @@ moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
     }
 
     const int n_phases = k_streamk ? sched[0] : 1;
-    const int my_n = 2 * t + (warp & 1);
-    const int my_r = g + ((warp & 2) ? 8 : 0);
     pdl_wait();
 
     for (int ph = 0; ph < n_phases; ++ph) {

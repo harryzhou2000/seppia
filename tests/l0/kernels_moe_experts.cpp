@@ -1,6 +1,7 @@
 #include "l0_quant_helpers.h"
 
 #include "kernels/common/s8tc_moe_layout.h"
+#include "kernels/dense/dense.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "kernels/moe/nvfp4_decode.h"
@@ -3900,6 +3901,259 @@ bool test_wave2a_moe_suite(const GpuContext& ctx, Rng& rng, bool fast) {
     return ok;
 }
 
+bool test_active_rows_dev_and_neg_idx_safety(GpuContext& ctx, Rng& rng) {
+    cudaStream_t stream = ctx.stream.get();
+    const moe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+
+    {
+        struct RouterCase {
+            int hidden;
+            int experts;
+            int top_k;
+            int m;
+            RouterScore score;
+            bool use_bias;
+        };
+        const std::array<RouterCase, 6> cases = {{
+            {2048, 256, 8, 4, RouterScore::softmax, false},
+            {2048, 256, 8, 16, RouterScore::softmax, false},
+            {2048, 256, 8, 24, RouterScore::softmax, false},
+            {512, 64, 4, 2, RouterScore::sigmoid, true},
+            {512, 64, 4, 10, RouterScore::sigmoid, true},
+            {2304, 128, 8, 4, RouterScore::sigmoid, true},
+        }};
+        for (const auto& tc : cases) {
+            const auto h_x = randn_bf16(rng, sz(tc.m, tc.hidden), 0.3);
+            const auto h_w = randn_bf16(rng, sz(tc.experts, tc.hidden), 0.1);
+            const auto h_b = rand_uniform_vec(rng, sz(tc.experts), -0.1, 0.1);
+            DeviceArray<uint16_t> d_x(to_bf16(h_x));
+            DeviceArray<uint16_t> d_w(to_bf16(h_w));
+            DeviceArray<float> d_b(h_b);
+            const auto rwb =
+                kernels::dense::workspace_bytes(ctx.facts, ctx.paths, tc.m, tc.experts);
+            DeviceArray<uint8_t> d_sc(std::max<std::size_t>(rwb.scratch_bytes, 256));
+            DeviceArray<uint32_t> d_cnt(
+                std::max<std::size_t>(rwb.counter_bytes / sizeof(uint32_t), 4));
+            d_cnt.zero(stream);
+            DeviceArray<int32_t> d_idx_full(sz(tc.m, tc.top_k));
+            DeviceArray<float> d_wts_full(sz(tc.m, tc.top_k));
+            DeviceArray<int32_t> d_idx_mask(sz(tc.m, tc.top_k));
+            DeviceArray<float> d_wts_mask(sz(tc.m, tc.top_k));
+            DeviceArray<int32_t> d_active(std::vector<int32_t>{tc.m});
+
+            kernels::dense::Router args{};
+            args.x_bf16 = d_x.get();
+            args.m = tc.m;
+            args.w_bf16 = d_w.get();
+            args.bias = tc.use_bias ? d_b.get() : nullptr;
+            args.idx = d_idx_full.get();
+            args.wts = d_wts_full.get();
+            args.hidden = tc.hidden;
+            args.experts = tc.experts;
+            args.top_k = tc.top_k;
+            args.workspace = {d_sc.get(), d_sc.bytes(), d_cnt.get(), d_cnt.bytes()};
+            args.score = tc.score;
+            kernels::dense::router(args, ctx.facts, ctx.paths, stream);
+            ctx.sync();
+            const auto full_idx = d_idx_full.download();
+            const auto full_wts = d_wts_full.download();
+
+            args.idx = d_idx_mask.get();
+            args.wts = d_wts_mask.get();
+            args.active_rows_dev = d_active.get();
+
+            cuda::Graph g;
+            g.capture(stream, [&] { kernels::dense::router(args, ctx.facts, ctx.paths, stream); });
+            g.instantiate(stream);
+
+            for (int live : {tc.m / 2, 0, tc.m}) {
+                CUDA_CHECK(cudaMemcpyAsync(d_active.get(), &live, sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, stream));
+                g.launch(stream);
+                ctx.sync();
+                const auto got_idx = d_idx_mask.download();
+                const auto got_wts = d_wts_mask.download();
+                for (int r = 0; r < tc.m; ++r) {
+                    for (int k = 0; k < tc.top_k; ++k) {
+                        const std::size_t p = sz(r, tc.top_k) + static_cast<std::size_t>(k);
+                        if (r < live) {
+                            SEPPIA_TEST_EQ(got_idx[p], full_idx[p]);
+                            SEPPIA_TEST_EQ(got_wts[p], full_wts[p]);
+                        } else {
+                            SEPPIA_TEST_EQ(got_idx[p], -1);
+                            SEPPIA_TEST_EQ(got_wts[p], 0.0f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        for (bool specialized : {true, false}) {
+            const int experts = specialized ? 128 : 256;
+            const int top_k = 8;
+            const int tokens = 6;
+            const int live = 3;
+            const moe::Shape sh{512, 256, experts, top_k, false};
+            const auto h_logits = rand_uniform_vec(rng, sz(tokens, experts), -2.0, 2.0);
+            const auto h_bias = rand_uniform_vec(rng, sz(experts), -0.1, 0.1);
+            DeviceArray<float> d_logits(h_logits);
+            DeviceArray<float> d_bias(h_bias);
+            DeviceArray<int32_t> d_idx(sz(tokens, top_k));
+            DeviceArray<float> d_wts(sz(tokens, top_k));
+            DeviceArray<int32_t> d_counts(experts);
+            DeviceArray<int32_t> d_active(std::vector<int32_t>{live});
+            moe::topk(d_logits.get(), specialized ? d_bias.get() : nullptr, tokens, d_idx.get(),
+                      d_wts.get(), d_counts.get(), stream, sh,
+                      specialized ? RouterScore::sigmoid : RouterScore::softmax, 1.0f, nullptr,
+                      nullptr, d_active.get());
+            ctx.sync();
+            const auto idx = d_idx.download();
+            const auto wts = d_wts.download();
+            const auto counts = d_counts.download();
+            int sum_counts = 0;
+            for (int c : counts) sum_counts += c;
+            SEPPIA_TEST_EQ(sum_counts, live * top_k);
+            for (int r = 0; r < tokens; ++r) {
+                for (int k = 0; k < top_k; ++k) {
+                    const std::size_t p = sz(r, top_k) + static_cast<std::size_t>(k);
+                    if (r < live) {
+                        SEPPIA_TEST_CHECK(idx[p] >= 0 && idx[p] < experts);
+                    } else {
+                        SEPPIA_TEST_EQ(idx[p], -1);
+                        SEPPIA_TEST_EQ(wts[p], 0.0f);
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        const moe::Shape sh_fast{2048, 512, 256, 8, false};
+        for (weights::ExpertFormat fmt :
+             {weights::ExpertFormat::bf16, weights::ExpertFormat::fp8,
+              weights::ExpertFormat::fp8_block, weights::ExpertFormat::nvfp4,
+              weights::ExpertFormat::mxfp8, weights::ExpertFormat::q4_k,
+              weights::ExpertFormat::q6_k, weights::ExpertFormat::iq2_xxs,
+              weights::ExpertFormat::mxfp4}) {
+            const ExpertMatrix w13 =
+                make_expert_matrix(rng, 2 * sh_fast.inter, sh_fast.hidden, fmt, 0.02);
+            const ExpertMatrix w2 =
+                make_expert_matrix(rng, sh_fast.hidden, sh_fast.inter, fmt, 0.02);
+            weights::Expert ex = make_expert_desc(w13, w2, weights::GateUpLayout::split);
+            for (int m : {1, 4}) {
+                const auto x = randn_bf16(rng, sz(m, sh_fast.hidden), 0.3);
+                DeviceArray<uint16_t> d_x(to_bf16(x));
+                DeviceArray<uint16_t> d_act(sz(m, sh_fast.top_k, sh_fast.inter));
+                DeviceArray<float> d_out(sz(m, sh_fast.hidden));
+                const auto wb = moe::workspace_bytes(pol, m, 0, sh_fast);
+                std::size_t sc_bytes = std::max<std::size_t>(wb.scratch_bytes, 65536);
+                if (fmt == weights::ExpertFormat::nvfp4) {
+                    sc_bytes = std::max(sc_bytes, moe::nvfp4_bf16tc_scratch_bytes(m, sh_fast));
+                }
+                DeviceArray<uint8_t> d_sc(sc_bytes);
+                DeviceArray<uint32_t> d_cnt(
+                    std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 256));
+                d_cnt.zero(stream);
+                moe::Workspace ws{d_sc.get(), d_sc.bytes(), d_cnt.get(), d_cnt.bytes()};
+                for (bool all_masked : {false, true}) {
+                    if (all_masked && m != 4) continue;
+                    std::vector<int32_t> idx(sz(m, sh_fast.top_k), -1);
+                    std::vector<float> wts(sz(m, sh_fast.top_k), 0.0f);
+                    if (!all_masked) {
+                        for (int k = 0; k < sh_fast.top_k; k += 2) {
+                            idx[static_cast<std::size_t>(k)] = k % k_e_alloc;
+                            wts[static_cast<std::size_t>(k)] = 0.25f;
+                        }
+                    }
+                    DeviceArray<int32_t> d_idx(idx);
+                    DeviceArray<float> d_wts(wts);
+                    d_out.poison_nan(stream);
+                    moe::up(d_x.get(), m, d_idx.get(), ex, d_act.get(), pol, stream, sh_fast,
+                            nullptr, &ws);
+                    moe::down(d_act.get(), m, d_idx.get(), d_wts.get(), ex, nullptr, nullptr,
+                              d_out.get(), nullptr, ws, pol, stream, sh_fast);
+                    ctx.sync();
+                    const auto out = d_out.download();
+                    const int zero_row_begin = all_masked ? 0 : 1;
+                    for (int r = zero_row_begin; r < m; ++r) {
+                        for (int h = 0; h < sh_fast.hidden; ++h) {
+                            SEPPIA_TEST_EQ(
+                                out[sz(r, sh_fast.hidden) + static_cast<std::size_t>(h)], 0.0f);
+                        }
+                    }
+                }
+            }
+        }
+
+        {
+            constexpr int k_cache_exp = 32;
+            constexpr int k_cache_slots = 16;
+            DeviceArray<uint8_t> d_table(moe::cache::bytes(k_cache_exp, k_cache_slots));
+            moe::cache::Table tab = moe::cache::bind(d_table.get(), k_cache_exp, k_cache_slots);
+            moe::cache::seed(tab, stream);
+            for (bool force_miss : {false, true}) {
+                std::vector<int32_t> idx(16, -1);
+                idx[0] = 0;
+                idx[2] = 1;
+                idx[4] = force_miss ? 20 : 2;
+                idx[6] = 3;
+                DeviceArray<int32_t> d_idx(idx);
+                DeviceArray<int32_t> d_slot(idx.size());
+                moe::cache::remap(tab, d_idx.get(), static_cast<int>(idx.size()), d_slot.get(),
+                                  stream);
+                ctx.sync();
+                const auto slots = d_slot.download();
+                for (std::size_t i = 0; i < idx.size(); ++i) {
+                    if (idx[i] < 0) {
+                        SEPPIA_TEST_EQ(slots[i], -1);
+                    } else {
+                        SEPPIA_TEST_CHECK(slots[i] >= 0 && slots[i] < k_cache_slots);
+                    }
+                }
+            }
+        }
+
+        for (int experts : {128, 256, 1088}) {
+            for (int top_k : {4, 8}) {
+                const int tokens = (experts == 256 && top_k == 8) ? 600 : 16;
+                const moe::Shape rsh{512, 256, experts, top_k, false};
+                std::vector<int32_t> idx(sz(tokens, top_k), -1);
+                int valid_pairs = 0;
+                for (int t = 0; t < tokens / 2; ++t) {
+                    for (int k = 0; k < top_k; ++k) {
+                        idx[sz(t, top_k) + static_cast<std::size_t>(k)] = (t + k) % experts;
+                        ++valid_pairs;
+                    }
+                }
+                DeviceArray<int32_t> d_idx(idx);
+                const std::size_t rbytes = moe::route_scratch_bytes(tokens, rsh);
+                DeviceArray<uint8_t> d_rws(rbytes);
+                const moe::Workspace rws{d_rws.get(), d_rws.bytes(), nullptr, 0};
+                const moe::RouteWork rw = moe::bind_route_work(rws, tokens, rsh);
+                moe::route(d_idx.get(), tokens, rw, stream);
+                ctx.sync();
+                int32_t h_tiles_n = 0;
+                CUDA_CHECK(cudaMemcpy(&h_tiles_n, rw.tiles_n, sizeof(int32_t),
+                                      cudaMemcpyDeviceToHost));
+                SEPPIA_TEST_CHECK(h_tiles_n > 0);
+                std::vector<moe::TileDesc> h_tiles(static_cast<std::size_t>(h_tiles_n));
+                CUDA_CHECK(cudaMemcpy(h_tiles.data(), rw.tiles,
+                                      static_cast<std::size_t>(h_tiles_n) * sizeof(moe::TileDesc),
+                                      cudaMemcpyDeviceToHost));
+                int routed_pairs = 0;
+                for (const auto& td : h_tiles) {
+                    SEPPIA_TEST_CHECK(td.expert >= 0 && td.expert < experts);
+                    routed_pairs += td.pairs;
+                }
+                SEPPIA_TEST_EQ(routed_pairs, valid_pairs);
+            }
+        }
+    }
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     const bool fast = (argc > 1 && std::strcmp(argv[1], "--fast") == 0);
@@ -3913,6 +4167,7 @@ int main(int argc, char** argv) {
         if (fast) {
             Rng w2a_rng(202612182ULL);
             SEPPIA_TEST_CHECK(test_wave2a_moe_suite(ctx, w2a_rng, true));
+            SEPPIA_TEST_CHECK(test_active_rows_dev_and_neg_idx_safety(ctx, w2a_rng));
             return;
         }
         auto run_nvfp4_suite = [&]() {
@@ -4070,6 +4325,7 @@ int main(int argc, char** argv) {
             for (G layout : {G::split, G::interleaved}) {
                 run_arb({1024, 512, 16, 2, false}, layout, {F::q2_k, F::q3_k}, false, 0.003);
             }
+            ok &= test_active_rows_dev_and_neg_idx_safety(ctx, arb_rng);
         }
         SEPPIA_TEST_CHECK(ok);
     });

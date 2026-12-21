@@ -1,3 +1,4 @@
+#include "core/math.h"
 #include "seppia/gpu.h"
 
 #include <algorithm>
@@ -25,7 +26,7 @@ constexpr bool supports_l2_persist(const Facts& facts) noexcept {
            facts.persisting_l2_max_bytes >= k_min_l2_persist_max_bytes;
 }
 constexpr int moe_down_tiles(const ModelConfig& model) noexcept {
-    return model.hidden / 16;
+    return model.hidden > 0 ? math::ceil_div(model.hidden, 16) : 0;
 }
 
 constexpr std::size_t slide_bias_1024_bytes(const ModelConfig& model) noexcept {

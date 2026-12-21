@@ -235,7 +235,7 @@ moe_up_q8_m1_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
 
     pdl_wait();
     const int e = pdl_load_dep_i32(idx + slot);
-    const std::size_t ebase = static_cast<std::size_t>(e) * (2 * kI);
+    const std::size_t ebase = (e >= 0) ? (static_cast<std::size_t>(e) * (2 * kI)) : 0u;
     auto gate_row = [&](int col) -> std::size_t {
         return k_split ? (ebase + col) : (ebase + 2 * col);
     };
@@ -245,6 +245,16 @@ moe_up_q8_m1_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
 
     quantize_q8_1_coop<256, 1, kH, k_need_sum>(x, 1, q_qs, q_d, q_sum);
     __syncthreads();
+
+    if (e < 0) {
+        if (lane == 0) {
+            for (int task = task0; task < k_total_tasks; task += stride) {
+                out[static_cast<std::size_t>(slot) * kI + (task >> 3)] = 0;
+            }
+        }
+        pdl_trigger();
+        return;
+    }
 
     auto warp_sum = [](float v) {
 #pragma unroll

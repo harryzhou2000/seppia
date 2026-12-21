@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/checkpoint.h"
+#include "kernels/common/format_predicates.h"
 #include "seppia/weights.h"
 
 #include <cstddef>
@@ -12,9 +13,7 @@ constexpr bool is_supported_exl3_bits(int bits) noexcept {
     return bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8;
 }
 
-constexpr bool is_supported_exl3_moe_bits(int bits) noexcept {
-    return bits == 2 || bits == 3 || bits == 4;
-}
+using kernels::moe::is_supported_exl3_moe_bits;
 
 constexpr std::size_t exl3_trellis_bytes(int rows, int cols, int bits) noexcept {
     if (rows <= 0 || cols <= 0 || (rows % 128) != 0 || (cols % 128) != 0 ||

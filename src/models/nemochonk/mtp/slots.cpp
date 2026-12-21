@@ -23,6 +23,8 @@ void MtpDrafter::reset(Stream stream) {
     shortlist_obs_ = 0;
     shortlist_win_pos_ = 0;
     shortlist_escalated_128k_ = false;
+    last_step_prob_count_ = 0;
+    last_draft_step_ms_ = 0.0;
     if (kv_arena_.data() != nullptr && kv_total_bytes_ > 0) {
         CUDA_CHECK(cudaMemsetAsync(kv_arena_.data(), 0, kv_total_bytes_, stream));
     }

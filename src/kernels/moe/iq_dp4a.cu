@@ -110,6 +110,10 @@ moe_up_iq_dp4a_kernel(const int32_t* __restrict__ q8_qs, const float2* __restric
     const int slot = static_cast<int>(blockIdx.y);
     const int tok = slot / top_k;
     const int e = idx[slot];
+    if (e < 0) {
+        if (lane == 0) out[static_cast<std::size_t>(slot) * inter + col] = 0;
+        return;
+    }
     const int nblocks = hidden >> 5;
     const int nchunks = hidden >> 8;
     constexpr std::size_t blk_bytes = expert_row_bytes(Fmt, 256);
@@ -168,6 +172,7 @@ moe_down_iq_dp4a_kernel(const int32_t* __restrict__ q8_qs, const float2* __restr
         for (int k = 0; k < top_k; ++k) {
             const int slot = mi * top_k + k;
             const int e = idx[slot];
+            if (e < 0) continue;
             const float wk = wts[slot];
             const uint8_t* w_row =
                 w + (static_cast<std::size_t>(e) * hidden + static_cast<std::size_t>(ch)) * rb;

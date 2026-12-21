@@ -55,6 +55,7 @@ namespace seppia::models::qwen4 {
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
 inline constexpr int k_max_checkpoint_slots = 32;
+inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
 inline constexpr int k_max_prefill_chunk_tokens = 16384;
 inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr int k_max_step_rows = 64;
@@ -150,6 +151,7 @@ struct StepInDev {
     const kernels::TreeSpec* dev_draft_slot_trees = nullptr;
     int32_t dev_draft_stride = 0;
     int8_t draft_src_idx[k_max_active_slots]{};
+    int64_t slot_rope_deltas[k_max_active_slots]{};
 };
 static_assert(std::is_trivially_copyable_v<StepInDev>);
 static_assert(!std::is_polymorphic_v<StepInDev>);
@@ -235,6 +237,7 @@ struct BatchStepSlots {
     const kernels::SlotInput* slots_dev = nullptr;
     int bucket_slots = 0;
     const kernels::TreeSpec* slot_trees_dev = nullptr;
+    const int64_t* slot_rope_deltas_dev = nullptr;
 };
 
 struct HcPrefillCache {
@@ -631,7 +634,7 @@ struct State {
     model::PrunedHead pruned_unembed;
 
     int cur_pos = 0;
-    int64_t rope_pos_delta = 0;
+    std::array<int64_t, k_max_total_slots> rope_pos_delta{};
     std::array<int32_t, k_max_step_rows> last_set_tokens{};
     int32_t solo_linear_token = 0;
     int32_t solo_linear_accepted = 0;

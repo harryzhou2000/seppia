@@ -46,58 +46,66 @@ moe_down_m1_fp8_block_kernel(const uint16_t* __restrict__ act, const int32_t* __
     const uint64_t wpol = l2::policy<E>();
 
     const int e = pdl_load_dep_i32(idx + warp);
-    const std::size_t row0 =
-        static_cast<std::size_t>(e) * kH + static_cast<std::size_t>(tile) * kRows;
-    const uint16_t* xrow = act + static_cast<std::size_t>(warp) * kI;
-
-    float acc[kRows];
+    if (e < 0) {
+        pdl_wait();
+        if (lane == 0) {
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) acc[r] = 0.0f;
+            for (int r = 0; r < kRows; ++r) ybuf[warp][r] = 0.0f;
+        }
+    } else {
+        const std::size_t row0 =
+            static_cast<std::size_t>(e) * kH + static_cast<std::size_t>(tile) * kRows;
+        const uint16_t* xrow = act + static_cast<std::size_t>(warp) * kI;
 
-    uint4 nxt[kRows];
+        float acc[kRows];
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-        nxt[r] = l2::ld_stream_256b<E>(w + (row0 + r) * k_cb + static_cast<std::size_t>(lane) * 16,
-                                       wpol);
-    }
-    pdl_wait();
+        for (int r = 0; r < kRows; ++r) acc[r] = 0.0f;
 
-    auto accum_step = [&](const uint4 (&cur)[kRows], int s) {
-        const int xoff = s * 512 + lane * 16;
-        const uint4 x0 = pdl_ldg_dep_u4(xrow + xoff);
-        const uint4 x1 = pdl_ldg_dep_u4(xrow + xoff + 8);
-        const int sb = s * 4 + (lane >> 3);
+        uint4 nxt[kRows];
 #pragma unroll
         for (int r = 0; r < kRows; ++r) {
-            const auto* sr =
-                reinterpret_cast<const float*>(FastLayout<2>::scale_row_ptr(ws, row0 + r, kI));
-            acc[r] = fmaf(dot_fp8_u4_bf16(cur[r], x0, x1), ld_ro_weight_f32(sr + sb), acc[r]);
+            nxt[r] = l2::ld_stream_256b<E>(
+                w + (row0 + r) * k_cb + static_cast<std::size_t>(lane) * 16, wpol);
         }
-    };
+        pdl_wait();
 
-    if constexpr (k_steps == 1) {
-        accum_step(nxt, 0);
-    } else {
-#pragma unroll 1
-        for (int s = 0; s < k_steps; ++s) {
-            uint4 cur[kRows];
+        auto accum_step = [&](const uint4 (&cur)[kRows], int s) {
+            const int xoff = s * 512 + lane * 16;
+            const uint4 x0 = pdl_ldg_dep_u4(xrow + xoff);
+            const uint4 x1 = pdl_ldg_dep_u4(xrow + xoff + 8);
+            const int sb = s * 4 + (lane >> 3);
 #pragma unroll
-            for (int r = 0; r < kRows; ++r) cur[r] = nxt[r];
-            if (s + 1 < k_steps) {
-                const std::size_t noff = static_cast<std::size_t>(s + 1) * 512 + lane * 16;
-#pragma unroll
-                for (int r = 0; r < kRows; ++r) {
-                    nxt[r] = l2::ld_stream_256b<E>(w + (row0 + r) * k_cb + noff, wpol);
-                }
+            for (int r = 0; r < kRows; ++r) {
+                const auto* sr =
+                    reinterpret_cast<const float*>(FastLayout<2>::scale_row_ptr(ws, row0 + r, kI));
+                acc[r] = fmaf(dot_fp8_u4_bf16(cur[r], x0, x1), ld_ro_weight_f32(sr + sb), acc[r]);
             }
-            accum_step(cur, s);
+        };
+
+        if constexpr (k_steps == 1) {
+            accum_step(nxt, 0);
+        } else {
+#pragma unroll 1
+            for (int s = 0; s < k_steps; ++s) {
+                uint4 cur[kRows];
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) cur[r] = nxt[r];
+                if (s + 1 < k_steps) {
+                    const std::size_t noff = static_cast<std::size_t>(s + 1) * 512 + lane * 16;
+#pragma unroll
+                    for (int r = 0; r < kRows; ++r) {
+                        nxt[r] = l2::ld_stream_256b<E>(w + (row0 + r) * k_cb + noff, wpol);
+                    }
+                }
+                accum_step(cur, s);
+            }
         }
-    }
 
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-        const float v = warp_reduce_sum(acc[r]);
-        if (lane == 0) ybuf[warp][r] = round_bf16(v);
+        for (int r = 0; r < kRows; ++r) {
+            const float v = warp_reduce_sum(acc[r]);
+            if (lane == 0) ybuf[warp][r] = round_bf16(v);
+        }
     }
     finish_down_m1_ybuf<kRows, kRows + 1, kH>(tile, ybuf, wts, conv_w, conv_state, out, conv_hist);
 }
@@ -284,40 +292,45 @@ moe_down_m1_warp_kernel(const uint16_t* __restrict__ act, const int32_t* __restr
     const uint64_t wpol = l2::policy<E>();
 
     const int e = pdl_load_dep_i32(idx + warp);
-    const std::size_t row =
-        static_cast<std::size_t>(e) * k_r + static_cast<std::size_t>(tile) * kRows + g;
-    const uint8_t* wrow = w + row * k_cb;
-    const uint8_t* srow = FastLayout<k_fmt>::scale_row_ptr(ws, row, k_k);
-    const uint16_t* xrow = act + static_cast<std::size_t>(warp) * k_k;
-
-    FastChunk<k_fmt> nxt = load_fast_chunk<k_fmt, E>(wrow, srow, t, wpol);
-    pdl_wait();
-
-    float acc = 0.0f;
-    auto accum_chunk = [&](const FastChunk<k_fmt>& cur, int c) {
-        uint32_t xv[16];
-        load_x_chunk(xrow + 32 * c, xv);
-        acc += dot_fp8_chunk<k_fmt>(cur, xv);
-    };
-    if constexpr (k_steps == 1) {
-        accum_chunk(nxt, t);
+    if (e < 0) {
+        pdl_wait();
+        if (t == 0) ybuf[warp][g] = 0.0f;
     } else {
+        const std::size_t row =
+            static_cast<std::size_t>(e) * k_r + static_cast<std::size_t>(tile) * kRows + g;
+        const uint8_t* wrow = w + row * k_cb;
+        const uint8_t* srow = FastLayout<k_fmt>::scale_row_ptr(ws, row, k_k);
+        const uint16_t* xrow = act + static_cast<std::size_t>(warp) * k_k;
+
+        FastChunk<k_fmt> nxt = load_fast_chunk<k_fmt, E>(wrow, srow, t, wpol);
+        pdl_wait();
+
+        float acc = 0.0f;
+        auto accum_chunk = [&](const FastChunk<k_fmt>& cur, int c) {
+            uint32_t xv[16];
+            load_x_chunk(xrow + 32 * c, xv);
+            acc += dot_fp8_chunk<k_fmt>(cur, xv);
+        };
+        if constexpr (k_steps == 1) {
+            accum_chunk(nxt, t);
+        } else {
 #pragma unroll 1
-        for (int step = 0; step < k_steps; ++step) {
-            const FastChunk<k_fmt> cur = nxt;
-            const int c = k_lpr * step + t;
-            if (step + 1 < k_steps) {
-                nxt = load_fast_chunk<k_fmt, E>(wrow, srow, c + k_lpr, wpol);
+            for (int step = 0; step < k_steps; ++step) {
+                const FastChunk<k_fmt> cur = nxt;
+                const int c = k_lpr * step + t;
+                if (step + 1 < k_steps) {
+                    nxt = load_fast_chunk<k_fmt, E>(wrow, srow, c + k_lpr, wpol);
+                }
+                accum_chunk(cur, c);
             }
-            accum_chunk(cur, c);
         }
-    }
 
 #pragma unroll
-    for (int off = k_lpr / 2; off > 0; off >>= 1) {
-        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+        for (int off = k_lpr / 2; off > 0; off >>= 1) {
+            acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+        }
+        if (t == 0) ybuf[warp][g] = round_bf16(acc);
     }
-    if (t == 0) ybuf[warp][g] = round_bf16(acc);
     finish_down_m1_ybuf<kRows, kRows + 1, kH>(tile, ybuf, wts, conv_w, conv_state, out, conv_hist);
 }
 
@@ -344,46 +357,55 @@ moe_down_m1_stream2_mxfp8_kernel(const uint16_t* __restrict__ act, const int32_t
     const uint64_t wpol = l2::policy<E>();
 
     const int e = __ldg(idx + exp_slot);
-    const std::size_t row_base =
-        static_cast<std::size_t>(e) * k_r + static_cast<std::size_t>(tile) * k_rows;
-    const uint8_t* wbase = w + row_base * k_cb;
-    const uint16_t* xrow = act + static_cast<std::size_t>(exp_slot) * k_k;
-    auto* sc_u32 = reinterpret_cast<uint32_t*>(sc_sh[exp_slot]);
-    load_stream_u32_16<(k_rows * k_sb) / 4, E>(sc_u32, ws + row_base * k_sb, hl, wpol);
-
-    uint4 ring[3];
-#pragma unroll
-    for (int s = 0; s < 3; ++s) {
-        ring[s] = l2::ld_stream_256b<E>(wbase + 16 * (16 * s + hl), wpol);
-    }
-    __syncwarp();
-    pdl_wait();
-
-    float a0 = 0.0f;
-    float a1 = 0.0f;
-#pragma unroll 1
-    for (int base = 0; base < 9; base += 3) {
-#pragma unroll
-        for (int b = 0; b < 3; ++b) {
-            const int s = base + b;
-            const uint4 q = ring[b];
-            if (s + 3 < 9) {
-                ring[b] = l2::ld_stream_256b<E>(wbase + 16 * (16 * (s + 3) + hl), wpol);
-            }
-            const int iu = 16 * s + hl;
-            const bool is_r1 = (s > 4) || (s == 4 && hl >= 8);
-            const int u_in_row = is_r1 ? (iu - k_u4_row) : iu;
-            const float d =
-                dot_mxfp8_u4_bf16(q, sc_sh[exp_slot][iu >> 1], xrow + 16 * u_in_row);
-            if (!is_r1) a0 += d;
-            else a1 += d;
+    if (e < 0) {
+        pdl_wait();
+        if (hl == 0) {
+            ybuf[exp_slot][0] = 0.0f;
+            ybuf[exp_slot][1] = 0.0f;
         }
-    }
-    a0 = half_warp_reduce_sum(a0);
-    a1 = half_warp_reduce_sum(a1);
-    if (hl == 0) {
-        ybuf[exp_slot][0] = round_bf16(a0);
-        ybuf[exp_slot][1] = round_bf16(a1);
+    } else {
+        const std::size_t row_base =
+            static_cast<std::size_t>(e) * k_r + static_cast<std::size_t>(tile) * k_rows;
+        const uint8_t* wbase = w + row_base * k_cb;
+        const uint16_t* xrow = act + static_cast<std::size_t>(exp_slot) * k_k;
+        const uint32_t hmask = lane_group_mask<16>();
+        auto* sc_u32 = reinterpret_cast<uint32_t*>(sc_sh[exp_slot]);
+        load_stream_u32_16<(k_rows * k_sb) / 4, E>(sc_u32, ws + row_base * k_sb, hl, wpol);
+
+        uint4 ring[3];
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            ring[s] = l2::ld_stream_256b<E>(wbase + 16 * (16 * s + hl), wpol);
+        }
+        __syncwarp(hmask);
+        pdl_wait();
+
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+#pragma unroll 1
+        for (int base = 0; base < 9; base += 3) {
+#pragma unroll
+            for (int b = 0; b < 3; ++b) {
+                const int s = base + b;
+                const uint4 q = ring[b];
+                if (s + 3 < 9) {
+                    ring[b] = l2::ld_stream_256b<E>(wbase + 16 * (16 * (s + 3) + hl), wpol);
+                }
+                const int iu = 16 * s + hl;
+                const bool is_r1 = (s > 4) || (s == 4 && hl >= 8);
+                const int u_in_row = is_r1 ? (iu - k_u4_row) : iu;
+                const float d =
+                    dot_mxfp8_u4_bf16(q, sc_sh[exp_slot][iu >> 1], xrow + 16 * u_in_row);
+                if (!is_r1) a0 += d;
+                else a1 += d;
+            }
+        }
+        a0 = half_warp_reduce_sum(a0);
+        a1 = half_warp_reduce_sum(a1);
+        if (hl == 0) {
+            ybuf[exp_slot][0] = round_bf16(a0);
+            ybuf[exp_slot][1] = round_bf16(a1);
+        }
     }
     finish_down_m1_ybuf<k_rows>(tile, ybuf, wts, conv_w, conv_state, out, conv_hist);
 }

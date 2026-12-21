@@ -286,12 +286,14 @@ __device__ __forceinline__ void for_each_unique_slot(const int32_t* __restrict__
     if constexpr (!k_loop) {
         const int slot = blockIdx.y;
         const int e = pdl_load_dep_i32(idx + slot);
+        if (e < 0) return;
         const uint64_t mask = slot_mask(e, lo, hi);
         if (__ffsll(static_cast<long long>(mask)) - 1 == slot) fn(slot, e, mask);
     } else {
 #pragma unroll 1
         for (int slot = blockIdx.y; slot < nslots; slot += gridDim.y) {
             const int e = __shfl_sync(0xFFFFFFFFu, slot < 32 ? lo : hi, slot & 31);
+            if (e < 0) continue;
             const uint64_t mask = slot_mask(e, lo, hi);
             if (__ffsll(static_cast<long long>(mask)) - 1 == slot) fn(slot, e, mask);
         }

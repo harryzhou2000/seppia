@@ -646,12 +646,12 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     const auto router_ws = kernels::dense::workspace_bytes(
         cfg_.facts, cfg_.profile.precision.paths, kernels::dense::k_max_batch_decode_m,
         mshape.experts);
+    const int moe_ws_rows = std::max(state_->batch_logits_rows, k_max_step_rows);
     kernels::moe::WorkspaceBytes moe_ws = kernels::moe::workspace_bytes(
-        nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths),
-        std::max(state_->batch_logits_rows, kernels::moe::k_s8tc_max_decode_m), 0, mshape);
-    moe_ws.scratch_bytes = std::max(
-        moe_ws.scratch_bytes,
-        kernels::moe::nvfp4_bf16tc_scratch_bytes(kernels::moe::k_nvfp4_max_decode_m, mshape));
+        nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths), moe_ws_rows, 0, mshape);
+    moe_ws.scratch_bytes =
+        std::max(moe_ws.scratch_bytes,
+                 kernels::moe::nvfp4_bf16tc_scratch_bytes(moe_ws_rows, mshape));
     Bump fb = Bump::measure();
     const std::size_t off_in = model::bump_offset(fb, sizeof(StepInDev), k_align);
     const std::size_t off_out = model::bump_offset(fb, sizeof(StepOutDev), k_align);

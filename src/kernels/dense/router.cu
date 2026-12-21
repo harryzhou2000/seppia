@@ -252,9 +252,20 @@ __device__ __forceinline__ void warp_softmax_top8_256_cg(const float* __restrict
 
 __global__ void __launch_bounds__(32, 8)
 router_softmax_top8_256_kernel(const float* __restrict__ ws_logits, int32_t* __restrict__ idx,
-                               float* __restrict__ wts, uint32_t zero_opaque) {
+                               float* __restrict__ wts,
+                               const int32_t* __restrict__ active_rows_dev,
+                               uint32_t zero_opaque) {
     const int tok = static_cast<int>(blockIdx.x);
     pdl_wait_fenced(zero_opaque);
+    if (active_rows_dev != nullptr && tok >= pdl_load_gpu_relaxed_i32(active_rows_dev)) {
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        if (lane < 8) {
+            idx[static_cast<std::size_t>(tok) * 8 + lane] = -1;
+            wts[static_cast<std::size_t>(tok) * 8 + lane] = 0.0f;
+        }
+        pdl_launch_dependents();
+        return;
+    }
     warp_softmax_top8_256_cg(ws_logits + static_cast<std::size_t>(tok) * 256,
                              idx + static_cast<std::size_t>(tok) * 8,
                              wts + static_cast<std::size_t>(tok) * 8);
@@ -269,7 +280,8 @@ router_softmax_256_mma_fused_kernel(const __nv_bfloat16* __restrict__ x,
                                     __nv_bfloat16* __restrict__ extra_out,
                                     float* __restrict__ ws_logits, uint32_t* __restrict__ cnt_rt,
                                     int32_t* __restrict__ idx, float* __restrict__ wts,
-                                    int active_m, uint32_t zero_opaque) {
+                                    const int32_t* __restrict__ active_rows_dev, int active_m,
+                                    uint32_t zero_opaque) {
     static_assert(MBlocks == 1 || MBlocks == 2);
     static_assert(RowsPerCta == 2 || RowsPerCta == 4);
     static_assert(!FusedTopk || MBlocks == 1);
@@ -411,9 +423,18 @@ router_softmax_256_mma_fused_kernel(const __nv_bfloat16* __restrict__ x,
 
     pdl_launch_dependents();
     if (warp < active_m) {
-        warp_softmax_top8_256_cg(ws_logits + static_cast<std::size_t>(warp) * 256,
-                                 idx + static_cast<std::size_t>(warp) * 8,
-                                 wts + static_cast<std::size_t>(warp) * 8);
+        const int live_rows =
+            active_rows_dev != nullptr ? pdl_load_gpu_relaxed_i32(active_rows_dev) : active_m;
+        if (warp >= live_rows) {
+            if (lane < 8) {
+                idx[static_cast<std::size_t>(warp) * 8 + lane] = -1;
+                wts[static_cast<std::size_t>(warp) * 8 + lane] = 0.0f;
+            }
+        } else {
+            warp_softmax_top8_256_cg(ws_logits + static_cast<std::size_t>(warp) * 256,
+                                     idx + static_cast<std::size_t>(warp) * 8,
+                                     wts + static_cast<std::size_t>(warp) * 8);
+        }
     }
 }
 
@@ -502,17 +523,18 @@ template <int MBlocks, l2::Evict Evict>
 void launch_router_softmax_256_mma(const __nv_bfloat16* xp, const __nv_bfloat16* wp,
                                    const __nv_bfloat16* ex_w, __nv_bfloat16* ex_o, float* ws_logits,
                                    uint32_t* cnt_rt, std::size_t cnt_bytes, int32_t* idx,
-                                   float* wts, int active_m, int sms, bool use_pdl, Stream stream) {
+                                   float* wts, const int32_t* active_rows_dev, int active_m,
+                                   int sms, bool use_pdl, Stream stream) {
     if constexpr (MBlocks == 1) {
         if (active_m <= k_max_decode_m) {
             if (sms > 128 && cnt_bytes >= 2u * sizeof(uint32_t)) {
                 launch_dense(router_softmax_256_mma_fused_kernel<1, 2, true, Evict>, dim3(128u),
                              256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits,
-                             cnt_rt + 1, idx, wts, active_m, 0u);
+                             cnt_rt + 1, idx, wts, active_rows_dev, active_m, 0u);
             } else {
                 launch_dense(router_softmax_256_mma_fused_kernel<1, 4, true, Evict>, dim3(64u), 256,
                              0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits, cnt_rt,
-                             idx, wts, active_m, 0u);
+                             idx, wts, active_rows_dev, active_m, 0u);
             }
             return;
         }
@@ -520,14 +542,14 @@ void launch_router_softmax_256_mma(const __nv_bfloat16* xp, const __nv_bfloat16*
     if (sms > 128) {
         launch_dense(router_softmax_256_mma_fused_kernel<MBlocks, 2, false, Evict>, dim3(128u), 256,
                      0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits, nullptr, nullptr,
-                     nullptr, active_m, 0u);
+                     nullptr, nullptr, active_m, 0u);
     } else {
         launch_dense(router_softmax_256_mma_fused_kernel<MBlocks, 4, false, Evict>, dim3(64u), 256,
                      0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits, nullptr, nullptr,
-                     nullptr, active_m, 0u);
+                     nullptr, nullptr, active_m, 0u);
     }
     launch_dense(router_softmax_top8_256_kernel, dim3(static_cast<unsigned>(active_m)), 32, 0, 1,
-                 false, use_pdl, stream, ws_logits, idx, wts, 0u);
+                 false, use_pdl, stream, ws_logits, idx, wts, active_rows_dev, 0u);
 }
 
 template <int k_m, RouterScore Score, l2::Evict Evict>
@@ -540,7 +562,8 @@ router_fused_atomic_topk_kernel(const __nv_bfloat16* __restrict__ x,
                                 int experts, int top_k, float routed_scaling_factor,
                                 float* __restrict__ ws_logits, uint32_t* __restrict__ cnt_rt,
                                 int32_t* __restrict__ idx, float* __restrict__ wts,
-                                bool cache_x, uint32_t zero_opaque) {
+                                const int32_t* __restrict__ active_rows_dev, bool cache_x,
+                                uint32_t zero_opaque) {
     static_assert(k_m == 1 || k_m == 2);
     extern __shared__ __align__(16) uint4 xs[];
     __shared__ uint32_t s_last;
@@ -610,14 +633,24 @@ router_fused_atomic_topk_kernel(const __nv_bfloat16* __restrict__ x,
         return;
     }
 
+    const int live_rows =
+        active_rows_dev != nullptr ? pdl_load_gpu_relaxed_i32(active_rows_dev) : k_m;
     for (int mi = 0; mi < k_m; ++mi) {
-        const float* active_bias =
-            (alt_bias_mask != nullptr && alt_bias_mask[mi] != 0u) ? bias_alt : bias;
-        common::block_topk_256<Score, false, true>(
-            ws_logits + static_cast<std::size_t>(mi) * experts,
-            Score == RouterScore::softmax ? nullptr : active_bias, experts, top_k,
-            idx + static_cast<std::size_t>(mi) * top_k, wts + static_cast<std::size_t>(mi) * top_k,
-            nullptr, routed_scaling_factor);
+        if (mi >= live_rows) {
+            const std::size_t base = static_cast<std::size_t>(mi) * top_k;
+            for (int k = tid; k < top_k; k += 256) {
+                idx[base + k] = -1;
+                wts[base + k] = 0.0f;
+            }
+        } else {
+            const float* active_bias =
+                (alt_bias_mask != nullptr && alt_bias_mask[mi] != 0u) ? bias_alt : bias;
+            common::block_topk_256<Score, false, true>(
+                ws_logits + static_cast<std::size_t>(mi) * experts,
+                Score == RouterScore::softmax ? nullptr : active_bias, experts, top_k,
+                idx + static_cast<std::size_t>(mi) * top_k,
+                wts + static_cast<std::size_t>(mi) * top_k, nullptr, routed_scaling_factor);
+        }
         __syncthreads();
     }
     if (tid == 0) {
@@ -649,12 +682,14 @@ void launch_router_fused_atomic_score(const Router& args, float* ws_logits, bool
             launch_dense(router_fused_atomic_topk_kernel<1, Score, k_ev>, grid, 256, smem, 1,
                          false, use_pdl, stream, xp, wp, b0, b1, bm, hidden_u4, args.experts,
                          args.top_k, args.routed_scaling_factor, ws_logits,
-                         args.workspace.counters, args.idx, args.wts, cache_x, 0u);
+                         args.workspace.counters, args.idx, args.wts, args.active_rows_dev,
+                         cache_x, 0u);
         } else {
             launch_dense(router_fused_atomic_topk_kernel<2, Score, k_ev>, grid, 256, smem, 1,
                          false, use_pdl, stream, xp, wp, b0, b1, bm, hidden_u4, args.experts,
                          args.top_k, args.routed_scaling_factor, ws_logits,
-                         args.workspace.counters, args.idx, args.wts, cache_x, 0u);
+                         args.workspace.counters, args.idx, args.wts, args.active_rows_dev,
+                         cache_x, 0u);
         }
     });
 }
@@ -683,14 +718,48 @@ router_generic_topk_kernel(const float* __restrict__ logits, const float* __rest
                            const float* __restrict__ bias_alt,
                            const uint8_t* __restrict__ alt_bias_mask, int experts, int top_k,
                            float routed_scaling_factor, int32_t* __restrict__ idx,
-                           float* __restrict__ wts) {
+                           float* __restrict__ wts, const int32_t* __restrict__ active_rows_dev) {
     const int tok = static_cast<int>(blockIdx.x);
+    if (active_rows_dev != nullptr && tok >= pdl_load_gpu_relaxed_i32(active_rows_dev)) {
+        const int tid = static_cast<int>(threadIdx.x);
+        const std::size_t base = static_cast<std::size_t>(tok) * top_k;
+        for (int k = tid; k < top_k; k += 256) {
+            idx[base + k] = -1;
+            wts[base + k] = 0.0f;
+        }
+        return;
+    }
     const float* active_bias =
         (alt_bias_mask != nullptr && alt_bias_mask[tok] != 0u) ? bias_alt : bias;
     common::block_topk_256<Score, false>(
         logits + static_cast<std::size_t>(tok) * experts, active_bias, experts, top_k,
         idx + static_cast<std::size_t>(tok) * top_k, wts + static_cast<std::size_t>(tok) * top_k,
         nullptr, routed_scaling_factor);
+}
+
+__global__ void __launch_bounds__(256)
+router_mask_inactive_rows_kernel(int32_t* __restrict__ idx, float* __restrict__ wts, int m,
+                                 int top_k, const int32_t* __restrict__ active_rows_dev,
+                                 uint32_t zero_opaque) {
+    const int tid = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int total = m * top_k;
+    if (tid >= total) return;
+    pdl_wait_fenced(zero_opaque);
+    const int live_rows = pdl_load_gpu_relaxed_i32(active_rows_dev);
+    if ((tid / top_k) >= live_rows) {
+        idx[tid] = -1;
+        wts[tid] = 0.0f;
+    }
+    pdl_launch_dependents();
+}
+
+void launch_router_mask_inactive(int32_t* idx, float* wts, int m, int top_k,
+                                 const int32_t* active_rows_dev, bool use_pdl, Stream stream) {
+    if (active_rows_dev == nullptr || m <= 0 || top_k <= 0) return;
+    const int total = m * top_k;
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(total, 256)));
+    launch_dense(router_mask_inactive_rows_kernel, grid, 256, 0, 1, false, use_pdl, stream, idx,
+                 wts, m, top_k, active_rows_dev, 0u);
 }
 
 void router_strip_8(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths,
@@ -706,8 +775,12 @@ void router_strip_8(const Router& args, const gpu::Facts& facts, const gpu::Path
         if (args.extra_row_out_bf16 != nullptr) {
             sub.extra_row_out_bf16 = static_cast<uint16_t*>(args.extra_row_out_bf16) + off;
         }
+        sub.active_rows_dev = nullptr;
         router(sub, facts, paths, stream);
     }
+    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+    launch_router_mask_inactive(args.idx, args.wts, args.m, args.top_k, args.active_rows_dev,
+                                use_pdl, stream);
 }
 
 void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
@@ -765,13 +838,13 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
                 if (args.m <= 16) {
                     launch_router_softmax_256_mma<1, k_ev>(
                         xp, wp, ex_w, ex_o, ws_logits, args.workspace.counters,
-                        args.workspace.counter_bytes, args.idx, args.wts, args.m, facts.sms,
-                        use_pdl, stream);
+                        args.workspace.counter_bytes, args.idx, args.wts, args.active_rows_dev,
+                        args.m, facts.sms, use_pdl, stream);
                 } else {
                     launch_router_softmax_256_mma<2, k_ev>(
                         xp, wp, ex_w, ex_o, ws_logits, args.workspace.counters,
-                        args.workspace.counter_bytes, args.idx, args.wts, args.m, facts.sms,
-                        use_pdl, stream);
+                        args.workspace.counter_bytes, args.idx, args.wts, args.active_rows_dev,
+                        args.m, facts.sms, use_pdl, stream);
                 }
             });
             return;
@@ -817,7 +890,7 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
                 ws_logits, k_sc == RouterScore::softmax ? nullptr : args.bias,
                 k_sc == RouterScore::softmax ? nullptr : args.bias_alt,
                 k_sc == RouterScore::softmax ? nullptr : args.alt_bias_mask, args.experts,
-                args.top_k, args.routed_scaling_factor, args.idx, args.wts);
+                args.top_k, args.routed_scaling_factor, args.idx, args.wts, args.active_rows_dev);
         });
         CUDA_CHECK(cudaGetLastError());
         if (args.extra_row_w_bf16 != nullptr) {
@@ -871,6 +944,8 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
     } else {
         detail::launch_router_fast_l2(args, facts.sms, use_pdl, use_l2, stream);
     }
+    launch_router_mask_inactive(args.idx, args.wts, args.m, args.top_k, args.active_rows_dev,
+                                use_pdl, stream);
 }
 
 }  // namespace seppia::kernels::dense
