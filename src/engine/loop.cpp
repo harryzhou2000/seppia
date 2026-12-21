@@ -610,6 +610,21 @@ void Loop::try_admit_waiting() {
     }
 }
 
+void Loop::restore_checkpoint(int32_t slot_id, const KvMatchResult& match) {
+    runtime_.copy_slot(models::SlotRef{slot_id, models::SlotKind::active},
+                       models::SlotRef{match.checkpoint_slot, models::SlotKind::checkpoint});
+    if (match.checkpoint_tail_pages.empty()) return;
+    try {
+        const auto pages = kv_pool_.slot_pages(slot_id);
+        const auto tail = std::span<const int32_t>(pages).subspan(
+            match.page_ids.size(), match.checkpoint_tail_pages.size());
+        runtime_.copy_kv_pages(tail, match.checkpoint_tail_pages);
+    } catch (...) {
+        kv_pool_.discard_checkpoint(match.checkpoint_slot);
+        throw;
+    }
+}
+
 bool Loop::admit_one(std::shared_ptr<Request> req) {
     std::vector<int32_t> full_tokens = req->prompt_ids;
     if (!req->committed_gen.empty()) {
@@ -720,7 +735,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
         }
     }
 
-    AdmitSlotGuard slot_guard{*this, slot_id, false};
+    AdmitSlotGuard slot_guard{*this, slot_id};
     invalidate_pending_batch_draft_slot(slot_id);
 
     int start_pos = l1_reused;
@@ -772,15 +787,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             runtime_.reset_slot(slot_id);
         }
     } else if (match.checkpoint_slot >= 0) {
-        runtime_.copy_slot(models::SlotRef{slot_id, models::SlotKind::active},
-                           models::SlotRef{match.checkpoint_slot, models::SlotKind::checkpoint});
-        if (!match.checkpoint_tail_pages.empty()) {
-            const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(slot_id);
-            runtime_.copy_kv_pages(
-                std::span<const int32_t>(slot_pids.data() + match.page_ids.size(),
-                                         match.checkpoint_tail_pages.size()),
-                match.checkpoint_tail_pages);
-        }
+        restore_checkpoint(slot_id, match);
     } else if (start_pos == 0) {
         runtime_.reset_slot(slot_id);
     }
@@ -1026,28 +1033,33 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
         const auto ck = kv_pool_.attach_checkpoint(
             active_req.slot_id, split_prefix, active_req.req->image_digests,
             split.split_is_intermediate, split.split_is_prompt_end);
-        if (ck.evicted.has_value()) {
-            const uint64_t eff_tenant =
-                tier::effective_tenant_ns(cfg_.cache_isolation, active_req.req->tenant_ns);
-            const bool superseded_by_new =
-                ck.evicted->tenant_ns == eff_tenant &&
-                ck.evicted->tokens.size() <= split_prefix.size() &&
-                std::equal(ck.evicted->tokens.begin(), ck.evicted->tokens.end(),
-                           split_prefix.begin()) &&
-                ck.evicted->image_digests.size() <= active_req.req->image_digests.size() &&
-                std::equal(ck.evicted->image_digests.begin(), ck.evicted->image_digests.end(),
-                           active_req.req->image_digests.begin());
-            if (!superseded_by_new) park_evicted_checkpoint(*ck.evicted);
-        }
-        if (ck.checkpoint_slot >= 0) {
-            runtime_.copy_slot(models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint},
-                               models::SlotRef{active_req.slot_id, models::SlotKind::active});
-            if (!ck.tail_dst_pages.empty()) {
-                runtime_.copy_kv_pages(ck.tail_dst_pages, ck.tail_src_pages);
+        if (ck.is_newly_attached) {
+            try {
+                if (ck.evicted.has_value()) {
+                    const uint64_t eff_tenant =
+                        tier::effective_tenant_ns(cfg_.cache_isolation, active_req.req->tenant_ns);
+                    const bool superseded_by_new =
+                        ck.evicted->tenant_ns == eff_tenant &&
+                        ck.evicted->tokens.size() <= split_prefix.size() &&
+                        std::equal(ck.evicted->tokens.begin(), ck.evicted->tokens.end(),
+                                   split_prefix.begin()) &&
+                        ck.evicted->image_digests.size() <= active_req.req->image_digests.size() &&
+                        std::equal(ck.evicted->image_digests.begin(), ck.evicted->image_digests.end(),
+                                   active_req.req->image_digests.begin());
+                    if (!superseded_by_new) park_evicted_checkpoint(*ck.evicted);
+                }
+                runtime_.copy_slot(
+                    models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint},
+                    models::SlotRef{active_req.slot_id, models::SlotKind::active});
+                if (!ck.tail_dst_pages.empty()) {
+                    runtime_.copy_kv_pages(ck.tail_dst_pages, ck.tail_src_pages);
+                }
+            } catch (...) {
+                kv_pool_.discard_checkpoint(ck.checkpoint_slot);
+                throw;
             }
-            active_req.highest_saved_split =
-                std::max(active_req.highest_saved_split, split.split_to_save);
         }
+        if (ck.checkpoint_slot >= 0) active_req.highest_saved_split = split.split_to_save;
     }
 
     if (!split.is_final) return;

@@ -194,6 +194,13 @@ class Loop {
         Loop& loop;
         int32_t slot_id = -1;
         bool spec_bound = false;
+
+        AdmitSlotGuard(Loop& owner, int32_t id) noexcept : loop(owner), slot_id(id) {}
+        AdmitSlotGuard(const AdmitSlotGuard&) = delete;
+        AdmitSlotGuard& operator=(const AdmitSlotGuard&) = delete;
+        AdmitSlotGuard(AdmitSlotGuard&&) = delete;
+        AdmitSlotGuard& operator=(AdmitSlotGuard&&) = delete;
+
         void release() noexcept { slot_id = -1; }
         ~AdmitSlotGuard() noexcept {
             if (slot_id < 0) return;
@@ -307,6 +314,7 @@ class Loop {
     void handle_control_cmds();
     void try_admit_waiting();
     bool admit_one(std::shared_ptr<Request> req);
+    void restore_checkpoint(int32_t slot_id, const KvMatchResult& match);
     SplitPlan plan_prefill_split(const ActiveReq& active_req, int max_chunk_tokens) const noexcept;
     void finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
                              const models::PrefillResult& result, bool allow_solo_spec);
