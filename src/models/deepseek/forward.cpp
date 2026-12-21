@@ -180,7 +180,11 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
         lw.experts_offloaded && !lw.experts_in_graph_cache && weights.expert_tier != nullptr &&
         lw.expert_tier_index >= 0;
 
-    if (tokens <= kernels::dense::k_max_decode_m && lw.experts.w13 != nullptr) {
+    const int max_decode_rows = kernels::moe::decode_chunk_limit(
+        lw.experts, moe_layer.shape, false, false,
+        moe_layer.lora != nullptr && moe_layer.lora->has_up(),
+        moe_layer.lora != nullptr && moe_layer.lora->has_down());
+    if (tokens <= max_decode_rows && lw.experts.w13 != nullptr) {
         auto logits = c.alloc<float>(tokens, cfg.experts);
         auto idx = c.alloc<int32_t>(tokens, cfg.top_k);
         auto slot_idx = c.alloc<int32_t>(tokens, cfg.top_k);

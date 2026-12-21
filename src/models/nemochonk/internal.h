@@ -19,9 +19,10 @@
 #include "models/common/graph.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
-#include "models/common/spill_moe.h"
 #include "models/common/registry.h"
 #include "models/common/sampler.h"
+#include "models/common/spec/policy.h"
+#include "models/common/spill_moe.h"
 #include "models/nemochonk/arch.h"
 #include "models/nemochonk/kernels.h"
 #include "models/nemochonk/vision.h"
@@ -615,6 +616,7 @@ class NemochonkRuntime final : public ModelRuntime {
     const State& state() const noexcept { return *state_; }
     const RuntimeConfig& runtime_cfg() const noexcept { return cfg_; }
     bool graphs_enabled() const noexcept { return graphs_enabled_; }
+    uint64_t step_graph_captures() const noexcept { return step_graph_captures_; }
 
     void flush_pending_gdp_if_needed(Stream s);
     void invalidate_step_graphs() noexcept { step_graphs_.clear(); }
@@ -698,6 +700,7 @@ class NemochonkRuntime final : public ModelRuntime {
     std::unique_ptr<VisionEncoder> vision_;
     draft::Drafter* drafter_ = nullptr;
     MtpDrafter* mtp_drafter_ = nullptr;
+    draft::DraftPolicy solo_draft_policy_{};
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
     bool graphs_enabled_ = true;

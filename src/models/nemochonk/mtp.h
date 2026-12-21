@@ -58,7 +58,7 @@ class MtpDrafter final : public draft::Drafter {
     std::span<const int> requested_tap_layers() const noexcept override { return {}; }
     int max_tokens() const noexcept override { return max_steps_; }
     std::size_t workspace_bytes() const noexcept override {
-        return kv_total_bytes_ + draft_head_q4_bytes_;
+        return kv_total_bytes_ + draft_head_q4_bytes_ + io_arena_.capacity_bytes();
     }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override;
@@ -88,13 +88,23 @@ class MtpDrafter final : public draft::Drafter {
     bool can_adopt_checkpoint(std::span<const int32_t> ctx_tokens) const noexcept override;
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
+    void bind_policy(draft::DraftPolicy* policy) noexcept { policy_ = policy; }
+    void set_deterministic_policy(bool deterministic) noexcept {
+        deterministic_policy_ = deterministic;
+    }
+    std::span<const float> last_step_probs() const noexcept {
+        return std::span<const float>(last_step_probs_.data(),
+                                      static_cast<std::size_t>(last_step_prob_count_));
+    }
+    std::span<const int32_t> last_proposed_tokens() const noexcept {
+        return std::span<const int32_t>(host_prop_tokens_.data(),
+                                        static_cast<std::size_t>(last_step_prob_count_));
+    }
+    double last_draft_step_ms() const noexcept { return last_draft_step_ms_; }
     void set_active_steps(int steps) noexcept;
     int active_steps() const noexcept { return active_steps_; }
     int initial_steps() const noexcept { return initial_steps_; }
     bool max_tokens_explicit() const noexcept { return max_tokens_explicit_; }
-    bool early_stop_enabled() const noexcept {
-        return min_confidence_explicit_ && min_confidence_ > 0.0f;
-    }
     int kv_pos() const noexcept { return kv_pos_; }
     bool shortlist_escalated_128k() const noexcept { return shortlist_escalated_128k_; }
     void observe_shortlist_tokens(std::span<const int32_t> tokens) noexcept;
@@ -106,7 +116,7 @@ class MtpDrafter final : public draft::Drafter {
                           bool sparse_dsa, __nv_bfloat16* h_out_dev, float* logits_out,
                           int32_t* argmax_out, bool use_pruned_argmax,
                           const weights::Dense* lm_head_override = nullptr,
-                          int dsa_horizon_blocks = 0);
+                          int dsa_horizon_blocks = 0, float* max_prob_out = nullptr);
 
   private:
     struct HostStepSlot {
@@ -114,6 +124,11 @@ class MtpDrafter final : public draft::Drafter {
         int64_t pos[k_max_decode_m * 2];
         int32_t prop_count;
     };
+    struct StepOutHost {
+        int32_t tok = 0;
+        float prob = 0.0f;
+    };
+    static_assert(sizeof(StepOutHost) == 8 && std::is_trivially_copyable_v<StepOutHost>);
     static constexpr int k_host_stage_slots = 16;
 
     HostStepSlot& next_host_stage() noexcept;
@@ -166,9 +181,11 @@ class MtpDrafter final : public draft::Drafter {
     cuda::PinnedHost host_io_pinned_;
     HostStepSlot* host_stage_ = nullptr;
     uint32_t host_stage_idx_ = 0;
-    float* host_step_prob_ = nullptr;
+    StepOutHost* host_step_out_ = nullptr;
     int32_t* dev_prop_tokens_ = nullptr;
     int32_t* dev_prop_count_ = nullptr;
+    StepOutHost* dev_step_out_ = nullptr;
+    int32_t* dev_step_tok_out_ = nullptr;
     float* dev_step_prob_ = nullptr;
     __nv_bfloat16* dev_last_h_ = nullptr;
     __nv_bfloat16* dev_ckpt_last_h_ = nullptr;
@@ -176,6 +193,13 @@ class MtpDrafter final : public draft::Drafter {
     int32_t* dev_step_tok_ = nullptr;
     int64_t* dev_step_pos_ = nullptr;
     float* dev_logits_ = nullptr;
+
+    draft::DraftPolicy* policy_ = nullptr;
+    bool deterministic_policy_ = false;
+    std::array<int32_t, k_max_decode_m> host_prop_tokens_{};
+    std::array<float, k_max_decode_m> last_step_probs_{};
+    int last_step_prob_count_ = 0;
+    double last_draft_step_ms_ = 0.0;
 
     std::vector<int32_t> ctx_tokens_;
     std::vector<int32_t> ckpt_tokens_;

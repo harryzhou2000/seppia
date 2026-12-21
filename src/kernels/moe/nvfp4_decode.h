@@ -10,8 +10,6 @@
 
 namespace seppia::kernels::moe {
 
-inline constexpr int k_nvfp4_max_decode_m = 32;
-inline constexpr int k_nvfp4_max_slots = 256;
 inline constexpr std::size_t k_nvfp4_wl_bytes = 8192u;
 
 constexpr std::size_t nvfp4_down_slots_scratch_bytes(int max_m,

@@ -219,7 +219,7 @@ inline constexpr std::size_t k_bplanes_bytes =
 
 inline constexpr std::size_t k_header_bytes = math::align_up(
     k_bplanes_bytes +
-        sizeof(float) * (6 * k_max_batch_rows + k_max_batch_rows * k_max_ctas +
+        sizeof(float) * (6 * k_max_batch_rows + 3 * k_max_batch_rows * k_max_ctas +
                          k_max_batch_rows * k_max_top_k) +
         sizeof(uint64_t) * k_max_batch_rows +
         sizeof(int32_t) * (k_max_batch_rows + k_max_batch_rows * k_max_ctas +
@@ -283,7 +283,8 @@ inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = 2304
 void build(const weights::Dense& w, const Index& idx, Stream stream);
 
 void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx, int32_t* out,
-            const Workspace& ws, Stream stream, Stats* stats_dev = nullptr, float softcap = 30.0f);
+            const Workspace& ws, Stream stream, Stats* stats_dev = nullptr, float softcap = 30.0f,
+            float* max_prob_out = nullptr);
 
 void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const Index& idx,
           int32_t* ids_out, float* vals_out, const Workspace& ws, Stream stream,

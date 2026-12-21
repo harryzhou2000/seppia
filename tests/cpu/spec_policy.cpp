@@ -779,6 +779,109 @@ void test_draft_policy_spill_miss_rate_guard() {
     SEPPIA_TEST_CHECK(std::abs((p.cost_ms(8) / p.cost_ms(1)) - base_ratio) < 1e-9);
 }
 
+void test_draft_policy_chain_calibration_and_sunk_cost() {
+    draft::DraftPolicy p(false);
+    const double init_d0 = p.chain_chance_rate(0, 0.85f);
+    const double init_d1 = p.chain_chance_rate(1, 0.85f);
+    const double init_best = p.best_chained_rate();
+    SEPPIA_TEST_NEAR(init_d0, static_cast<double>(0.85f), 1e-12);
+    SEPPIA_TEST_NEAR(init_d1, static_cast<double>(0.85f), 1e-12);
+    SEPPIA_TEST_CHECK(init_best > 0.95 && init_best <= 1.0);
+
+    const std::array<float, 3> probs_sep{0.85f, 0.85f, 0.85f};
+    for (int i = 0; i < 40; ++i) {
+        p.observe_chain(probs_sep, 1, 0.5);
+    }
+    SEPPIA_TEST_CHECK(p.chain_chance_rate(0, 0.85f) > 0.92);
+    SEPPIA_TEST_CHECK(p.chain_chance_rate(1, 0.85f) < 0.25);
+    SEPPIA_TEST_CHECK(p.best_chained_rate() < 0.30);
+
+    p.reset();
+    SEPPIA_TEST_NEAR(p.chain_chance_rate(0, 0.85f), init_d0, 1e-9);
+    SEPPIA_TEST_NEAR(p.chain_chance_rate(1, 0.85f), init_d1, 1e-9);
+    SEPPIA_TEST_NEAR(p.best_chained_rate(), init_best, 1e-9);
+
+    draft::DraftPolicy sunk(false);
+    for (int rep = 0; rep < 3; ++rep) {
+        for (int r = 1; r <= 7; ++r) {
+            sunk.observe_cost(r, 10.0 + 0.5 * static_cast<double>(r - 1));
+        }
+    }
+    const std::array<float, 2> hi_probs{0.95f, 0.95f};
+    for (int i = 0; i < 20; ++i) {
+        sunk.observe_chain(hi_probs, 2, 1.5);
+    }
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, 2.6, 0.45, 0.0, false));
+    SEPPIA_TEST_CHECK(sunk.should_continue_chain(2, 6, 3, 4, 2.6, 0.45, 20.0, false));
+
+    draft::DraftPolicy probe(false);
+    for (int rep = 0; rep < 3; ++rep) {
+        probe.observe_cost(1, 10.0);
+        probe.observe_cost(2, 10.5);
+        probe.observe_cost(3, 11.0);
+    }
+    SEPPIA_TEST_CHECK(probe.is_unmeasured(4));
+    SEPPIA_TEST_CHECK(probe.should_continue_chain(2, 6, 3, 4, 4.0, 0.50, 0.0, false));
+
+    const float nan_f = std::numeric_limits<float>::quiet_NaN();
+    const float inf_f = std::numeric_limits<float>::infinity();
+    const double nan_d = std::numeric_limits<double>::quiet_NaN();
+    const double inf_d = std::numeric_limits<double>::infinity();
+    const std::array<float, 5> bad_probs{nan_f, inf_f, -inf_f, -1.0f, 2.5f};
+    sunk.observe_chain({}, 5, 1.0);
+    sunk.observe_chain(bad_probs, 99, -3.0);
+    sunk.observe_chain(hi_probs, -5, nan_d);
+    sunk.observe_chain(hi_probs, 1, inf_d);
+    SEPPIA_TEST_CHECK(std::isfinite(sunk.chain_chance_rate(0, nan_f)));
+    SEPPIA_TEST_CHECK(std::isfinite(sunk.chain_chance_rate(1, -inf_f)));
+    SEPPIA_TEST_CHECK(std::isfinite(sunk.chain_chance_rate(1, 2.0f)));
+    SEPPIA_TEST_CHECK(sunk.best_chained_rate() >= 0.0 && sunk.best_chained_rate() <= 1.0);
+
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(0, 6, 1, 2, 2.0, 0.9, 0.0, false));
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(6, 6, 7, 8, 5.0, 0.9, 0.0, false));
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, nan_d, 0.9, 0.0, false));
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, 0.0, 0.9, 0.0, false));
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, -1.0, 0.9, 0.0, false));
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, 2.0, nan_d, 0.0, false));
+    SEPPIA_TEST_CHECK(!sunk.should_continue_chain(2, 6, 3, 4, 2.0, 0.04, 0.0, false));
+
+    sunk.reset();
+    SEPPIA_TEST_CHECK(sunk.is_unmeasured(4));
+    SEPPIA_TEST_NEAR(sunk.best_chained_rate(), init_best, 1e-9);
+    SEPPIA_TEST_NEAR(sunk.chain_chance_rate(0, 0.95f), static_cast<double>(0.95f), 1e-12);
+}
+
+void test_draft_policy_chain_deterministic_timing_invariance() {
+    draft::DraftPolicy a(false);
+    draft::DraftPolicy b(false);
+    const std::array<float, 3> p1{0.92f, 0.88f, 0.75f};
+    const std::array<float, 2> p2{0.60f, 0.40f};
+    for (int i = 0; i < 12; ++i) {
+        a.observe_cost(1 + (i % 7), 0.5 + 0.01 * i);
+        b.observe_cost(1 + (i % 7), 500.0 * static_cast<double>(1 + (i % 7)));
+        a.observe_chain(p1, (i % 3 == 0) ? 1 : 3, 0.05);
+        b.observe_chain(p1, (i % 3 == 0) ? 1 : 3, 999.0);
+        a.observe_chain(p2, 1, 0.02);
+        b.observe_chain(p2, 1, 777.0);
+    }
+
+    for (int depth = 1; depth <= 5; ++depth) {
+        for (double exp_tok : {1.1, 1.5, 2.2, 3.0, 4.5}) {
+            for (double run_p : {0.04, 0.10, 0.25, 0.45, 0.70, 0.95}) {
+                const bool da = a.should_continue_chain(depth, 6, depth + 1, depth + 2, exp_tok,
+                                                        run_p, 0.0, true);
+                const bool db = b.should_continue_chain(depth, 6, depth + 1, depth + 2, exp_tok,
+                                                        run_p, 12345.0, true);
+                SEPPIA_TEST_EQ(da, db);
+            }
+        }
+    }
+
+    draft::DraftPolicy fresh(false);
+    SEPPIA_TEST_CHECK(fresh.is_unmeasured(4));
+    SEPPIA_TEST_CHECK(!fresh.should_continue_chain(2, 6, 3, 4, 8.0, 0.50, 0.0, true));
+}
+
 }  // namespace
 
 int main() {
@@ -796,5 +899,7 @@ int main() {
         test_batch_spec_gate_lone_renewal_and_isolation();
         test_spec_policy_adaptive_depth_spill_and_confidence();
         test_draft_policy_spill_miss_rate_guard();
+        test_draft_policy_chain_calibration_and_sunk_cost();
+        test_draft_policy_chain_deterministic_timing_invariance();
     });
 }

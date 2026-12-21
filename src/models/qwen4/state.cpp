@@ -622,6 +622,7 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
     state_->host_slot_ple_prev.assign(static_cast<std::size_t>(total_slots), {});
     for (auto& p : state_->host_slot_ple_prev) p.fill(-1);
     state_->host_slot_pos.assign(static_cast<std::size_t>(total_slots), 0);
+    state_->rope_pos_delta.fill(0);
 
     state_->batch_sampler.init(model_.vocab_size, slots, max_rows, 0.0f, max_rows, k_graph_top_k);
 }
@@ -737,6 +738,7 @@ void Qwen4Runtime::reset_slot(int32_t slot_id) {
     if (static_cast<std::size_t>(slot_id) < state_->host_slot_pos.size()) {
         state_->host_slot_pos[static_cast<std::size_t>(slot_id)] = 0;
     }
+    state_->rope_pos_delta[static_cast<std::size_t>(slot_id)] = 0;
 }
 
 void Qwen4Runtime::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
@@ -841,6 +843,8 @@ void Qwen4Runtime::copy_slot(SlotRef dst_ref, SlotRef src_ref) {
         state_->host_slot_ple_prev[static_cast<std::size_t>(src)];
     state_->host_slot_pos[static_cast<std::size_t>(dst)] =
         state_->host_slot_pos[static_cast<std::size_t>(src)];
+    state_->rope_pos_delta[static_cast<std::size_t>(dst)] =
+        state_->rope_pos_delta[static_cast<std::size_t>(src)];
     if (dst_ref.kind == SlotKind::active && src_ref.kind == SlotKind::active &&
         state_->batch_sampler.is_initialized()) {
         state_->batch_sampler.copy_slot(dst_ref.id, src_ref.id, s);

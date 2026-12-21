@@ -82,28 +82,35 @@ moe_down_kquant_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t
     const std::size_t row_off = static_cast<std::size_t>(row_i);
     const uint64_t pol = l2::policy<E>();
 
-    auto load_slot = [&](int slot) {
-        const int e = __ldg(idx + slot);
-        const std::size_t row = static_cast<std::size_t>(e) * kH + row_off;
+    auto load_slot = [&](int slot, int& out_e) {
+        out_e = __ldg(idx + slot);
+        if (out_e < 0) return Sb256Raw8L<k_fmt>{};
+        const std::size_t row = static_cast<std::size_t>(out_e) * kH + row_off;
         return load_sb256_raw_8l<k_fmt, E>(w + row * k_rb, sb, l8, pol);
     };
 
-    Sb256Raw8L<k_fmt> nxt = load_slot(slot_grp * (2 * k_steps) + hw);
+    const uint32_t hmask = hw ? 0xFFFF0000u : 0x0000FFFFu;
+    int nxt_e = -1;
+    Sb256Raw8L<k_fmt> nxt = load_slot(slot_grp * (2 * k_steps) + hw, nxt_e);
     pdl_wait();
     float acc = 0.0f;
 #pragma unroll
     for (int step = 0; step < k_steps; ++step) {
         const int slot = slot_grp * (2 * k_steps) + 2 * step + hw;
+        const int cur_e = nxt_e;
         const Sb256Raw8L<k_fmt> cur = nxt;
-        if (step + 1 < k_steps) nxt = load_slot(slot + 2);
-        const auto dec = decode_sb256_8l<k_fmt>(cur, l8, sb_base, 0xFFFFFFFFu);
-        float dot =
-            dot_kquant_8l_bf16<k_fmt>(dec, sb, l8, act + static_cast<std::size_t>(slot) * kI);
+        if (step + 1 < k_steps) nxt = load_slot(slot + 2, nxt_e);
+        float dot = 0.0f;
+        if (cur_e >= 0) {
+            const auto dec = decode_sb256_8l<k_fmt>(cur, l8, sb_base, hmask);
+            dot = dot_kquant_8l_bf16<k_fmt>(dec, sb, l8,
+                                            act + static_cast<std::size_t>(slot) * kI);
+        }
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
-        if (l16 == 0) {
+        if (l16 == 0 && cur_e >= 0) {
             acc = __fadd_rn(acc, __fmul_rn(__ldg(wts + slot), round_bf16(dot)));
         }
     }
@@ -163,21 +170,25 @@ moe_down_q8_m1_fast_kernel(const uint16_t* __restrict__ act, const int32_t* __re
     quantize_q8_1_coop<256, k_topk, kI, k_need_sum>(act, k_topk, q_qs, q_d, q_sum);
     __syncthreads();
 
+    const uint32_t hmask = hw ? 0xFFFF0000u : 0x0000FFFFu;
     float acc = 0.0f;
 #pragma unroll 1
     for (int step = 0; step < 4; ++step) {
         const int slot = 2 * step + hw;
         const int e = s_idx[slot];
-        const std::size_t row = static_cast<std::size_t>(e) * kH + row_off;
-        const Sb256Raw8L<k_fmt> raw = load_sb256_raw_8l<k_fmt, E>(w + row * k_rb, sb, l8, pol);
-        const Sb256Dec8L<k_fmt> dec = decode_sb256_8l<k_fmt>(raw, l8, sb_base, 0xFFFFFFFFu);
-        float dot = dot_sb256_8l_smem<k_fmt, k_blocks, k_need_sum>(
-            dec, sb, l8, q_qs[slot], q_d[slot], q_sum.v[k_need_sum ? slot : 0]);
+        float dot = 0.0f;
+        if (e >= 0) {
+            const std::size_t row = static_cast<std::size_t>(e) * kH + row_off;
+            const Sb256Raw8L<k_fmt> raw = load_sb256_raw_8l<k_fmt, E>(w + row * k_rb, sb, l8, pol);
+            const Sb256Dec8L<k_fmt> dec = decode_sb256_8l<k_fmt>(raw, l8, sb_base, hmask);
+            dot = dot_sb256_8l_smem<k_fmt, k_blocks, k_need_sum>(
+                dec, sb, l8, q_qs[slot], q_d[slot], q_sum.v[k_need_sum ? slot : 0]);
+        }
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
-        if (l16 == 0) acc = __fadd_rn(acc, __fmul_rn(s_wts[slot], round_bf16(dot)));
+        if (l16 == 0 && e >= 0) acc = __fadd_rn(acc, __fmul_rn(s_wts[slot], round_bf16(dot)));
     }
     acc = __fadd_rn(acc, __shfl_xor_sync(0xFFFFFFFFu, acc, 16));
     pdl_trigger();

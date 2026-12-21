@@ -502,11 +502,10 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         const kernels::head::WorkspaceBytes hwb = kernels::head::workspace_bytes(k_max_step_rows);
         const kernels::moe::Shape mshape = nn::moe_shape(model_);
         kernels::moe::WorkspaceBytes mwb = kernels::moe::workspace_bytes(
-            nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths),
-            std::max(k_max_step_rows, kernels::moe::k_s8tc_max_decode_m), 0, mshape);
-        mwb.scratch_bytes = std::max(
-            mwb.scratch_bytes,
-            kernels::moe::nvfp4_bf16tc_scratch_bytes(kernels::moe::k_nvfp4_max_decode_m, mshape));
+            nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths), k_max_step_rows, 0, mshape);
+        mwb.scratch_bytes =
+            std::max(mwb.scratch_bytes,
+                     kernels::moe::nvfp4_bf16tc_scratch_bytes(k_max_step_rows, mshape));
         const kernels::dense::WorkspaceBytes rwb = kernels::dense::workspace_bytes(
             cfg_.facts, cfg_.profile.precision.paths, kernels::dense::k_max_batch_decode_m,
             mshape.experts);
@@ -1110,7 +1109,7 @@ void Qwen4Runtime::reset_state() {
     if (!state_->host_slot_pages.empty()) state_->host_slot_pages[0].clear();
     if (!state_->host_slot_pos.empty()) state_->host_slot_pos[0] = 0;
     state_->cur_pos = 0;
-    state_->rope_pos_delta = 0;
+    state_->rope_pos_delta.fill(0);
 }
 
 void Qwen4Runtime::copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const {

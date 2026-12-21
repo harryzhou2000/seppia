@@ -86,6 +86,10 @@ struct MoE {
                 float* conv_hist_f32 = nullptr, const std::uint8_t* tree_mask = nullptr,
                 const kernels::moe::Workspace& ws = {}) const;
 
+    void decode_chunked(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
+                        const float* wts, float* out_f32,
+                        const kernels::moe::Workspace& ws = {}) const;
+
     bool can_prefill_routed(int tokens, const kernels::moe::cache::Table* cache = nullptr,
                             const PrefillMissStage* prefill_miss_stage = nullptr) const noexcept;
 

@@ -168,7 +168,7 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
         in.tokens[i] = tok;
     }
     in.pos[0] = static_cast<int64_t>(position);
-    in.pos[1] = static_cast<int64_t>(position) + state_->rope_pos_delta;
+    in.pos[1] = static_cast<int64_t>(position) + state_->rope_pos_delta[0];
     in.active_rows = m;
     in.active_slots = 1;
     fill_ple_prev_slot0(*state_, *weights_, in.ple_prev);
@@ -431,7 +431,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         StepInDev& in = *state_->step_io.in_host();
         in = {};
         in.pos[0] = static_cast<int64_t>(round_pos);
-        in.pos[1] = static_cast<int64_t>(round_pos) + state_->rope_pos_delta;
+        in.pos[1] = static_cast<int64_t>(round_pos) + state_->rope_pos_delta[0];
         in.cur_gdn_bank = next_bank;
         in.active_rows = active_rows;
         in.active_slots = 1;

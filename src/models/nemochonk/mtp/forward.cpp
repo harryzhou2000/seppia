@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -93,7 +94,7 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
                                   const int64_t* pos_dev, bool is_prefill, bool sparse_dsa,
                                   __nv_bfloat16* h_out_dev, float* logits_out, int32_t* argmax_out,
                                   bool use_pruned_argmax, const weights::Dense* lm_head_override,
-                                  int dsa_horizon_blocks) {
+                                  int dsa_horizon_blocks, float* max_prob_out) {
     auto sc = c.scope();
     const ModelConfig& m = rt_.config();
     const ArchConfig& arch = rt_.arch();
@@ -382,7 +383,8 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
         if (!c.is_measuring()) {
             const auto h = rt_.state().pruned_unembed.handle();
             kernels::head::pruned::argmax(h_final.data, rows, h.weights, h.index, argmax_out, h.ws,
-                                          c.stream, nullptr, arch.softmax_tanh_gating);
+                                          c.stream, nullptr, arch.softmax_tanh_gating,
+                                          max_prob_out);
         }
         return;
     }
@@ -398,10 +400,15 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
                                                 c.stream);
         }
         if (argmax_out != nullptr && !c.is_measuring()) {
-            const State& st = rt_.state();
-            const kernels::head::Workspace hws{st.head_scratch, st.head_scratch_bytes,
-                                               st.head_counters, st.head_counter_bytes};
-            nn::Sampler{}.argmax(c, lout, argmax_out, head_vocab, hws);
+            if (max_prob_out != nullptr && rows == 1) {
+                kernels_nc::argmax_and_max_prob_f32(lout.data, head_vocab, argmax_out, max_prob_out,
+                                                    c.stream);
+            } else {
+                const State& st = rt_.state();
+                const kernels::head::Workspace hws{st.head_scratch, st.head_scratch_bytes,
+                                                   st.head_counters, st.head_counter_bytes};
+                nn::Sampler{}.argmax(c, lout, argmax_out, head_vocab, hws);
+            }
         }
     }
 }
@@ -428,6 +435,8 @@ void MtpDrafter::observe_shortlist_tokens(std::span<const int32_t> tokens) noexc
 }
 
 draft::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, Stream stream) {
+    last_step_prob_count_ = 0;
+    last_draft_step_ms_ = 0.0;
     const int count = std::min<int>(static_cast<int>(tokens.size()), k_max_decode_m - 1);
     if (count > 0) {
         HostStepSlot& slot = next_host_stage();
@@ -548,6 +557,8 @@ void MtpDrafter::note_prompt(std::span<const int32_t> tokens, const uint16_t* ta
 
 int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int steps,
                                   float temperature, uint64_t seed, Stream stream) {
+    last_step_prob_count_ = 0;
+    last_draft_step_ms_ = 0.0;
     if (steps <= 0 || base_kv_pos < 0 || !has_last_h_ || base_kv_pos + steps > max_ctx_) {
         last_propose_kv_pos_ = -1;
         upload_prop_count(0, stream);
@@ -560,24 +571,38 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
     const bool sparse = weights_->has_indexer && (base_kv_pos + steps > m.indexer_budget);
     const uint8_t h_bucket = sparse ? pick_dsa_horizon_bucket(base_kv_pos + steps, max_ctx_) : 0;
     const int dsa_horizon = sparse ? dsa_horizon_from_bucket(h_bucket, max_ctx_) : 0;
-    const bool early_stop = (min_confidence_explicit_ && min_confidence_ > 0.0f &&
-                             temperature <= 0.0f);
+    const bool greedy = (temperature <= 0.0f);
+    const bool has_pruned = rt_.state().pruned_unembed.ready;
+    const bool explicit_min_conf =
+        (steps > 1 && min_confidence_explicit_ && min_confidence_ > 0.0f && greedy);
+    const bool calibrated_chain =
+        (steps > 1 && policy_ != nullptr && greedy && has_pruned && !explicit_min_conf);
 
-    if (early_stop) {
-        const weights::Dense& head_w_128k = ensure_draft_lm_head(stream);
-        const weights::Dense* head_d1_ptr =
-            (draft_lm_head_64k_.data != nullptr && !shortlist_escalated_128k_)
-                ? &draft_lm_head_64k_
-                : &head_w_128k;
+    if (explicit_min_conf || calibrated_chain) {
+        const weights::Dense* head_d0_fallback = nullptr;
+        const weights::Dense* head_d1_fallback = nullptr;
+        if (!has_pruned) {
+            head_d0_fallback = &ensure_draft_lm_head(stream);
+            head_d1_fallback = (draft_lm_head_64k_.data != nullptr && !shortlist_escalated_128k_)
+                                   ? &draft_lm_head_64k_
+                                   : head_d0_fallback;
+        }
         int actual_steps = 0;
+        int timed_steps = 0;
+        double spent_draft_ms = 0.0;
+        double exp_tokens = 1.0;
+        double run_prob = 1.0;
         float cum_p = 1.0f;
         int32_t cur_tok = anchor_token;
+        const bool use_step_graph = rt_.graphs_enabled() && !rt_.weights().embed_on_host;
         for (int d = 0; d < steps; ++d) {
-            const weights::Dense& step_head = (d == 0) ? head_w_128k : *head_d1_ptr;
-            const bool is_q4_head = (step_head.format == weights::DenseFormat::q4_0);
+            const weights::Dense* step_head =
+                has_pruned ? nullptr : ((d == 0) ? head_d0_fallback : head_d1_fallback);
+            const bool is_q4_head =
+                (step_head != nullptr && step_head->format == weights::DenseFormat::q4_0);
             const uint16_t shortlist_flag =
-                (step_head.rows < m.vocab_size)
-                    ? ((step_head.rows <= k_mtp_narrow_vocab)
+                (step_head != nullptr && step_head->rows < m.vocab_size)
+                    ? ((step_head->rows <= k_mtp_narrow_vocab)
                            ? static_cast<uint16_t>(k_step_mtp_shortlist_narrow)
                            : static_cast<uint16_t>(k_step_mtp_shortlist_128k))
                     : uint16_t{0};
@@ -594,43 +619,72 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
             }
             upload_step_pos_pair(static_cast<int64_t>(base_kv_pos + d), stream);
 
+            const uint64_t cap_before = rt_.step_graph_captures();
+            const auto step_t0 = std::chrono::steady_clock::now();
             const __nv_bfloat16* h_in = (d == 0) ? dev_last_h_ : dev_step_h_[d & 1];
-            const bool use_step_graph = rt_.graphs_enabled() && !rt_.weights().embed_on_host;
+            __nv_bfloat16* h_out = dev_step_h_[(d + 1) & 1];
+            auto emit_step = [&](nn::Ctx& c) {
+                emit_single_step(c, dev_step_tok_, h_in, 1, base_kv_pos + d, dev_step_pos_, false,
+                                 sparse, h_out, has_pruned ? nullptr : dev_logits_,
+                                 dev_step_tok_out_, has_pruned, step_head, dsa_horizon,
+                                 dev_step_prob_);
+            };
             if (use_step_graph) {
                 StepGraphKey key{};
                 key.bucket_rows = 1;
                 key.bucket_slots = 1;
-                key.head_kind = StepHeadKind::dense_logits;
+                key.head_kind =
+                    has_pruned ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
                 key.step_kind = StepKind::mtp_propose;
                 key.flags = (sparse ? static_cast<uint16_t>(k_step_mtp_sparse) : uint16_t{0}) |
                             (is_q4_head ? static_cast<uint16_t>(k_step_mtp_q4_head) : uint16_t{0}) |
                             static_cast<uint16_t>(k_step_mtp_early_stop) | shortlist_flag;
                 key.mtp_steps = (d == 0) ? uint8_t{0} : static_cast<uint8_t>(1 + (d & 1));
                 key.dsa_horizon_bucket = h_bucket;
-                rt_.run_or_replay_step(key, [&](nn::Ctx& c) {
-                    emit_single_step(c, dev_step_tok_, h_in, 1, base_kv_pos + d, dev_step_pos_,
-                                     false, sparse, dev_step_h_[(d + 1) & 1], dev_logits_, nullptr,
-                                     false, &step_head, dsa_horizon);
-                });
+                rt_.run_or_replay_step(key, emit_step);
             } else {
                 nn::Ctx c = nn::Ctx::over(rt_.state().decode_scratch.data(),
                                           rt_.state().decode_scratch.capacity_bytes(), stream);
-                emit_single_step(c, dev_step_tok_, h_in, 1, base_kv_pos + d, dev_step_pos_, false,
-                                 sparse, dev_step_h_[(d + 1) & 1], dev_logits_, nullptr, false,
-                                 &step_head, dsa_horizon);
+                emit_step(c);
             }
-            kernels_nc::argmax_and_max_prob_f32(dev_logits_, step_head.rows, dev_prop_tokens_ + d,
-                                                dev_step_prob_, stream);
-            CUDA_CHECK(cudaMemcpyAsync(rt_.state().host_out_token_pinned, dev_prop_tokens_ + d,
-                                       sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(host_step_prob_, dev_step_prob_, sizeof(float),
+            CUDA_CHECK(cudaMemcpyAsync(host_step_out_, dev_step_out_, sizeof(StepOutHost),
                                        cudaMemcpyDeviceToHost, stream));
             cuda::sync_download(stream);
-            cur_tok = *rt_.state().host_out_token_pinned;
-            const float p_j = *host_step_prob_;
-            cum_p *= p_j;
+            const auto step_t1 = std::chrono::steady_clock::now();
+            const double step_ms =
+                std::chrono::duration<double, std::milli>(step_t1 - step_t0).count();
+            if (rt_.step_graph_captures() == cap_before && step_ms > 0.0) {
+                spent_draft_ms += step_ms;
+                ++timed_steps;
+            }
+            cur_tok = host_step_out_->tok;
+            const float p_j = host_step_out_->prob;
+            host_prop_tokens_[static_cast<std::size_t>(actual_steps)] = cur_tok;
+            last_step_probs_[static_cast<std::size_t>(actual_steps)] = p_j;
             ++actual_steps;
-            if (p_j < min_confidence_ || cum_p < min_confidence_) break;
+            if (explicit_min_conf) {
+                cum_p *= p_j;
+                if (p_j < min_confidence_ || cum_p < min_confidence_) break;
+            } else {
+                const double q_j = policy_->chain_chance_rate(d, p_j);
+                run_prob *= q_j;
+                exp_tokens += run_prob;
+                if (!policy_->should_continue_chain(actual_steps, steps, actual_steps + 1,
+                                                    actual_steps + 2, exp_tokens, run_prob,
+                                                    spent_draft_ms, deterministic_policy_)) {
+                    break;
+                }
+            }
+        }
+        last_step_prob_count_ = actual_steps;
+        last_draft_step_ms_ =
+            (timed_steps > 0) ? (spent_draft_ms / static_cast<double>(timed_steps)) : 0.0;
+        if (actual_steps > 0) {
+            HostStepSlot& out_slot = next_host_stage();
+            std::copy_n(host_prop_tokens_.data(), actual_steps, out_slot.tok);
+            CUDA_CHECK(cudaMemcpyAsync(dev_prop_tokens_, out_slot.tok,
+                                       static_cast<std::size_t>(actual_steps) * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream));
         }
         last_propose_kv_pos_ = base_kv_pos;
         last_propose_anchor_ = anchor_token;
@@ -638,8 +692,7 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
         return actual_steps;
     }
 
-    const bool greedy = (temperature <= 0.0f);
-    const bool use_pruned_d0 = greedy && rt_.state().pruned_unembed.ready;
+    const bool use_pruned_d0 = greedy && has_pruned;
     const weights::Dense* head_d0 = nullptr;
     const weights::Dense* head_d1 = nullptr;
     bool use_pruned_d1 = use_pruned_d0;

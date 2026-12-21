@@ -741,17 +741,19 @@ MtpDrafter::MtpDrafter(NemochonkRuntime& rt, const draft::Settings& settings, in
     : rt_(rt),
       weights_(load_mtp_weights(rt, settings, rt.stream())),
       kv_fmt_(resolve_mtp_kv_format(rt.kv_format(), rt.facts().has_fp8)) {
+    constexpr int k_mtp_calibrated_max_depth = 6;
+    const int base_depth = weights_->cfg.depth > 0 ? weights_->cfg.depth : k_mtp_default_depth;
     const int req_depth =
         settings.max_tokens_explicit && settings.max_tokens > 0
             ? settings.max_tokens
-            : (weights_->cfg.depth > 0 ? weights_->cfg.depth : k_mtp_default_depth);
+            : std::max(base_depth, k_mtp_calibrated_max_depth);
     max_steps_ = std::clamp(req_depth, 1, k_max_decode_m - 1);
     if (!settings.max_tokens_explicit && settings.max_verify_nodes >= 2) {
         max_steps_ = std::min(max_steps_, settings.max_verify_nodes - 1);
     }
     initial_steps_ = (settings.initial_mtp_depth > 0 && !settings.max_tokens_explicit)
                          ? std::clamp(settings.initial_mtp_depth, 1, max_steps_)
-                         : max_steps_;
+                         : std::clamp(base_depth, 1, max_steps_);
     active_steps_ = initial_steps_;
     max_tokens_explicit_ = settings.max_tokens_explicit;
     min_confidence_ = settings.min_confidence;
@@ -793,7 +795,7 @@ void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
     Bump ib;
     const std::size_t ptok_off = model::bump_offset(ib, k_max_decode_m * sizeof(int32_t));
     const std::size_t pcnt_off = model::bump_offset(ib, sizeof(int32_t));
-    const std::size_t prob_off = model::bump_offset(ib, sizeof(float));
+    const std::size_t sout_off = model::bump_offset(ib, sizeof(StepOutHost));
     const std::size_t lh_off =
         model::bump_offset(ib, static_cast<std::size_t>(m.hidden) * sizeof(uint16_t));
     const std::size_t clh_off =
@@ -811,7 +813,9 @@ void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
     auto* ibase = static_cast<std::byte*>(io_arena_.data());
     dev_prop_tokens_ = reinterpret_cast<int32_t*>(ibase + ptok_off);
     dev_prop_count_ = reinterpret_cast<int32_t*>(ibase + pcnt_off);
-    dev_step_prob_ = reinterpret_cast<float*>(ibase + prob_off);
+    dev_step_out_ = reinterpret_cast<StepOutHost*>(ibase + sout_off);
+    dev_step_tok_out_ = &dev_step_out_->tok;
+    dev_step_prob_ = &dev_step_out_->prob;
     dev_last_h_ = reinterpret_cast<__nv_bfloat16*>(ibase + lh_off);
     dev_ckpt_last_h_ = reinterpret_cast<__nv_bfloat16*>(ibase + clh_off);
     dev_step_h_[0] = reinterpret_cast<__nv_bfloat16*>(ibase + sh0_off);
@@ -822,14 +826,14 @@ void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
 
     const std::size_t h_stage_b =
         math::align_up(sizeof(HostStepSlot) * k_host_stage_slots, k_align);
-    const std::size_t h_prob_b = math::align_up(sizeof(float), k_align);
-    auto hpin = cuda::try_pin(h_stage_b + h_prob_b);
+    const std::size_t h_out_b = math::align_up(sizeof(StepOutHost), k_align);
+    auto hpin = cuda::try_pin(h_stage_b + h_out_b);
     SEPPIA_CHECK(hpin.has_value(), "nemochonk::mtp: failed to pin host IO buffer");
     host_io_pinned_ = std::move(*hpin);
     auto* hp = static_cast<std::byte*>(host_io_pinned_.data());
     host_stage_ = reinterpret_cast<HostStepSlot*>(hp);
     host_stage_idx_ = 0;
-    host_step_prob_ = reinterpret_cast<float*>(hp + h_stage_b);
+    host_step_out_ = reinterpret_cast<StepOutHost*>(hp + h_stage_b);
     cuda::sync_setup(stream);
 }
 

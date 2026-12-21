@@ -96,6 +96,7 @@ class DraftPolicy {
     static constexpr double k_batch_breakeven_margin = 1.02;
     static constexpr int k_batch_breakeven_streak = 4;
     static constexpr int k_batch_breakeven_cooldown = 32;
+    static constexpr double k_prior_chain_step_frac = 0.15;
 
     explicit DraftPolicy(bool has_offloaded_experts = false) noexcept;
 
@@ -103,7 +104,8 @@ class DraftPolicy {
     void reset() noexcept;
 
     double cost_ms(int rows) const noexcept;
-    double chance_rate(float prob) const noexcept;
+    double chain_chance_rate(int depth, float prob) const noexcept;
+    double best_chained_rate() const noexcept;
     bool is_unmeasured(int rows) const noexcept;
     bool is_configured() const noexcept { return is_configured_; }
 
@@ -116,9 +118,13 @@ class DraftPolicy {
     bool should_commit_solo_cascade(float exp_tokens_8, float exp_tokens_cascade,
                                     int cascade_bucket_rows,
                                     bool deterministic = false) const noexcept;
+    bool should_continue_chain(int cur_depth, int max_depth, int cur_verify_rows,
+                               int next_verify_rows, double exp_tokens, double run_prob,
+                               double spent_draft_ms, bool deterministic = false) const noexcept;
 
     void observe_cost(int rows, double round_ms) noexcept;
-    void observe_chances(std::span<const float> step_probs, int accepted_drafts) noexcept;
+    void observe_chain(std::span<const float> step_probs, int accepted_drafts,
+                       double draft_step_ms) noexcept;
     void observe_batch_tree_accept(int tree_nodes, double mean_accepted_drafts_per_slot) noexcept;
     void observe_batch_spec_round(int active_slots, int committed_tokens, double round_ms) noexcept;
     void observe_batch_plain_round(int active_slots, double round_ms) noexcept;
@@ -144,8 +150,9 @@ class DraftPolicy {
     std::array<double, k_max_rows + 1> base_cost_{};
     std::array<double, k_max_rows + 1> base_samples_{};
     std::array<int64_t, k_max_rows + 1> seen_round_{};
-    std::array<double, k_chance_bins> chance_ok_{};
-    std::array<double, k_chance_bins> chance_trials_{};
+    std::array<std::array<double, k_chance_bins>, 2> chance_ok_{};
+    std::array<std::array<double, k_chance_bins>, 2> chance_trials_{};
+    double chain_step_ms_ = 0.0;
     std::array<double, k_batch_tree_slots> tree_accept_ema_{};
     std::array<double, k_batch_tree_slots> tree_accept_samples_{};
     int batch_low_breakeven_streak_ = 0;

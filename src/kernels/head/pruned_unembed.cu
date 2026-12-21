@@ -45,6 +45,8 @@ struct alignas(256) ScratchHeader {
     unsigned long long best_packed[k_max_batch_rows];
     float cta_cand_est[k_max_batch_rows][k_max_ctas];
     int32_t cta_cand_row[k_max_batch_rows][k_max_ctas];
+    float cta_lse_m[k_max_batch_rows][k_max_ctas];
+    float cta_lse_z[k_max_batch_rows][k_max_ctas];
     float seed_topk_vals[k_max_batch_rows][k_max_top_k];
     int32_t seed_topk_ids[k_max_batch_rows][k_max_top_k];
     uint32_t surv2_count;
@@ -219,6 +221,46 @@ __device__ __forceinline__ float apply_softcap(float v, float softcap) {
         return (r == 0.0f) ? 0.0f : r;
     }
     return normalize_zero(v);
+}
+
+struct LseState {
+    float m;
+    float z;
+};
+
+__device__ __forceinline__ LseState make_empty_lse() { return LseState{-CUDART_INF_F, 0.0f}; }
+
+__device__ __forceinline__ float unpack_argmax_score(uint64_t packed) {
+    const uint32_t k = static_cast<uint32_t>(packed >> 32);
+    const uint32_t u = (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k;
+    return __uint_as_float(u);
+}
+
+__device__ __forceinline__ void lse_merge(LseState& a, LseState b) {
+    if (b.z <= 0.0f) return;
+    if (a.z <= 0.0f) {
+        a = b;
+        return;
+    }
+    if (b.m > a.m) {
+        a.z = fmaf(a.z, __expf(a.m - b.m), b.z);
+        a.m = b.m;
+    } else {
+        a.z = fmaf(b.z, __expf(b.m - a.m), a.z);
+    }
+}
+
+__device__ __forceinline__ void lse_update(LseState& a, float v) {
+    if (isfinite(v)) lse_merge(a, LseState{v, 1.0f});
+}
+
+template <int k_stride = 1>
+__device__ __forceinline__ void lse_warp_reduce(LseState& a) {
+#pragma unroll
+    for (int off = 16; off >= k_stride; off >>= 1) {
+        lse_merge(a, LseState{__shfl_xor_sync(0xFFFFFFFFu, a.m, off),
+                              __shfl_xor_sync(0xFFFFFFFFu, a.z, off)});
+    }
 }
 
 __device__ __forceinline__ float bf16_prev(float x) {
@@ -1139,10 +1181,19 @@ __device__ __forceinline__ void emit_warp_survivors(bool keep, int32_t row, uint
     }
 }
 
+__device__ __forceinline__ void store_cta_lse(const LseState* wl, ScratchHeader* hdr, int m) {
+    LseState c = make_empty_lse();
+#pragma unroll
+    for (int w = 0; w < 8; ++w) lse_merge(c, wl[w]);
+    hdr->cta_lse_m[m][blockIdx.x] = c.m;
+    hdr->cta_lse_z[m][blockIdx.x] = c.z;
+}
+
+template <bool EmitProb>
 __device__ __forceinline__ void finish_pass1_m1_row(
     int t, int ra, int rb, int rows, float d0a, float d1a, float d0b, float d1b,
     const float2* __restrict__ meta01, float* __restrict__ est_buf, float& best_e,
-    int32_t& best_r) {
+    int32_t& best_r, float mu_h, float softcap, LseState& lse) {
     if (!((t == 0 && ra < rows) || (t == 1 && rb < rows))) return;
     const int r = (t == 0) ? ra : rb;
     const float d0 = (t == 0) ? d0a : d0b;
@@ -1154,24 +1205,41 @@ __device__ __forceinline__ void finish_pass1_m1_row(
         best_e = e2;
         best_r = r;
     }
+    if constexpr (EmitProb) {
+        lse_update(lse, apply_softcap(e2 + mu_h, softcap));
+    } else {
+        (void)mu_h;
+        (void)softcap;
+        (void)lse;
+    }
 }
 
+template <bool EmitProb>
 __device__ __forceinline__ void finalize_cta_best_m1(float best_e, int32_t best_r, int warp,
                                                      int lane, float (&warp_e)[8],
-                                                     int32_t (&warp_r)[8], ScratchHeader* hdr) {
+                                                     int32_t (&warp_r)[8], LseState lse,
+                                                     LseState* warp_lse, ScratchHeader* hdr) {
     warp_reduce_best(best_e, best_r);
+    if constexpr (EmitProb) lse_warp_reduce<1>(lse);
     if (lane == 0) {
         warp_e[warp] = best_e;
         warp_r[warp] = best_r;
+        if constexpr (EmitProb) warp_lse[warp] = lse;
     }
     __syncthreads();
-    if (warp == 0 && lane == 0) store_cta_best(warp_e, warp_r, hdr, 0);
+    if (warp == 0 && lane == 0) {
+        store_cta_best(warp_e, warp_r, hdr, 0);
+        if constexpr (EmitProb) store_cta_lse(warp_lse, hdr, 0);
+    }
+    if constexpr (!EmitProb) (void)warp_lse;
 }
 
+template <bool EmitProb = false>
 __device__ __forceinline__ void finish_pass1_m_row_s8(
     int r, int m, int rows, const float2& m01, float a2, int32_t c0_hi, int32_t c0_lo,
     int32_t c1_hi, int32_t c1_lo, int32_t c2_hi, int32_t c2_lo, int32_t sq, float dlt,
-    float* __restrict__ est_buf, float& best_e, int32_t& best_r) {
+    float* __restrict__ est_buf, float& best_e, int32_t& best_r, float mu_h = 0.0f,
+    float softcap = 0.0f, LseState* lse = nullptr) {
     const float d0 = finish_s8_dot(c0_hi, c0_lo, sq, dlt);
     const float d1 = finish_s8_dot(c1_hi, c1_lo, sq, dlt);
     const float d2 = finish_s8_dot(c2_hi, c2_lo, sq, dlt);
@@ -1180,6 +1248,13 @@ __device__ __forceinline__ void finish_pass1_m_row_s8(
     if (e > best_e) {
         best_e = e;
         best_r = r;
+    }
+    if constexpr (EmitProb) {
+        lse_update(*lse, apply_softcap(e + mu_h, softcap));
+    } else {
+        (void)mu_h;
+        (void)softcap;
+        (void)lse;
     }
 }
 
@@ -1219,20 +1294,22 @@ __device__ __forceinline__ bool eval_refine3_row(const float4& m3, float d3, flo
     return fmaf(m3.x, d3, est) + fmaf(m3.y, hhn, m3.z * heps) >= thr;
 }
 
-template <int H>
-__global__ void __launch_bounds__(256, 4)
+template <int H, bool EmitProb>
+__global__ void __launch_bounds__(256, EmitProb ? 2 : 4)
 pass1_plane01_b1_m1_kernel(const uint4* __restrict__ plane01, const float2* __restrict__ meta01,
-                           int rows, int cols, ScratchHeader* __restrict__ hdr,
+                           int rows, int cols, float softcap, ScratchHeader* __restrict__ hdr,
                            float* __restrict__ est_buf) {
     constexpr int k_htiles_cap = (H > 0) ? (H / 256) : k_max_k_tiles;
     const int htiles = (H > 0) ? (H / 256) : (cols >> 8);
     __shared__ uint4 b_smem[k_htiles_cap][32];
     __shared__ float warp_e[8];
     __shared__ int32_t warp_r[8];
+    __shared__ LseState warp_lse[EmitProb ? 8 : 1];
 
     load_b_smem(hdr, 1, htiles, &b_smem[0][0]);
 
     const float dlt = hdr->h_delta[0];
+    const float mu_h = EmitProb ? hdr->mu_dot_h[0] : 0.0f;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int g = lane >> 2;
@@ -1241,6 +1318,7 @@ pass1_plane01_b1_m1_kernel(const uint4* __restrict__ plane01, const float2* __re
 
     float best_e = -CUDART_INF_F;
     int32_t best_r = -1;
+    LseState lse = make_empty_lse();
 
     const int n_tiles = (rows + 15) >> 4;
     const int step_tiles = static_cast<int>(gridDim.x) * 8;
@@ -1284,17 +1362,18 @@ pass1_plane01_b1_m1_kernel(const uint4* __restrict__ plane01, const float2* __re
         const float d0b = finish_b16_dot<H>(fold_b16_lane(c0_lo, c0_hi, 2, t), dlt, cols);
         const float d1b = finish_b16_dot<H>(fold_b16_lane(c1_lo, c1_hi, 2, t), dlt, cols);
 
-        finish_pass1_m1_row(t, ra, rb, rows, d0a, d1a, d0b, d1b, meta01, est_buf, best_e, best_r);
+        finish_pass1_m1_row<EmitProb>(t, ra, rb, rows, d0a, d1a, d0b, d1b, meta01, est_buf, best_e,
+                                      best_r, mu_h, softcap, lse);
     }
 
-    finalize_cta_best_m1(best_e, best_r, warp, lane, warp_e, warp_r, hdr);
+    finalize_cta_best_m1<EmitProb>(best_e, best_r, warp, lane, warp_e, warp_r, lse, warp_lse, hdr);
 }
 
-template <int H, int k_m_cap>
+template <int H, int k_m_cap, bool EmitProb>
 __global__ void __launch_bounds__(256)
 pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
                          const uint2* __restrict__ plane2, const float2* __restrict__ meta01,
-                         const float* __restrict__ meta2, int rows, int cols,
+                         const float* __restrict__ meta2, int rows, int cols, float softcap,
                          ScratchHeader* __restrict__ hdr, float* __restrict__ est_buf) {
     constexpr int k_htiles_cap = (H > 0) ? (H / 256) : k_max_k_tiles;
     constexpr bool k_use_bsmem =
@@ -1304,10 +1383,15 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
     const int htiles = (H > 0) ? (H / 256) : (cols >> 8);
     __shared__ uint4 b_smem[k_sm_n];
     __shared__ float delta_s[k_m_cap];
+    __shared__ float mu_h_s[EmitProb ? k_m_cap : 1];
     __shared__ float warp_e[k_m_cap][8];
     __shared__ int32_t warp_r[k_m_cap][8];
+    __shared__ LseState warp_lse[EmitProb ? k_m_cap : 1][8];
 
-    if (static_cast<int>(threadIdx.x) < m_count) delta_s[threadIdx.x] = hdr->h_delta[threadIdx.x];
+    if (static_cast<int>(threadIdx.x) < m_count) {
+        delta_s[threadIdx.x] = hdr->h_delta[threadIdx.x];
+        if constexpr (EmitProb) mu_h_s[threadIdx.x] = hdr->mu_dot_h[threadIdx.x];
+    }
     if constexpr (k_use_bsmem) {
         load_b_smem(hdr, m_count, htiles, b_smem);
     } else {
@@ -1322,10 +1406,12 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
 
     float best_e[k_m_cap];
     int32_t best_r[k_m_cap];
+    LseState lse[EmitProb ? k_m_cap : 1];
 #pragma unroll
     for (int m = 0; m < k_m_cap; ++m) {
         best_e[m] = -CUDART_INF_F;
         best_r[m] = -1;
+        if constexpr (EmitProb) lse[m] = make_empty_lse();
     }
 
     const int n_tiles = (rows + 15) >> 4;
@@ -1411,6 +1497,11 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
                         best_e[m] = e;
                         best_r[m] = r;
                     }
+                    if constexpr (EmitProb) {
+                        lse_update(lse[m], apply_softcap(e + mu_h_s[m], softcap));
+                    } else {
+                        (void)softcap;
+                    }
                 }
             }
         }
@@ -1422,31 +1513,42 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
             float be = best_e[m];
             int32_t br = best_r[m];
             warp_reduce_best(be, br);
+            LseState lm = make_empty_lse();
+            if constexpr (EmitProb) {
+                lm = lse[m];
+                lse_warp_reduce<1>(lm);
+            }
             if (lane == 0) {
                 warp_e[m][warp] = be;
                 warp_r[m][warp] = br;
+                if constexpr (EmitProb) warp_lse[m][warp] = lm;
             }
         }
     }
     __syncthreads();
 
-    if (warp == 0 && lane < m_count) store_cta_best(warp_e[lane], warp_r[lane], hdr, lane);
+    if (warp == 0 && lane < m_count) {
+        store_cta_best(warp_e[lane], warp_r[lane], hdr, lane);
+        if constexpr (EmitProb) store_cta_lse(warp_lse[lane], hdr, lane);
+    }
 }
 
-template <int H>
+template <int H, bool EmitProb>
 __global__ void __launch_bounds__(256)
 pass1_plane01_s8_m1_kernel(const uint4* __restrict__ plane01, const float2* __restrict__ meta01,
-                           int rows, int cols, ScratchHeader* __restrict__ hdr,
+                           int rows, int cols, float softcap, ScratchHeader* __restrict__ hdr,
                            float* __restrict__ est_buf) {
     constexpr int k_htiles_cap = (H > 0) ? (H / 256) : k_max_k_tiles;
     const int htiles = (H > 0) ? (H / 256) : (cols >> 8);
     __shared__ uint2 b_smem[1][k_htiles_cap][8][8];
     __shared__ float warp_e[8];
     __shared__ int32_t warp_r[8];
+    __shared__ LseState warp_lse[EmitProb ? 8 : 1];
 
     load_b_s8_smem<k_htiles_cap, 1, 8>(hdr, htiles, b_smem);
 
     const float dlt = hdr->h_delta[0];
+    const float mu_h = EmitProb ? hdr->mu_dot_h[0] : 0.0f;
     const int32_t sum_q = hdr->h_sum_q[0];
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -1456,6 +1558,7 @@ pass1_plane01_s8_m1_kernel(const uint4* __restrict__ plane01, const float2* __re
 
     float best_e = -CUDART_INF_F;
     int32_t best_r = -1;
+    LseState lse = make_empty_lse();
 
     const int n_tiles = (rows + 15) >> 4;
     const int step_tiles = static_cast<int>(gridDim.x) * 8;
@@ -1496,17 +1599,18 @@ pass1_plane01_s8_m1_kernel(const uint4* __restrict__ plane01, const float2* __re
         const float d0b = __shfl_sync(0xFFFFFFFFu, finish_s8_dot(c0[2], c0[3], sum_q, dlt), g * 4);
         const float d1b = __shfl_sync(0xFFFFFFFFu, finish_s8_dot(c1[2], c1[3], sum_q, dlt), g * 4);
 
-        finish_pass1_m1_row(t, ra, rb, rows, d0a, d1a, d0b, d1b, meta01, est_buf, best_e, best_r);
+        finish_pass1_m1_row<EmitProb>(t, ra, rb, rows, d0a, d1a, d0b, d1b, meta01, est_buf, best_e,
+                                      best_r, mu_h, softcap, lse);
     }
 
-    finalize_cta_best_m1(best_e, best_r, warp, lane, warp_e, warp_r, hdr);
+    finalize_cta_best_m1<EmitProb>(best_e, best_r, warp, lane, warp_e, warp_r, lse, warp_lse, hdr);
 }
 
-template <int H, int k_m_cap>
+template <int H, int k_m_cap, bool EmitProb>
 __global__ void __launch_bounds__(256)
 pass1_plane012_s8_kernel(int m_count, const uint4* __restrict__ plane01,
                          const uint2* __restrict__ plane2, const float2* __restrict__ meta01,
-                         const float* __restrict__ meta2, int rows, int cols,
+                         const float* __restrict__ meta2, int rows, int cols, float softcap,
                          ScratchHeader* __restrict__ hdr, float* __restrict__ est_buf) {
     constexpr bool k_use_bsmem = (H > 0 && H <= 2304);
     constexpr int k_mg = (k_m_cap + 3) / 4;
@@ -1516,12 +1620,15 @@ pass1_plane012_s8_kernel(int m_count, const uint4* __restrict__ plane01,
     __shared__ uint2 b_smem[k_sm_mg][k_sm_t][8][32];
     __shared__ float delta_s[k_m_cap];
     __shared__ int32_t sum_q_s[k_m_cap];
+    __shared__ float mu_h_s[EmitProb ? k_m_cap : 1];
     __shared__ float warp_e[k_m_cap][8];
     __shared__ int32_t warp_r[k_m_cap][8];
+    __shared__ LseState warp_lse[EmitProb ? k_m_cap : 1][8];
 
     if (static_cast<int>(threadIdx.x) < m_count) {
         delta_s[threadIdx.x] = hdr->h_delta[threadIdx.x];
         sum_q_s[threadIdx.x] = hdr->h_sum_q[threadIdx.x];
+        if constexpr (EmitProb) mu_h_s[threadIdx.x] = hdr->mu_dot_h[threadIdx.x];
     }
     if constexpr (k_use_bsmem) {
         load_b_s8_smem<k_sm_t, k_sm_mg, 32>(hdr, htiles, b_smem);
@@ -1538,10 +1645,12 @@ pass1_plane012_s8_kernel(int m_count, const uint4* __restrict__ plane01,
 
     float best_e[k_mg];
     int32_t best_r[k_mg];
+    LseState lse[EmitProb ? k_mg : 1];
 #pragma unroll
     for (int grp = 0; grp < k_mg; ++grp) {
         best_e[grp] = -CUDART_INF_F;
         best_r[grp] = -1;
+        if constexpr (EmitProb) lse[grp] = make_empty_lse();
     }
 
     const int n_tiles = (rows + 15) >> 4;
@@ -1608,15 +1717,23 @@ pass1_plane012_s8_kernel(int m_count, const uint4* __restrict__ plane01,
             if (m < m_count) {
                 const float dlt = delta_s[m];
                 const int32_t sq = sum_q_s[m];
+                float mu_h = 0.0f;
+                LseState* ls = nullptr;
+                if constexpr (EmitProb) {
+                    mu_h = mu_h_s[m];
+                    ls = &lse[grp];
+                }
                 if (la) {
-                    finish_pass1_m_row_s8(ra, m, rows, m01a, a2a, c0[grp][0], c0[grp][1],
-                                          c1[grp][0], c1[grp][1], c2[grp][0], c2[grp][1], sq, dlt,
-                                          est_buf, best_e[grp], best_r[grp]);
+                    finish_pass1_m_row_s8<EmitProb>(
+                        ra, m, rows, m01a, a2a, c0[grp][0], c0[grp][1], c1[grp][0], c1[grp][1],
+                        c2[grp][0], c2[grp][1], sq, dlt, est_buf, best_e[grp], best_r[grp], mu_h,
+                        softcap, ls);
                 }
                 if (lb) {
-                    finish_pass1_m_row_s8(rb, m, rows, m01b, a2b, c0[grp][2], c0[grp][3],
-                                          c1[grp][2], c1[grp][3], c2[grp][2], c2[grp][3], sq, dlt,
-                                          est_buf, best_e[grp], best_r[grp]);
+                    finish_pass1_m_row_s8<EmitProb>(
+                        rb, m, rows, m01b, a2b, c0[grp][2], c0[grp][3], c1[grp][2], c1[grp][3],
+                        c2[grp][2], c2[grp][3], sq, dlt, est_buf, best_e[grp], best_r[grp], mu_h,
+                        softcap, ls);
                 }
             }
         }
@@ -1627,15 +1744,24 @@ pass1_plane012_s8_kernel(int m_count, const uint4* __restrict__ plane01,
         float be = best_e[grp];
         int32_t br = best_r[grp];
         warp_reduce_best<4>(be, br);
+        LseState lm = make_empty_lse();
+        if constexpr (EmitProb) {
+            lm = lse[grp];
+            lse_warp_reduce<4>(lm);
+        }
         const int m = grp * 4 + t;
         if (g == 0 && m < m_count) {
             warp_e[m][warp] = be;
             warp_r[m][warp] = br;
+            if constexpr (EmitProb) warp_lse[m][warp] = lm;
         }
     }
     __syncthreads();
 
-    if (warp == 0 && lane < m_count) store_cta_best(warp_e[lane], warp_r[lane], hdr, lane);
+    if (warp == 0 && lane < m_count) {
+        store_cta_best(warp_e[lane], warp_r[lane], hdr, lane);
+        if constexpr (EmitProb) store_cta_lse(warp_lse[lane], hdr, lane);
+    }
 }
 
 template <int H, int k_m_per_warp>
@@ -2671,7 +2797,8 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, we
                        float softcap, ScratchHeader* __restrict__ hdr,
                        const int32_t* __restrict__ surv4_rows,
                        const uint32_t* __restrict__ surv4_masks, int32_t* __restrict__ out,
-                       Stats* __restrict__ stats_dev) {
+                       Stats* __restrict__ stats_dev, int pass1_ctas,
+                       float* __restrict__ max_prob_out) {
     __shared__ unsigned long long cta_best[k_max_batch_rows];
     __shared__ uint8_t s_am[8][k_max_batch_rows];
     __shared__ float s_acc[8][k_max_batch_rows];
@@ -2758,6 +2885,40 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, we
         out[m] = (bp == 0ull || !isfinite(hdr->h_norm[m]))
                      ? -1
                      : static_cast<int32_t>(unpack_argmax_index(bp));
+    }
+    if (max_prob_out != nullptr) {
+        for (int r = wid; r < m_count; r += 8) {
+            const unsigned long long bp = __ldcg(&hdr->best_packed[r]);
+            const float hn = hdr->h_norm[r];
+            if (bp == 0ull || !isfinite(hn)) {
+                if (lane == 0) max_prob_out[r] = 0.0f;
+                continue;
+            }
+            if (hn == 0.0f) {
+                if (lane == 0) max_prob_out[r] = 1.0f / static_cast<float>(w.rows);
+                continue;
+            }
+            LseState loc = make_empty_lse();
+            for (int c = lane; c < pass1_ctas; c += 32) {
+                lse_merge(loc, LseState{hdr->cta_lse_m[r][c], hdr->cta_lse_z[r][c]});
+            }
+            lse_warp_reduce<1>(loc);
+            if (lane == 0) {
+                const float exact_best = unpack_argmax_score(bp);
+                if (!isfinite(exact_best) || loc.z <= 0.0f || !isfinite(loc.m) ||
+                    !isfinite(loc.z)) {
+                    max_prob_out[r] = 0.0f;
+                } else {
+                    const float other = fmaxf(loc.z - 1.0f, 0.0f);
+                    float p = 1.0f;
+                    if (other > 0.0f) {
+                        const float scaled = other * __expf(loc.m - exact_best);
+                        p = isfinite(scaled) ? (1.0f / (1.0f + scaled)) : 0.0f;
+                    }
+                    max_prob_out[r] = isfinite(p) ? fminf(fmaxf(p, 0.0f), 1.0f) : 0.0f;
+                }
+            }
+        }
     }
     if (threadIdx.x == 0 && stats_dev != nullptr) {
         stats_dev->surv2_rows = (m_count == 1) ? hdr->surv2_count : static_cast<uint32_t>(w.rows);
@@ -3230,19 +3391,19 @@ void dispatch_h(int cols, Fn&& fn) {
     }
 }
 
-template <int H, int k_m_cap>
-void launch_pass1_m(int m, int pass1_ctas, bool use_s8, const Index& idx,
+template <int H, int k_m_cap, bool EmitProb>
+void launch_pass1_m(int m, int pass1_ctas, bool use_s8, float softcap, const Index& idx,
                     const ScratchView& sv, Stream stream) {
     const auto* p01 = reinterpret_cast<const uint4*>(idx.plane01);
     const auto* p2 = reinterpret_cast<const uint2*>(idx.plane2);
     const auto* m01 = reinterpret_cast<const float2*>(idx.meta01);
     const dim3 grid(static_cast<unsigned>(pass1_ctas));
     if (use_s8) {
-        pass1_plane012_s8_kernel<H, k_m_cap><<<grid, 256, 0, stream>>>(
-            m, p01, p2, m01, idx.meta2, idx.rows, idx.cols, sv.hdr, sv.est);
+        pass1_plane012_s8_kernel<H, k_m_cap, EmitProb><<<grid, 256, 0, stream>>>(
+            m, p01, p2, m01, idx.meta2, idx.rows, idx.cols, softcap, sv.hdr, sv.est);
     } else {
-        pass1_plane012_b1_kernel<H, k_m_cap><<<grid, 256, 0, stream>>>(
-            m, p01, p2, m01, idx.meta2, idx.rows, idx.cols, sv.hdr, sv.est);
+        pass1_plane012_b1_kernel<H, k_m_cap, EmitProb><<<grid, 256, 0, stream>>>(
+            m, p01, p2, m01, idx.meta2, idx.rows, idx.cols, softcap, sv.hdr, sv.est);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -3286,12 +3447,12 @@ void launch_seed_step(unsigned blocks, const __nv_bfloat16* x_bf16, const weight
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <int H, bool IsTopK, int k_m_cap>
+template <int H, bool IsTopK, int k_m_cap, bool EmitProb>
 void launch_multi_stages(const __nv_bfloat16* x_bf16, int m, int pass1_ctas, int n_cands,
                          bool use_s8, int top_k, float softcap, bool round_bf16_out,
                          const weights::Dense& w, const Index& idx, unsigned filter_grid,
                          const ScratchView& sv, Stream stream) {
-    launch_pass1_m<H, k_m_cap>(m, pass1_ctas, use_s8, idx, sv, stream);
+    launch_pass1_m<H, k_m_cap, EmitProb>(m, pass1_ctas, use_s8, softcap, idx, sv, stream);
     launch_seed_step<IsTopK>(static_cast<unsigned>(m), x_bf16, w, n_cands, top_k, softcap,
                              round_bf16_out, sv, stream);
     filter_kernel<3><<<filter_grid, 256, 0, stream>>>(
@@ -3300,7 +3461,7 @@ void launch_multi_stages(const __nv_bfloat16* x_bf16, int m, int pass1_ctas, int
     launch_refine3<H, k_m_cap>(m, pass1_ctas, use_s8, idx, sv, stream);
 }
 
-template <int H, bool IsTopK>
+template <int H, bool IsTopK, bool EmitProb>
 void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float softcap,
                        bool round_bf16_out, const weights::Dense& w, const Index& idx,
                        int32_t* ids_out, float* vals_out, const ScratchView& sv, Stream stream,
@@ -3329,11 +3490,11 @@ void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float soft
         const dim3 grid(static_cast<unsigned>(pass1_ctas));
 
         if (use_s8) {
-            pass1_plane01_s8_m1_kernel<H><<<grid, 256, 0, stream>>>(
-                p01, m01, rows, idx.cols, sv.hdr, sv.est);
+            pass1_plane01_s8_m1_kernel<H, EmitProb><<<grid, 256, 0, stream>>>(
+                p01, m01, rows, idx.cols, softcap, sv.hdr, sv.est);
         } else {
-            pass1_plane01_b1_m1_kernel<H><<<grid, 256, 0, stream>>>(
-                p01, m01, rows, idx.cols, sv.hdr, sv.est);
+            pass1_plane01_b1_m1_kernel<H, EmitProb><<<grid, 256, 0, stream>>>(
+                p01, m01, rows, idx.cols, softcap, sv.hdr, sv.est);
         }
         CUDA_CHECK(cudaGetLastError());
 
@@ -3357,15 +3518,18 @@ void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float soft
 
         launch_refine3<H, 1>(1, pass1_ctas, use_s8, idx, sv, stream);
     } else if (m == 2) {
-        launch_multi_stages<H, IsTopK, 2>(x_bf16, m, pass1_ctas, n_cands, use_s8, top_k, softcap,
-                                          round_bf16_out, w, idx, filter_grid, sv, stream);
+        launch_multi_stages<H, IsTopK, 2, EmitProb>(x_bf16, m, pass1_ctas, n_cands, use_s8, top_k,
+                                                    softcap, round_bf16_out, w, idx, filter_grid,
+                                                    sv, stream);
     } else if (m <= 4) {
-        launch_multi_stages<H, IsTopK, 4>(x_bf16, m, pass1_ctas, n_cands, use_s8, top_k, softcap,
-                                          round_bf16_out, w, idx, filter_grid, sv, stream);
+        launch_multi_stages<H, IsTopK, 4, EmitProb>(x_bf16, m, pass1_ctas, n_cands, use_s8, top_k,
+                                                    softcap, round_bf16_out, w, idx, filter_grid,
+                                                    sv, stream);
     } else if (m <= k_max_rows) {
-        launch_multi_stages<H, IsTopK, 8>(x_bf16, m, pass1_ctas, n_cands, use_s8, top_k, softcap,
-                                          round_bf16_out, w, idx, filter_grid, sv, stream);
-    } else {
+        launch_multi_stages<H, IsTopK, 8, EmitProb>(x_bf16, m, pass1_ctas, n_cands, use_s8, top_k,
+                                                    softcap, round_bf16_out, w, idx, filter_grid,
+                                                    sv, stream);
+    } else if constexpr (!EmitProb) {
         const auto* p01 = reinterpret_cast<const uint4*>(idx.plane01);
         const auto* p2 = reinterpret_cast<const uint2*>(idx.plane2);
         const auto* p3 = reinterpret_cast<const uint2*>(idx.plane3);
@@ -3431,9 +3595,9 @@ void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float soft
         } else {
             (void)top_k;
             (void)round_bf16_out;
-            (void)vals_out;
             verify_finalize_kernel<k_fmt, k_layout><<<fin_grid, 256, 0, stream>>>(
-                x_bf16, m, w, softcap, sv.hdr, sv.surv4_rows, sv.surv4_masks, ids_out, stats_dev);
+                x_bf16, m, w, softcap, sv.hdr, sv.surv4_rows, sv.surv4_masks, ids_out, stats_dev,
+                pass1_ctas, EmitProb ? vals_out : nullptr);
         }
     });
     CUDA_CHECK(cudaGetLastError());
@@ -3442,11 +3606,15 @@ void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float soft
 template <int H>
 void set_pass_carveout() {
     if constexpr (H > 0 && H <= 2304) {
-        CUDA_CHECK(cudaFuncSetAttribute(pass1_plane012_b1_kernel<H, 8>,
+        CUDA_CHECK(cudaFuncSetAttribute(pass1_plane012_b1_kernel<H, 8, false>,
+                                        cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        CUDA_CHECK(cudaFuncSetAttribute(pass1_plane012_b1_kernel<H, 8, true>,
                                         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
         CUDA_CHECK(cudaFuncSetAttribute(refine_plane3_b1_kernel<H, 8>,
                                         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-        CUDA_CHECK(cudaFuncSetAttribute(pass1_plane012_s8_kernel<H, 8>,
+        CUDA_CHECK(cudaFuncSetAttribute(pass1_plane012_s8_kernel<H, 8, false>,
+                                        cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        CUDA_CHECK(cudaFuncSetAttribute(pass1_plane012_s8_kernel<H, 8, true>,
                                         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
         CUDA_CHECK(cudaFuncSetAttribute(refine_plane3_s8_kernel<H, 8>,
                                         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
@@ -3500,9 +3668,12 @@ void build(const weights::Dense& w, const Index& idx, Stream stream) {
 }
 
 void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx, int32_t* out,
-            const Workspace& ws, Stream stream, Stats* stats_dev, float softcap) {
+            const Workspace& ws, Stream stream, Stats* stats_dev, float softcap,
+            float* max_prob_out) {
     SEPPIA_CHECK(x_bf16 && out && ws.scratch, "head::pruned::argmax: null argument");
     SEPPIA_CHECK(m >= 1 && m <= k_max_batch_rows, "head::pruned::argmax: m must be in 1..32");
+    SEPPIA_CHECK(max_prob_out == nullptr || m <= k_max_rows,
+                 "head::pruned::argmax: max_prob_out requires m <= k_max_rows");
     validate_weights(w);
     validate_index(idx, w.rows, w.cols);
     SEPPIA_CHECK(ws.scratch_bytes >= workspace_bytes(m, w.rows),
@@ -3510,10 +3681,17 @@ void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx
 
     const ScratchView sv = bind_view(ws, m, w.rows);
     const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
-    dispatch_h(w.cols, [&](auto h_tag) {
-        launch_pipeline_h<decltype(h_tag)::value, false>(
-            x, m, 1, softcap, false, w, idx, out, nullptr, sv, stream, stats_dev);
-    });
+    if (max_prob_out != nullptr) {
+        dispatch_h(w.cols, [&](auto h_tag) {
+            launch_pipeline_h<decltype(h_tag)::value, false, true>(
+                x, m, 1, softcap, false, w, idx, out, max_prob_out, sv, stream, stats_dev);
+        });
+    } else {
+        dispatch_h(w.cols, [&](auto h_tag) {
+            launch_pipeline_h<decltype(h_tag)::value, false, false>(
+                x, m, 1, softcap, false, w, idx, out, nullptr, sv, stream, stats_dev);
+        });
+    }
 }
 
 void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const Index& idx,
@@ -3531,7 +3709,7 @@ void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const I
     const ScratchView sv = bind_view(ws, m, w.rows);
     const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
     dispatch_h(w.cols, [&](auto h_tag) {
-        launch_pipeline_h<decltype(h_tag)::value, true>(
+        launch_pipeline_h<decltype(h_tag)::value, true, false>(
             x, m, top_k, 0.0f, round_bf16_out, w, idx, ids_out, vals_out, sv, stream, stats_dev);
     });
 }

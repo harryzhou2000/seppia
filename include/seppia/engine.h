@@ -326,6 +326,7 @@ struct SpillStats {
     uint64_t promotions = 0;
     int crossover_tokens = 0;
     float miss_frac_ema = 0.0f;
+    double measured_pcie_gbps = 0.0;
 };
 
 static_assert(!std::is_polymorphic_v<LoraAdapterSpec>);

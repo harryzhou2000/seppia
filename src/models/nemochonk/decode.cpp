@@ -66,10 +66,25 @@ const int32_t* slot0_block_table_of(const State& st) noexcept {
     return st.dev_block_tables;
 }
 
-bool can_use_cached_decode(const LatentMoeWeights& moe_w, int rows, int top_k) noexcept {
+constexpr kernels::moe::Shape make_latent_moe_shape(const ArchConfig& arch,
+                                                    const ModelConfig& model) noexcept {
+    return kernels::moe::Shape{
+        .hidden = arch.moe_latent_dim,
+        .inter = arch.moe_inter_size,
+        .experts = model.experts,
+        .top_k = model.top_k,
+        .softcap_act = false,
+        .swiglu_limit = 0.0f,
+        .act = kernels::moe::MoeAct::squared_relu_tanh,
+        .act_clamp = arch.act_clamp,
+    };
+}
+
+bool can_use_cached_decode(const LatentMoeWeights& moe_w, int rows,
+                           const kernels::moe::Shape& mshape) noexcept {
     if (!moe_w.cache.active()) return false;
-    return rows <= k_max_decode_m &&
-           rows * top_k <= moe_w.cache.live_slots + moe_w.cache.fetch_scratch_slots;
+    return rows <= kernels::moe::decode_chunk_limit(moe_w.experts, mshape) &&
+           rows * mshape.top_k <= moe_w.cache.live_slots + moe_w.cache.fetch_scratch_slots;
 }
 
 bool is_side_stream_safe_dense(const weights::Dense& w) noexcept {
@@ -832,13 +847,11 @@ void NemochonkRuntime::run_latent_moe_exec(
         }
     }
 
-    const bool wide_resident_fmt =
-        (moe_w.experts.w13_format == weights::ExpertFormat::mxfp4 &&
-         moe_w.experts.w2_format == weights::ExpertFormat::mxfp4) ||
-        moe_w.experts.w13_format == weights::ExpertFormat::exl3;
-    const int max_resident_rows = wide_resident_fmt ? 16 : k_max_decode_m;
+    const kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
+
+    const int max_resident_rows = kernels::moe::decode_chunk_limit(moe_w.experts, mshape);
     const bool cached_dec =
-        !is_prefill && !use_spill_moe && can_use_cached_decode(moe_w, rows, model_.top_k);
+        !is_prefill && !use_spill_moe && can_use_cached_decode(moe_w, rows, mshape);
     const bool resident_dec =
         !is_prefill && !use_spill_moe && !moe_w.cache.active() && rows <= max_resident_rows;
     const bool use_decode_path =
@@ -876,17 +889,6 @@ void NemochonkRuntime::run_latent_moe_exec(
     }
 
     ensure_x_lat();
-
-    kernels::moe::Shape mshape{
-        .hidden = arch.moe_latent_dim,
-        .inter = arch.moe_inter_size,
-        .experts = model_.experts,
-        .top_k = model_.top_k,
-        .softcap_act = false,
-        .swiglu_limit = 0.0f,
-        .act = kernels::moe::MoeAct::squared_relu_tanh,
-        .act_clamp = arch.act_clamp,
-    };
 
     const kernels::moe::Workspace mws{
         state_->moe_scratch, state_->moe_scratch_bytes,
@@ -953,31 +955,7 @@ void NemochonkRuntime::run_latent_moe_exec(
         if (prefetch_guard != nullptr && !c.is_measuring()) {
             prefetch_guard->join();
         }
-        const int max_mxfp4_chunk = std::min(
-            kernels::moe::k_max_decode_m, kernels::moe::k_mxfp4_max_slots / std::max(1, mshape.top_k));
-        if (use_spill_moe && rows > max_mxfp4_chunk) {
-            for (int r0 = 0; r0 < rows; r0 += max_mxfp4_chunk) {
-                auto csc = c.scope();
-                const int chunk = std::min(max_mxfp4_chunk, rows - r0);
-                const nn::Tensor<const __nv_bfloat16> x_slice{
-                    x_lat_view.data +
-                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(arch.moe_latent_dim),
-                    chunk, arch.moe_latent_dim};
-                moe.decode(c, x_slice,
-                           idx_for_decode + static_cast<std::size_t>(r0) *
-                                                static_cast<std::size_t>(mshape.top_k),
-                           wts_for_decode + static_cast<std::size_t>(r0) *
-                                                static_cast<std::size_t>(mshape.top_k),
-                           nullptr, nullptr,
-                           lat_out_f32.data +
-                               static_cast<std::size_t>(r0) *
-                                   static_cast<std::size_t>(arch.moe_latent_dim),
-                           nullptr, nullptr, mws);
-            }
-        } else {
-            moe.decode(c, x_lat_view, idx_for_decode, wts_for_decode, nullptr, nullptr,
-                       lat_out_f32.data, nullptr, nullptr, mws);
-        }
+        moe.decode_chunked(c, x_lat_view, idx_for_decode, wts_for_decode, lat_out_f32.data, mws);
         if (use_spill_moe && !c.is_measuring()) {
             weights_->spill_moe->record_layer_merge(
                 moe_w.spill_index, rows, raw_idx_for_merge, wts_for_decode, lat_out_f32.data,
@@ -1080,7 +1058,7 @@ void NemochonkRuntime::emit_transformer_block(
     const bool overlap_prefetch =
         !is_prefill && !overlap_spill && pre_moe_shortcut &&
         state_->prefetch_stream_.get() != nullptr &&
-        can_use_cached_decode(lw.moe, rows, model_.top_k);
+        can_use_cached_decode(lw.moe, rows, make_latent_moe_shape(arch, model_));
     nn::Tensor<int32_t> pre_idx_raw{};
     nn::Tensor<int32_t> pre_idx_remapped{};
     nn::Tensor<float> pre_wts{};

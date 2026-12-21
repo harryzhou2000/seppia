@@ -24,7 +24,6 @@ using exl3::smem_decode_mcg;
 using exl3::store_f32x4;
 using exl3::tile_words;
 
-constexpr int k_exl3_moe_max_topk = 16;
 constexpr int k_exl3_moe_max_counters = 2048;
 constexpr int k_exl3_dec_m = 16;
 
@@ -110,9 +109,6 @@ Exl3V2Scratch bind_v2_scratch(void* ws, std::size_t ws_bytes, const Exl3V2Layout
     sc.z = reinterpret_cast<float*>(base + off);
     return sc;
 }
-
-constexpr int k_exl3_v2_max_slots = 128;
-constexpr int k_exl3_v2_max_experts = 512;
 
 template <int MaskWords, int ChunkCap>
 __global__ void __launch_bounds__(256)

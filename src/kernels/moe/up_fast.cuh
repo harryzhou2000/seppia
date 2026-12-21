@@ -55,6 +55,12 @@ moe_up_compact_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
     if constexpr (k_m1) {
         const int u = blockIdx.y;
         const int e = pdl_load_dep_i32(idx + u);
+        if (e < 0) {
+            if (warp == 0 && lane < 8) {
+                out[static_cast<std::size_t>(u) * kI + tile * 8 + lane] = 0;
+            }
+            return;
+        }
         std::size_t row0 = 0, row1 = 0;
         up_row_pair<k_split, kI>(e, tile, g, row0, row1);
         const FastWeights<k_fmt> fw{
@@ -141,6 +147,11 @@ moe_up_m1_fp8_block_kernel(const uint16_t* __restrict__ x, const int32_t* __rest
 
     pdl_wait();
     const int e = pdl_load_dep_i32(idx + exp_slot);
+    if (e < 0) {
+        if (lane == 0) out[static_cast<std::size_t>(exp_slot) * kI + col] = 0;
+        pdl_trigger();
+        return;
+    }
     const std::size_t g_row = k_split ? (static_cast<std::size_t>(e) * (2 * kI) + col)
                                       : (static_cast<std::size_t>(e) * (2 * kI) + 2 * col);
     const std::size_t u_row = k_split ? (g_row + kI) : (g_row + 1);
@@ -217,9 +228,19 @@ moe_up_m1_stream_mxfp8_interleaved_kernel(const uint16_t* __restrict__ x,
         x_sh[1][u] = pdl_load_gpu_relaxed_u4(x + 16 * u + 8);
     }
     const int e = pdl_load_gpu_relaxed_i32(idx + exp_slot);
-    const std::size_t exp_row_base = static_cast<std::size_t>(e) * (2 * kI);
+    const std::size_t exp_row_base = (e >= 0) ? (static_cast<std::size_t>(e) * (2 * kI)) : 0u;
     const std::size_t out_exp_base = static_cast<std::size_t>(exp_slot) * kI;
     __syncthreads();
+
+    if (e < 0) {
+        if (hl == 0) {
+            for (int task = task0; task < k_total_tasks; task += stride) {
+                out[out_exp_base + (task >> 3)] = 0;
+            }
+        }
+        pdl_trigger();
+        return;
+    }
 
 #pragma unroll 1
     for (int task = task0; task < k_total_tasks; task += stride) {

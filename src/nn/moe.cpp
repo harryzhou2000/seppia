@@ -532,29 +532,19 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
     if (x.rows <= 0) return;
     const bool has_lora_up = (lora != nullptr && lora->has_up());
     const bool has_lora_down = (lora != nullptr && lora->has_down());
-    const bool wide_nvfp4 =
-        conv_w == nullptr && tree_mask == nullptr && !has_lora_down &&
-        kernels::moe::supports_nvfp4_bf16tc_decode(experts, x.rows, shape);
-    const bool wide_s8tc =
-        conv_w == nullptr && tree_mask == nullptr && !has_lora_down &&
-        kernels::moe::supports_fused_s8tc_decode(experts, x.rows, shape);
-    const bool wide_mxfp4 =
-        conv_w == nullptr && tree_mask == nullptr && !has_lora_up && !has_lora_down &&
-        experts.w13_format == weights::ExpertFormat::mxfp4 &&
-        experts.w2_format == weights::ExpertFormat::mxfp4 &&
-        static_cast<std::size_t>(x.rows) * static_cast<std::size_t>(shape.top_k) <=
-            static_cast<std::size_t>(kernels::moe::k_mxfp4_max_slots);
-    const bool use_exl3_v2 =
-        conv_w == nullptr && tree_mask == nullptr && !has_lora_up && !has_lora_down &&
-        kernels::moe::exl3_supports_v2(experts, x.rows, shape);
-    int max_decode_rows = kernels::dense::k_max_decode_m;
-    if (wide_nvfp4) max_decode_rows = std::max(max_decode_rows, kernels::moe::k_nvfp4_max_decode_m);
-    if (wide_s8tc) max_decode_rows = std::max(max_decode_rows, kernels::moe::k_s8tc_max_decode_m);
-    if (wide_mxfp4) max_decode_rows = std::max(max_decode_rows, kernels::moe::k_mxfp4_max_decode_m);
-    if (use_exl3_v2) max_decode_rows = std::max(max_decode_rows, kernels::moe::k_exl3_moe_max_m);
+    const int max_decode_rows = std::max(
+        kernels::moe::k_max_decode_m,
+        kernels::moe::decode_chunk_limit(experts, shape, conv_w != nullptr, tree_mask != nullptr,
+                                         has_lora_up, has_lora_down));
     if (x.rows > max_decode_rows || x.cols != shape.hidden) {
         throw std::invalid_argument("MoE::decode: shape mismatch");
     }
+    const bool wide_nvfp4 =
+        conv_w == nullptr && tree_mask == nullptr && !has_lora_down &&
+        kernels::moe::supports_nvfp4_bf16tc_decode(experts, x.rows, shape);
+    const bool use_exl3_v2 =
+        conv_w == nullptr && tree_mask == nullptr && !has_lora_up && !has_lora_down &&
+        kernels::moe::exl3_supports_v2(experts, x.rows, shape);
 
     const kernels::moe::LaunchPolicy pol =
         moe_policy(detail::resolve_facts(facts), detail::resolve_paths(paths));
@@ -627,6 +617,34 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
     } else {
         kernels::moe::down(act_u16, x.rows, idx, wts, experts, conv_w, conv_state, out_f32,
                            conv_hist_f32, mws, pol, c.stream, shape);
+    }
+}
+
+void MoE::decode_chunked(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
+                         const float* wts, float* out_f32,
+                         const kernels::moe::Workspace& ws) const {
+    if (x.rows <= 0) return;
+    const bool has_lora_up = (lora != nullptr && lora->has_up());
+    const bool has_lora_down = (lora != nullptr && lora->has_down());
+    const int step =
+        kernels::moe::decode_chunk_limit(experts, shape, false, false, has_lora_up, has_lora_down);
+    if (x.rows <= step) {
+        decode(c, x, idx, wts, nullptr, nullptr, out_f32, nullptr, nullptr, ws);
+        return;
+    }
+    for (int r0 = 0; r0 < x.rows; r0 += step) {
+        auto sc = c.scope();
+        const int chunk = std::min(step, x.rows - r0);
+        const Tensor<const __nv_bfloat16> x_slice{
+            c.is_measuring() ? x.data : (x.data + static_cast<std::size_t>(r0) * x.cols), chunk,
+            x.cols};
+        const std::size_t pair_off =
+            static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.top_k);
+        const std::size_t out_off =
+            static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.hidden);
+        decode(c, x_slice, idx != nullptr ? (idx + pair_off) : nullptr,
+               wts != nullptr ? (wts + pair_off) : nullptr, nullptr, nullptr,
+               out_f32 != nullptr ? (out_f32 + out_off) : nullptr, nullptr, nullptr, ws);
     }
 }
 

@@ -20,7 +20,6 @@ static_assert(sizeof(MoeS8tcTileQ2_K) == 16u * sizeof(BlockQ2_K));
 static_assert(sizeof(MoeS8tcTileQ3_K) == 16u * sizeof(BlockQ3_K));
 
 inline constexpr int k_s8tc_m1_max_slots = 64;
-inline constexpr int k_s8tc_max_slots = 512;
 
 __device__ __forceinline__ int dp4a_u4(uint4 a, uint4 b) {
     int dp = __dp4a(static_cast<int32_t>(a.x), static_cast<int32_t>(b.x), 0);

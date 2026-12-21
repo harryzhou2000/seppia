@@ -248,7 +248,7 @@ void MtpDrafter::observe_slots(std::span<const draft::ObserveSlot> slots,
             if (keep_acc > 0) {
                 const int64_t rope_off =
                     static_cast<int64_t>(st.window.pos_base) +
-                    (sl.slot_id == 0 ? rt_.state_->rope_pos_delta : int64_t{0});
+                    rt_.state_->rope_pos_delta[static_cast<std::size_t>(sl.slot_id)];
                 hin.step_slots[0][bi] = kernels::SlotInput{
                     .slot_id = sl.slot_id,
                     .seq_tokens = st.window.cell_of(cell0),
@@ -375,7 +375,7 @@ draft::BatchProposeHandle MtpDrafter::propose_slots_begin(draft::Source source,
         hin.pending_hc_slots[bi] = req.slot_id;
         hin.slot_rope_pos_offset[req.slot_id] =
             static_cast<int64_t>(st.window.pos_base) +
-            (req.slot_id == 0 ? rt_.state_->rope_pos_delta : int64_t{0});
+            rt_.state_->rope_pos_delta[static_cast<std::size_t>(req.slot_id)];
         hin.top_k[bi] = req.top_k;
         hin.temperature[bi] = req.temperature;
         hin.top_p[bi] = req.top_p;
@@ -791,7 +791,8 @@ void MtpDrafter::run_kv_pairs_slot(int32_t slot_id, std::span<const int32_t> tok
                  "qwen4::mtp: KV pairs exceed max_ctx");
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * rt_.model_.hidden;
-    const int rope_delta = (slot_id == 0) ? static_cast<int>(rt_.state_->rope_pos_delta) : 0;
+    const int rope_delta =
+        static_cast<int>(rt_.state_->rope_pos_delta[static_cast<std::size_t>(slot_id)]);
     auto s = static_cast<cudaStream_t>(stream);
 
     int done = 0;

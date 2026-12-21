@@ -1076,6 +1076,17 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
     SEPPIA_TEST_EQ(spill->stats().cpu_misses, misses_before);
 }
 
+void test_spill_pcie_probe_4shot(GpuCtx& ctx) {
+    SyntheticTwoLayerMoe syn(ctx.stream.get());
+    auto spill = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
+    const SpillStats st = spill->stats();
+    SEPPIA_TEST_CHECK(st.is_active);
+    SEPPIA_TEST_CHECK(std::isfinite(st.measured_pcie_gbps));
+    SEPPIA_TEST_CHECK(st.measured_pcie_gbps > 0.5 && st.measured_pcie_gbps < 1000.0);
+    SEPPIA_TEST_EQ(st.measured_pcie_gbps, spill->measured_pcie_gbps());
+    SEPPIA_TEST_CHECK(st.crossover_tokens > 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1096,5 +1107,6 @@ int main(int argc, char** argv) {
         test_multichunk_span_prefill_parity_and_coalescing(ctx);
         test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(ctx);
         test_abort_recover_and_inflight_teardown(ctx);
+        test_spill_pcie_probe_4shot(ctx);
     });
 }

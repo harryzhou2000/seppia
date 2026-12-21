@@ -169,21 +169,26 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
         if (n > 32 && tid < k_max_experts / 32) sh.warp_base[1 + tid] = 0;
         __syncthreads();
         const bool in = tid < n;
-        const int e = in ? pdl_ldg_dep_i32(idx + tid) : 0;
-        const int slot = in ? t.expert_slot[e] : 0;
+        const int e = in ? pdl_ldg_dep_i32(idx + tid) : -1;
+        const bool valid_e = in && (e >= 0) && (e < t.experts);
+        const int slot = valid_e ? t.expert_slot[e] : -1;
         if (warp < 2) {
-            const bool wmiss = __any_sync(0xffffffffu, in && slot < 0);
+            const bool wmiss = __any_sync(0xffffffffu, valid_e && slot < 0);
             if (lane == 0 && wmiss) sh.warp_base[0] = 1;
         }
         __syncthreads();
         if (sh.warp_base[0] == 0) {
             if (n <= 32) {
                 if (in) {
-                    out_idx[tid] = fs_base + slot;
-                    t.slot_stamp[slot] = clock;
+                    if (valid_e) {
+                        out_idx[tid] = fs_base + slot;
+                        t.slot_stamp[slot] = clock;
+                    } else {
+                        out_idx[tid] = -1;
+                    }
                     const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
                     const unsigned peers = __match_any_sync(active, e);
-                    const bool first = (peers & ((1u << tid) - 1u)) == 0u;
+                    const bool first = valid_e && ((peers & ((1u << tid) - 1u)) == 0u);
                     const int unique_hits = __popc(__ballot_sync(active, first));
                     if (tid == 0) {
                         t.ctl[0] = clock;
@@ -197,9 +202,14 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
                 return;
             }
             if (in) {
-                out_idx[tid] = fs_base + slot;
-                t.slot_stamp[slot] = clock;
-                atomicOr(reinterpret_cast<uint32_t*>(&sh.warp_base[1 + (e >> 5)]), 1u << (e & 31));
+                if (valid_e) {
+                    out_idx[tid] = fs_base + slot;
+                    t.slot_stamp[slot] = clock;
+                    atomicOr(reinterpret_cast<uint32_t*>(&sh.warp_base[1 + (e >> 5)]),
+                             1u << (e & 31));
+                } else {
+                    out_idx[tid] = -1;
+                }
             }
             __syncthreads();
             if (warp == 0) {
@@ -229,7 +239,10 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     }
     __syncthreads();
 
-    for (int i = tid; i < n; i += stride) sh.state[pdl_ldg_dep_i32(idx + i)] = 1;
+    for (int i = tid; i < n; i += stride) {
+        const int ei = pdl_ldg_dep_i32(idx + i);
+        if (ei >= 0 && ei < t.experts) sh.state[ei] = 1;
+    }
     __syncthreads();
 
     const int e = tid;
@@ -287,7 +300,10 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     }
     __syncthreads();
 
-    for (int i = tid; i < n; i += stride) out_idx[i] = sh.slot_of[pdl_ldg_dep_i32(idx + i)];
+    for (int i = tid; i < n; i += stride) {
+        const int ei = pdl_ldg_dep_i32(idx + i);
+        out_idx[i] = (ei >= 0 && ei < t.experts) ? sh.slot_of[ei] : -1;
+    }
     const int total_jobs = accepted + min(misses - accepted, fs_base);
     if (tid == 0) {
         t.ctl[0] = clock;

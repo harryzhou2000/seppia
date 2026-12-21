@@ -114,12 +114,12 @@ constexpr bool fits_moe_decode_cache(bool cache_active, int live_slots, int fetc
            static_cast<int64_t>(live_slots) + fetch_scratch_slots;
 }
 
-constexpr bool use_prefill_moe_path(bool is_prefill, int tokens, bool can_s8tc, bool can_nvfp4,
+constexpr bool use_prefill_moe_path(bool is_prefill, int tokens, int decode_limit,
                                     bool cache_active, int live_slots, int fetch_scratch_slots,
                                     int experts, int top_k) noexcept {
     const bool fits = fits_moe_decode_cache(cache_active, live_slots, fetch_scratch_slots, experts,
                                             tokens, top_k);
-    return is_prefill || !fits || (tokens > k_max_decode_m && !can_s8tc && !can_nvfp4);
+    return is_prefill || !fits || tokens > decode_limit;
 }
 
 }  // namespace seppia::models::qwen35

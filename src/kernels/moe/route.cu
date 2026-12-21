@@ -2,6 +2,7 @@
 #include "core/check.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/pdl.cuh"
 #include "kernels/common/topk.cuh"
 #include "kernels/moe/moe.h"
 
@@ -21,66 +22,77 @@ constexpr int k_max_smem_experts = 1024;
 
 __global__ void __launch_bounds__(256)
 topk_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int tokens,
-            int32_t* __restrict__ idx, float* __restrict__ wts, int32_t* __restrict__ counts) {
+            int32_t* __restrict__ idx, float* __restrict__ wts, int32_t* __restrict__ counts,
+            const int32_t* __restrict__ active_rows_dev) {
     __shared__ int sh_counts[k_experts];
     const int tid = static_cast<int>(threadIdx.x);
     if (counts != nullptr && tid < k_experts) sh_counts[tid] = 0;
     if (counts != nullptr) __syncthreads();
 
+    const int live_rows =
+        active_rows_dev != nullptr ? pdl_load_gpu_relaxed_i32(active_rows_dev) : tokens;
     const int t = static_cast<int>(blockIdx.x) * 8 + (tid >> 5);
     const int lane = tid & 31;
     if (t < tokens) {
-        const float* lrow = logits + static_cast<std::size_t>(t) * k_experts;
-        float sc[4];
-        uint64_t key[4];
+        if (t >= live_rows) {
+            if (lane < k_topk) {
+                const std::size_t off = static_cast<std::size_t>(t) * k_topk + lane;
+                idx[off] = -1;
+                wts[off] = 0.0f;
+            }
+        } else {
+            const float* lrow = logits + static_cast<std::size_t>(t) * k_experts;
+            float sc[4];
+            uint64_t key[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int e = lane + 32 * i;
-            sc[i] = 1.0f / (1.0f + expf(-__ldg(lrow + e)));
-            const uint32_t o = float_order_key(sc[i] + __ldg(bias + e) + 0.0f);
-            key[i] = (static_cast<uint64_t>(o) << 7) | static_cast<uint64_t>(k_experts - 1 - e);
-        }
+            for (int i = 0; i < 4; ++i) {
+                const int e = lane + 32 * i;
+                sc[i] = 1.0f / (1.0f + expf(-__ldg(lrow + e)));
+                const uint32_t o = float_order_key(sc[i] + __ldg(bias + e) + 0.0f);
+                key[i] = (static_cast<uint64_t>(o) << 7) | static_cast<uint64_t>(k_experts - 1 - e);
+            }
 
-        int sel_e = 0;
-        float sel_s = 0.0f;
+            int sel_e = 0;
+            float sel_s = 0.0f;
 #pragma unroll
-        for (int k = 0; k < k_topk; ++k) {
-            uint64_t best = key[0] > key[1] ? key[0] : key[1];
-            const uint64_t b23 = key[2] > key[3] ? key[2] : key[3];
-            if (b23 > best) best = b23;
+            for (int k = 0; k < k_topk; ++k) {
+                uint64_t best = key[0] > key[1] ? key[0] : key[1];
+                const uint64_t b23 = key[2] > key[3] ? key[2] : key[3];
+                if (b23 > best) best = b23;
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                const uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, best, o);
-                if (other > best) best = other;
+                for (int o = 16; o > 0; o >>= 1) {
+                    const uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, best, o);
+                    if (other > best) best = other;
+                }
+                const int win_e = (k_experts - 1) - static_cast<int>(best & 127u);
+                const int win_lane = win_e & 31;
+                const int win_slot = win_e >> 5;
+                float my_s = sc[0];
+                if (win_slot == 1) my_s = sc[1];
+                else if (win_slot == 2) my_s = sc[2];
+                else if (win_slot == 3) my_s = sc[3];
+                if (lane == win_lane) {
+                    if (win_slot == 0) key[0] = 0ULL;
+                    else if (win_slot == 1) key[1] = 0ULL;
+                    else if (win_slot == 2) key[2] = 0ULL;
+                    else key[3] = 0ULL;
+                }
+                const float win_s = __shfl_sync(0xFFFFFFFFu, my_s, win_lane);
+                if (lane == k) {
+                    sel_e = win_e;
+                    sel_s = win_s;
+                }
             }
-            const int win_e = (k_experts - 1) - static_cast<int>(best & 127u);
-            const int win_lane = win_e & 31;
-            const int win_slot = win_e >> 5;
-            float my_s = sc[0];
-            if (win_slot == 1) my_s = sc[1];
-            else if (win_slot == 2) my_s = sc[2];
-            else if (win_slot == 3) my_s = sc[3];
-            if (lane == win_lane) {
-                if (win_slot == 0) key[0] = 0ULL;
-                else if (win_slot == 1) key[1] = 0ULL;
-                else if (win_slot == 2) key[2] = 0ULL;
-                else key[3] = 0ULL;
-            }
-            const float win_s = __shfl_sync(0xFFFFFFFFu, my_s, win_lane);
-            if (lane == k) {
-                sel_e = win_e;
-                sel_s = win_s;
-            }
-        }
 
-        if (lane < k_topk) {
-            float sum = sel_s;
+            if (lane < k_topk) {
+                float sum = sel_s;
 #pragma unroll
-            for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor_sync(0xFFu, sum, o);
-            const std::size_t off = static_cast<std::size_t>(t) * k_topk + lane;
-            idx[off] = sel_e;
-            wts[off] = sel_s / (sum + 1e-20f) * 8.0f;
-            if (counts != nullptr) atomicAdd(&sh_counts[sel_e], 1);
+                for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor_sync(0xFFu, sum, o);
+                const std::size_t off = static_cast<std::size_t>(t) * k_topk + lane;
+                idx[off] = sel_e;
+                wts[off] = sel_s / (sum + 1e-20f) * 8.0f;
+                if (counts != nullptr) atomicAdd(&sh_counts[sel_e], 1);
+            }
         }
     }
 
@@ -170,10 +182,10 @@ route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
         const int p4_end = sh_p4[1];
         for (int p4 = p4_beg + tid; p4 < p4_end; p4 += 256) {
             const int4 v = __ldg(idx4 + p4);
-            atomicAdd(&sh_counts[v.x], 1);
-            atomicAdd(&sh_counts[v.y], 1);
-            atomicAdd(&sh_counts[v.z], 1);
-            atomicAdd(&sh_counts[v.w], 1);
+            if (v.x >= 0 && v.x < experts) atomicAdd(&sh_counts[v.x], 1);
+            if (v.y >= 0 && v.y < experts) atomicAdd(&sh_counts[v.y], 1);
+            if (v.z >= 0 && v.z < experts) atomicAdd(&sh_counts[v.z], 1);
+            if (v.w >= 0 && v.w < experts) atomicAdd(&sh_counts[v.w], 1);
         }
     }
     __syncthreads();
@@ -221,7 +233,9 @@ route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
         const int es[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int pos = atomicAdd(&sh_counts[es[j]], 1);
+            const int e = es[j];
+            if (e < 0 || e >= experts) continue;
+            const int pos = atomicAdd(&sh_counts[e], 1);
             w.pair_token[pos] = tok;
             w.pair_dst[pos] = p0 + j;
         }
@@ -279,14 +293,15 @@ route_smem_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
         const auto* idx4 = reinterpret_cast<const int4*>(idx);
         for (int p4 = tid; p4 < total_pairs4; p4 += 1024) {
             const int4 v = __ldg(idx4 + p4);
-            atomicAdd(&sh_counts[v.x], 1);
-            atomicAdd(&sh_counts[v.y], 1);
-            atomicAdd(&sh_counts[v.z], 1);
-            atomicAdd(&sh_counts[v.w], 1);
+            if (v.x >= 0 && v.x < experts) atomicAdd(&sh_counts[v.x], 1);
+            if (v.y >= 0 && v.y < experts) atomicAdd(&sh_counts[v.y], 1);
+            if (v.z >= 0 && v.z < experts) atomicAdd(&sh_counts[v.z], 1);
+            if (v.w >= 0 && v.w < experts) atomicAdd(&sh_counts[v.w], 1);
         }
     } else {
         for (int p = tid; p < total_pairs; p += 1024) {
-            atomicAdd(&sh_counts[__ldg(idx + p)], 1);
+            const int e = __ldg(idx + p);
+            if (e >= 0 && e < experts) atomicAdd(&sh_counts[e], 1);
         }
     }
     __syncthreads();
@@ -320,6 +335,7 @@ route_smem_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int e = es[j];
+                if (e < 0 || e >= experts) continue;
                 const int pos = offs[e] + atomicAdd(&cursor[e], 1);
                 w.pair_token[pos] = tok;
                 w.pair_dst[pos] = p0 + j;
@@ -328,6 +344,7 @@ route_smem_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
     } else {
         for (int p = tid; p < total_pairs; p += 1024) {
             const int e = __ldg(idx + p);
+            if (e < 0 || e >= experts) continue;
             const int pos = offs[e] + atomicAdd(&cursor[e], 1);
             w.pair_token[pos] = p / top_k;
             w.pair_dst[pos] = p;
@@ -342,7 +359,10 @@ route_generic_kernel(const int32_t* __restrict__ idx, int tokens, int experts, i
     const int total_pairs = tokens * top_k;
     for (int e = tid; e < experts; e += 256) w.counts[e] = 0;
     __syncthreads();
-    for (int p = tid; p < total_pairs; p += 256) atomicAdd(&w.counts[idx[p]], 1);
+    for (int p = tid; p < total_pairs; p += 256) {
+        const int e = idx[p];
+        if (e >= 0 && e < experts) atomicAdd(&w.counts[e], 1);
+    }
     __syncthreads();
     if (tid == 0) {
         int pair_off = 0;
@@ -362,6 +382,7 @@ route_generic_kernel(const int32_t* __restrict__ idx, int tokens, int experts, i
     __syncthreads();
     for (int p = tid; p < total_pairs; p += 256) {
         const int e = idx[p];
+        if (e < 0 || e >= experts) continue;
         const int pos = atomicAdd(&w.counts[e], 1);
         w.pair_token[pos] = p / top_k;
         w.pair_dst[pos] = p;
@@ -450,9 +471,20 @@ topk_generic_kernel(const float* __restrict__ logits, const float* __restrict__ 
                     const float* __restrict__ bias_alt, const uint8_t* __restrict__ alt_bias_mask,
                     int tokens, int experts, int top_k, float routed_scaling_factor,
                     int32_t* __restrict__ idx, float* __restrict__ wts,
-                    int32_t* __restrict__ counts) {
+                    int32_t* __restrict__ counts, const int32_t* __restrict__ active_rows_dev) {
     const int t = static_cast<int>(blockIdx.x);
     if (t >= tokens) return;
+    const int live_rows =
+        active_rows_dev != nullptr ? pdl_load_gpu_relaxed_i32(active_rows_dev) : tokens;
+    if (t >= live_rows) {
+        const int tid = static_cast<int>(threadIdx.x);
+        const std::size_t base = static_cast<std::size_t>(t) * top_k;
+        for (int k = tid; k < top_k; k += 256) {
+            idx[base + k] = -1;
+            wts[base + k] = 0.0f;
+        }
+        return;
+    }
     const float* active_bias =
         (alt_bias_mask != nullptr && alt_bias_mask[t] != 0u) ? bias_alt : bias;
     common::block_topk_256<Score, true>(
@@ -482,7 +514,8 @@ combine_generic_kernel(const uint16_t* __restrict__ down, const float* __restric
 
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
           int32_t* counts, cudaStream_t stream, const Shape& shape, RouterScore score,
-          float routed_scaling_factor, const float* bias_alt_f32, const uint8_t* alt_bias_mask) {
+          float routed_scaling_factor, const float* bias_alt_f32, const uint8_t* alt_bias_mask,
+          const int32_t* active_rows_dev) {
     SEPPIA_CHECK(tokens >= 0, "moe::topk: negative tokens");
     if (tokens == 0) return;
     SEPPIA_CHECK(shape.experts > 0 && shape.experts <= common::k_max_generic_topk_experts &&
@@ -501,7 +534,7 @@ void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* i
         shape.experts == k_experts && shape.top_k == k_topk && bias_f32 != nullptr &&
         alt_bias_mask == nullptr) {
         topk_kernel<<<static_cast<unsigned>((tokens + 7) / 8), 256, 0, stream>>>(
-            logits_f32, bias_f32, tokens, idx, wts, counts);
+            logits_f32, bias_f32, tokens, idx, wts, counts, active_rows_dev);
     } else {
         common::dispatch_router_score(score, [&](auto score_tag) {
             constexpr RouterScore k_score = decltype(score_tag)::value;
@@ -509,7 +542,7 @@ void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* i
                 logits_f32, k_score == RouterScore::softmax ? nullptr : bias_f32,
                 k_score == RouterScore::softmax ? nullptr : bias_alt_f32,
                 k_score == RouterScore::softmax ? nullptr : alt_bias_mask, tokens, shape.experts,
-                shape.top_k, routed_scaling_factor, idx, wts, counts);
+                shape.top_k, routed_scaling_factor, idx, wts, counts, active_rows_dev);
         });
     }
     CUDA_CHECK(cudaGetLastError());

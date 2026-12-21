@@ -236,7 +236,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         in = {};
         in.tokens[0] = slot0.token_id;
         in.pos[0] = static_cast<int64_t>(slot0.seq_tokens);
-        in.pos[1] = static_cast<int64_t>(slot0.seq_tokens) + state_->rope_pos_delta;
+        in.pos[1] = static_cast<int64_t>(slot0.seq_tokens) + state_->rope_pos_delta[0];
         in.active_rows = 1;
         in.active_slots = 1;
         fill_ple_prev_slot0(*state_, *weights_, in.ple_prev);
@@ -460,6 +460,10 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
         const SlotInput& slot_input = req.slots[static_cast<std::size_t>(slot_idx)];
         if (slot_input.slot_id < 0) continue;
+        if (slot_input.slot_id < k_max_active_slots) {
+            in.slot_rope_deltas[slot_input.slot_id] =
+                state_->rope_pos_delta[static_cast<std::size_t>(slot_input.slot_id)];
+        }
         state_->host_batch_tokens_pinned[slot_input.offset_rows] = slot_input.token_id;
         const int draft_base = slot_input.offset_rows - slot_idx;
         if (use_batch_tree && !req.slot_trees.empty() &&

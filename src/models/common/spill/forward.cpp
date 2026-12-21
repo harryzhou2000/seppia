@@ -88,25 +88,42 @@ bool grow_two_planes_with_rollback(cuda::Heap& w13, std::size_t w13_target,
 }
 
 double probe_pcie_h2d_gbps(int device_id, Stream stream) noexcept {
+    constexpr int k_probe_shots = 4;
     try {
         cuda::DeviceGuard guard(device_id);
         auto pinned = cuda::try_pin(k_probe_h2d_bytes);
-        if (!pinned.has_value()) return k_default_pcie_gbps;
+        if (!pinned.has_value()) {
+            static std::once_flag note_once;
+            std::call_once(note_once, [] {
+                perf::state().note(
+                    "spill_pcie_probe_default",
+                    "spill_moe: PCIe H2D probe pin failed, falling back to default 12 GB/s");
+            });
+            return k_default_pcie_gbps;
+        }
+        void* const host_buf = pinned->data();
         cuda::DeviceBuffer dst(k_probe_h2d_bytes);
-        std::memset(pinned->data(), 0x5A, k_probe_h2d_bytes);
+        std::memset(host_buf, 0x5A, k_probe_h2d_bytes);
         cuda::Event ev0 = cuda::Event::create(false);
         cuda::Event ev1 = cuda::Event::create(false);
-        CUDA_CHECK(cudaMemcpyAsync(dst.data(), pinned->data(), k_probe_h2d_bytes,
-                                   cudaMemcpyHostToDevice, stream));
-        ev0.record(stream);
-        CUDA_CHECK(cudaMemcpyAsync(dst.data(), pinned->data(), k_probe_h2d_bytes,
-                                   cudaMemcpyHostToDevice, stream));
-        ev1.record(stream);
-        cuda::sync_setup(stream);
-        float ms = 0.0f;
-        CUDA_CHECK(cudaEventElapsedTime(&ms, ev0.get(), ev1.get()));
-        if (!std::isfinite(ms) || ms <= 1e-4f) return k_default_pcie_gbps;
-        return (static_cast<double>(k_probe_h2d_bytes) / 1e9) / (static_cast<double>(ms) * 1e-3);
+        CUDA_CHECK(cudaMemcpyAsync(dst.data(), host_buf, k_probe_h2d_bytes, cudaMemcpyHostToDevice,
+                                   stream));
+        double best_gbps = 0.0;
+        for (int shot = 0; shot < k_probe_shots; ++shot) {
+            ev0.record(stream);
+            CUDA_CHECK(cudaMemcpyAsync(dst.data(), host_buf, k_probe_h2d_bytes,
+                                       cudaMemcpyHostToDevice, stream));
+            ev1.record(stream);
+            cuda::sync_setup(stream);
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0.get(), ev1.get()));
+            if (std::isfinite(ms) && ms > 1e-4f) {
+                const double gbps = (static_cast<double>(k_probe_h2d_bytes) / 1e9) /
+                                    (static_cast<double>(ms) * 1e-3);
+                if (std::isfinite(gbps) && gbps > best_gbps) best_gbps = gbps;
+            }
+        }
+        return best_gbps > 0.0 ? best_gbps : k_default_pcie_gbps;
     } catch (...) {
         return k_default_pcie_gbps;
     }
@@ -325,6 +342,7 @@ struct SpillMoe::Impl {
     int max_top_k = 0;
     int max_experts = 0;
     int crossover_tokens = 256;
+    double measured_pcie_gbps = k_default_pcie_gbps;
     std::size_t total_tab_elems = 0;
     std::size_t total_log_elems = 0;
     std::size_t initial_vmm_bytes = 0;
@@ -1265,6 +1283,7 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
 
     const HostComputeProbe host_probe = probe_host_compute(impl.pool->worker_count());
     const double pcie_gbps = probe_pcie_h2d_gbps(cfg.device_id, setup_stream);
+    impl.measured_pcie_gbps = pcie_gbps;
     const Impl::LayerRuntime& l0 = impl.layers[0];
     const std::size_t l0_w13_bytes =
         static_cast<std::size_t>(l0.desc.shape.experts) * l0.desc.w13_stride_bytes;
@@ -1832,6 +1851,7 @@ SpillStats SpillMoe::stats() const noexcept {
     s.promotions = promos;
     s.crossover_tokens = impl_->crossover_tokens;
     s.miss_frac_ema = impl_->miss_frac_ema.load(std::memory_order_relaxed);
+    s.measured_pcie_gbps = impl_->measured_pcie_gbps;
     return s;
 }
 
@@ -1857,6 +1877,10 @@ int SpillMoe::max_slots(int layer_index) const noexcept {
 
 int SpillMoe::crossover_tokens() const noexcept {
     return impl_ != nullptr ? impl_->crossover_tokens : 0;
+}
+
+double SpillMoe::measured_pcie_gbps() const noexcept {
+    return impl_ != nullptr ? impl_->measured_pcie_gbps : 0.0;
 }
 
 std::size_t SpillMoe::lent_bytes() const noexcept {

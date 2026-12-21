@@ -529,6 +529,119 @@ void test_wgemm_mxfp4_w4a8_tr96_boundaries(const GpuContext& ctx) {
     }
 }
 
+void test_nn_moe_decode_chunked(GpuContext& ctx) {
+    constexpr int k_hidden = 768;
+    constexpr int k_inter = 512;
+    constexpr int k_experts = 32;
+    constexpr int k_top_k = 10;
+    constexpr float k_clamp = 16.0f;
+
+    LockGen gen(20261221ULL);
+    const kmoe::Shape shape{
+        .hidden = k_hidden,
+        .inter = k_inter,
+        .experts = k_experts,
+        .top_k = k_top_k,
+        .softcap_act = false,
+        .swiglu_limit = 0.0f,
+        .act = kmoe::MoeAct::squared_relu_tanh,
+        .act_clamp = k_clamp,
+    };
+
+    const auto w13_q = make_mxfp4_matrix(gen, k_experts * k_inter, k_hidden, false);
+    const auto w2_q = make_mxfp4_matrix(gen, k_experts * k_hidden, k_inter, false);
+    DeviceArray<uint8_t> d_w13(w13_q);
+    DeviceArray<uint8_t> d_w2(w2_q);
+
+    weights::Expert ex{};
+    ex.w13 = d_w13.get();
+    ex.w2 = d_w2.get();
+    ex.w13_format = weights::ExpertFormat::mxfp4;
+    ex.w2_format = weights::ExpertFormat::mxfp4;
+    ex.gate_up = weights::GateUpLayout::nongated;
+
+    SEPPIA_TEST_EQ(kmoe::decode_chunk_limit(ex, shape), 16);
+
+    const nn::MoE moe{
+        .experts = ex,
+        .router_w = nullptr,
+        .router_bias = nullptr,
+        .facts = &ctx.facts,
+        .paths = &ctx.paths,
+        .shape = shape,
+    };
+
+    const int max_rows = 32;
+    const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(max_rows) * k_hidden, 0.5f);
+    std::vector<uint16_t> h_xb(h_xf.size());
+    for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
+    std::vector<int32_t> h_idx(static_cast<std::size_t>(max_rows) * k_top_k);
+    std::vector<float> h_wts(static_cast<std::size_t>(max_rows) * k_top_k);
+    for (int r = 0; r < max_rows; ++r) {
+        for (int k = 0; k < k_top_k; ++k) {
+            h_idx[static_cast<std::size_t>(r * k_top_k + k)] = (r * 3 + k * 2) % k_experts;
+            h_wts[static_cast<std::size_t>(r * k_top_k + k)] =
+                0.05f + 0.01f * static_cast<float>((r + k) % 7);
+        }
+    }
+    DeviceArray<uint16_t> d_x(h_xb);
+    DeviceArray<int32_t> d_idx(h_idx);
+    DeviceArray<float> d_wts(h_wts);
+
+    std::vector<double> ref_out(static_cast<std::size_t>(max_rows) * k_hidden, 0.0);
+    {
+        nn::Ctx m1 = nn::Ctx::measure();
+        moe.decode(m1, nn::Tensor<const __nv_bfloat16>{nullptr, 1, k_hidden}, nullptr, nullptr,
+                   nullptr, nullptr, nullptr);
+        DeviceArray<uint8_t> d_sc(std::max<std::size_t>(m1.peak_bytes, 256));
+        DeviceArray<float> d_row(k_hidden);
+        for (int r = 0; r < max_rows; ++r) {
+            nn::Ctx c = nn::Ctx::over(d_sc.get(), d_sc.bytes(), ctx.stream.get());
+            moe.decode(
+                c,
+                nn::Tensor<const __nv_bfloat16>{
+                    reinterpret_cast<const __nv_bfloat16*>(d_x.get() +
+                                                           static_cast<std::size_t>(r) * k_hidden),
+                    1, k_hidden},
+                d_idx.get() + static_cast<std::size_t>(r) * k_top_k,
+                d_wts.get() + static_cast<std::size_t>(r) * k_top_k, nullptr, nullptr,
+                d_row.get());
+            ctx.sync();
+            const auto row_host = d_row.download();
+            for (int h = 0; h < k_hidden; ++h) {
+                ref_out[static_cast<std::size_t>(r) * k_hidden + h] =
+                    static_cast<double>(row_host[static_cast<std::size_t>(h)]);
+            }
+        }
+    }
+
+    std::vector<float> got16;
+    for (int rows : {1, 2, 8, 9, 12, 16, 24, 32}) {
+        nn::Ctx meas = nn::Ctx::measure();
+        moe.decode_chunked(meas, nn::Tensor<const __nv_bfloat16>{nullptr, rows, k_hidden},
+                           nullptr, nullptr, nullptr);
+        DeviceArray<uint8_t> d_sc(std::max<std::size_t>(meas.peak_bytes, 256));
+        DeviceArray<float> d_out(static_cast<std::size_t>(rows) * k_hidden);
+        d_out.zero(ctx.stream.get());
+        nn::Ctx c = nn::Ctx::over(d_sc.get(), d_sc.bytes(), ctx.stream.get());
+        moe.decode_chunked(
+            c,
+            nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
+                                            rows, k_hidden},
+            d_idx.get(), d_wts.get(), d_out.get());
+        ctx.sync();
+        const auto got = d_out.download();
+        const std::vector<double> ref_slice(ref_out.begin(),
+                                            ref_out.begin() + static_cast<std::ptrdiff_t>(got.size()));
+        SEPPIA_TEST_CHECK(rel_l2_err(got, ref_slice) < 1e-4);
+        if (rows == 16) got16 = got;
+        if (rows == 24 || rows == 32) {
+            SEPPIA_TEST_CHECK(
+                std::equal(got16.begin(), got16.end(), got.begin()));
+        }
+    }
+}
+
 void test_unhappy_paths(const GpuContext& ctx) {
     weights::Expert ex{};
     ex.w13 = reinterpret_cast<const void*>(0x1000);
@@ -1470,6 +1583,7 @@ int main(int argc, char** argv) {
                                 {64, 1024, 2048}, false);
         }
         test_nn_moe_prefill_dispatch(ctx);
+        test_nn_moe_decode_chunked(ctx);
         test_unhappy_paths(ctx);
     });
 }

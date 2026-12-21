@@ -93,6 +93,12 @@ void NemochonkRuntime::bind_drafter(draft::Drafter* drafter) {
     } else if (auto* hyb = dynamic_cast<MtpHybridDrafter*>(drafter)) {
         mtp_drafter_ = &hyb->mtp();
     }
+    if (mtp_drafter_ != nullptr) {
+        if (!solo_draft_policy_.is_configured()) {
+            solo_draft_policy_.configure(weights_->moe_host_layers > 0);
+        }
+        mtp_drafter_->bind_policy(&solo_draft_policy_);
+    }
     if (drafter != nullptr) {
         const auto tap_layers = drafter->requested_tap_layers();
         if (!tap_layers.empty()) {
@@ -169,6 +175,13 @@ SpecStats NemochonkRuntime::run_spec_decode(
     std::array<int32_t, k_max_decode_m> draft_host{};
     std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
     int32_t host_count_tmp = 0;
+    if (!solo_draft_policy_.is_configured()) {
+        solo_draft_policy_.configure(weights_->moe_host_layers > 0);
+    }
+    if (mtp_drafter_ != nullptr) {
+        mtp_drafter_->bind_policy(&solo_draft_policy_);
+        mtp_drafter_->set_deterministic_policy(sampling.seed.has_value());
+    }
     draft::SpecPolicy* const spec_policy = hook != nullptr ? hook->spec_policy : nullptr;
     draft::MleDepthController mle_depth{};
     if (mtp_drafter_ != nullptr) {
@@ -232,11 +245,15 @@ SpecStats NemochonkRuntime::run_spec_decode(
                 (mtp_drafter_ != nullptr) && mtp_drafter_->max_tokens_explicit();
             max_draft = spec_policy->choose_draft_depth(max_draft, explicit_depth);
         }
+        const bool calibrated_mtp_active =
+            (mtp_drafter_ != nullptr && sampling.temperature <= 0.0f && st.pruned_unembed.ready);
         int neural_kd = max_draft;
         if (max_draft > 0 && mtp_drafter_ != nullptr) {
             const int base_mtp = std::min(max_draft, mtp_drafter_->max_tokens());
-            const int target_depth = mle_depth.choose_depth(
-                base_mtp, 1, pos, mtp_drafter_->max_tokens_explicit());
+            const int target_depth =
+                calibrated_mtp_active
+                    ? base_mtp
+                    : mle_depth.choose_depth(base_mtp, 1, pos, mtp_drafter_->max_tokens_explicit());
             mtp_drafter_->set_active_steps(target_depth);
             neural_kd = target_depth;
             if (mtp_hybrid == nullptr) max_draft = target_depth;
@@ -287,14 +304,23 @@ SpecStats NemochonkRuntime::run_spec_decode(
                 const bool can_device_handoff =
                     fast_greedy_eligible && !weights_->embed_on_host && !want_tail_ext &&
                     prop.tokens_dev != nullptr && prop.host_count > 0 &&
-                    prop.host_count <= max_verify - 1 &&
-                    (mtp_drafter_ == nullptr || !mtp_drafter_->early_stop_enabled());
+                    prop.host_count <= max_verify - 1;
                 if (can_device_handoff) {
                     k_draft = prop.host_count;
                     used_device_handoff = true;
                 } else {
-                    k_draft = download_draft_tokens(prop, max_verify - 1, &host_count_tmp,
-                                                    draft_host.data(), s);
+                    const std::span<const int32_t> cached_host =
+                        (mtp_drafter_ != nullptr && !used_suffix_bypass)
+                            ? mtp_drafter_->last_proposed_tokens()
+                            : std::span<const int32_t>{};
+                    if (!cached_host.empty()) {
+                        k_draft = std::min<int>(static_cast<int>(cached_host.size()),
+                                                max_verify - 1);
+                        std::copy_n(cached_host.data(), k_draft, draft_host.data());
+                    } else {
+                        k_draft = download_draft_tokens(prop, max_verify - 1, &host_count_tmp,
+                                                        draft_host.data(), s);
+                    }
                     if (want_tail_ext && k_draft > 0 && k_draft + 2 <= max_verify - 1) {
                         std::array<int32_t, 4> extra_toks{};
                         const int max_add = std::min(4, (max_verify - 1) - k_draft);
@@ -328,6 +354,8 @@ SpecStats NemochonkRuntime::run_spec_decode(
             }
         }
 
+        const uint64_t verify_captures_before = step_graph_captures_;
+        const auto verify_t0 = clock_now();
         flush_pending_gdp_if_needed(s);
         ensure_mapped_ctx(pos + m, s);
         if (is_tree) {
@@ -520,8 +548,10 @@ SpecStats NemochonkRuntime::run_spec_decode(
         if (weights_->spill_moe != nullptr && state_->pending_spill_settle_rows > 0) {
             weights_->spill_moe->settle_accepted(committed);
             state_->pending_spill_settle_rows = 0;
+            const float miss_ema = weights_->spill_moe->stats().miss_frac_ema;
+            solo_draft_policy_.observe_spill_miss_rate(miss_ema);
             if (spec_policy != nullptr) {
-                spec_policy->observe_spill_miss_rate(weights_->spill_moe->stats().miss_frac_ema);
+                spec_policy->observe_spill_miss_rate(miss_ema);
             }
         }
 
@@ -586,11 +616,19 @@ SpecStats NemochonkRuntime::run_spec_decode(
 
         const auto round_t1 = clock_now();
         const bool was_graph_capture = (step_graph_captures_ != captures_before);
+        const bool was_verify_capture = (step_graph_captures_ != verify_captures_before);
         const double raw_round_ms =
             std::chrono::duration<double, std::milli>(round_t1 - round_t0).count();
+        const double raw_verify_ms =
+            std::chrono::duration<double, std::milli>(round_t1 - verify_t0).count();
         constexpr double k_min_gate_timing_ms = 0.05;
         const double round_ms =
             (!was_graph_capture && raw_round_ms >= k_min_gate_timing_ms) ? raw_round_ms : 0.0;
+        const double verify_ms =
+            (!was_verify_capture && raw_verify_ms >= k_min_gate_timing_ms) ? raw_verify_ms : 0.0;
+        if (verify_ms > 0.0) {
+            solo_draft_policy_.observe_cost(m, verify_ms);
+        }
 
         if (spec_policy != nullptr) {
             if (k_draft > 0) {
@@ -602,9 +640,18 @@ SpecStats NemochonkRuntime::run_spec_decode(
         if (used_wide_suffix) {
             drafter.on_wide_round(k_draft, accepted_drafts);
         }
-        if (mtp_drafter_ != nullptr && !used_suffix_bypass && neural_kd > 0 && k_draft > 0) {
-            const int neural_acc = std::min(accepted_drafts, neural_kd);
-            mle_depth.observe(neural_kd, neural_acc);
+        if (mtp_drafter_ != nullptr && !used_suffix_bypass && k_draft > 0) {
+            const std::span<const float> step_probs = mtp_drafter_->last_step_probs();
+            if (!step_probs.empty()) {
+                const int chain_acc =
+                    std::min(accepted_drafts, static_cast<int>(step_probs.size()));
+                solo_draft_policy_.observe_chain(step_probs, chain_acc,
+                                                 mtp_drafter_->last_draft_step_ms());
+            }
+            const int neural_obs_kd = std::min(k_draft, neural_kd);
+            if (neural_obs_kd > 0) {
+                mle_depth.observe(neural_obs_kd, std::min(accepted_drafts, neural_obs_kd));
+            }
         }
         if (mtp_hybrid != nullptr) {
             mtp_hybrid->observe_round_timing(used_suffix_bypass, mle_depth.p_hat(), round_ms);
