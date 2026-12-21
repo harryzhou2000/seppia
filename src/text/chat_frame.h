@@ -15,7 +15,8 @@ namespace seppia::text::detail {
 
 inline constexpr std::size_t k_max_header_tokens = 1024;
 inline constexpr std::size_t k_max_recipient_header_bytes = 256;
-inline constexpr int k_max_think_tool_probe_tokens = 16;
+inline constexpr int k_max_tag_probe_tokens = 16;
+inline constexpr std::size_t k_max_tag_probe_bytes = 256;
 
 struct StreamDriver;
 
@@ -37,6 +38,7 @@ struct FrameSink {
     bool has_tools() const noexcept;
     bool is_stopped() const noexcept;
     bool is_in_think_tag() const noexcept;
+    bool is_in_xml_param_value() const noexcept;
 };
 
 static_assert(!std::is_polymorphic_v<FrameSink>);
@@ -70,22 +72,28 @@ class TagFramer {
 
     bool has_active_probe() const noexcept { return probe_.has_value(); }
     bool probe_token(int32_t token, const FrameSink& sink);
+    void flush_probe(const FrameSink& sink);
     void feed_token(int32_t token, const FrameSink& sink);
     void feed(std::string_view chunk, const FrameSink& sink);
     void flush(const FrameSink& sink);
     void on_tool_closed();
-    std::size_t pending_bytes() const noexcept { return tool_tag_buf_.size(); }
+    std::size_t pending_bytes() const noexcept {
+        return tool_tag_buf_.size() + (probe_.has_value() ? probe_->held.size() : 0u);
+    }
 
   private:
     enum class BodyKind : uint8_t { thinking, content, tool };
+    enum class ProbeOrigin : uint8_t { thinking, tool_open, tool_close };
 
-    struct ThinkToolProbe {
+    struct TagProbe {
+        ProbeOrigin origin = ProbeOrigin::thinking;
         std::string held;
-        std::size_t open_tag_bytes = 0;
+        std::size_t trigger_tag_bytes = 0;
         int probed_tokens = 0;
     };
 
     void release_probe(const FrameSink& sink);
+    void commit_probe_as_tool(const FrameSink& sink);
     void flush_tool_tag_buf(const FrameSink& sink);
     void close_body(const FrameSink& sink);
     void route_content(std::string_view chunk, const FrameSink& sink);
@@ -93,7 +101,7 @@ class TagFramer {
     const FormatData* fmt_ = nullptr;
     BodyKind body_kind_ = BodyKind::content;
     std::string tool_tag_buf_;
-    std::optional<ThinkToolProbe> probe_;
+    std::optional<TagProbe> probe_;
 };
 
 class RecipientFramer {

@@ -4,6 +4,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <cstddef>
 #include <cstdint>
 
 #include "kernels/common/arch.cuh"
@@ -128,6 +129,19 @@ __device__ __forceinline__ void amax_to_ue8m0(float amax, uint8_t& ue8m0, float&
         ue8m0 = 0x7Fu;
         inv = 0.0f;
     }
+}
+
+__device__ __forceinline__ std::size_t sf_128x4_swizzle_idx(int r, int k_blk, int k_sf_tiles) {
+    const int r_tile = r >> 7;
+    const int r_in = r & 127;
+    const int k_tile = k_blk >> 2;
+    const int k_in = k_blk & 3;
+    const int sub_r = r_in & 31;
+    const int grp4 = r_in >> 5;
+    return (static_cast<std::size_t>(r_tile) * static_cast<std::size_t>(k_sf_tiles) +
+            static_cast<std::size_t>(k_tile)) *
+               512u +
+           static_cast<std::size_t>(sub_r * 16 + grp4 * 4 + k_in);
 }
 
 }  // namespace seppia::kernels::fp8x

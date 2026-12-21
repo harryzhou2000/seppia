@@ -491,7 +491,7 @@ TagToolParser::StepOutcome TagToolParser::step_value(const ToolSink& sink) {
     std::size_t end = std::string::npos;
     std::string_view matched_tag;
     for (const std::string_view tag :
-         {close_tag_, tag_spec_.param_close, tag_spec_.invoke_close, tag_spec_.param_open}) {
+         {tag_spec_.param_close, tag_spec_.invoke_close, tag_spec_.param_open}) {
         if (tag.empty()) continue;
         const std::size_t at = buf_.find(tag, scanned_bytes_);
         if (at < end) {
@@ -647,6 +647,12 @@ bool TagToolParser::flush(const ToolSink& sink) {
     bool hit_limit = false;
     if (phase_ == Phase::value) {
         std::string_view value = buf_;
+        if (!close_tag_.empty()) {
+            const std::string_view trimmed = uni::py_rstrip(value);
+            if (trimmed.ends_with(close_tag_)) {
+                value = trimmed.substr(0, trimmed.size() - close_tag_.size());
+            }
+        }
         if (!tag_spec_.param_close.empty()) {
             value.remove_suffix(partial_tag_suffix(value, tag_spec_.param_close));
         }

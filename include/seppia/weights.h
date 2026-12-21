@@ -203,6 +203,11 @@ enum class DenseLayout : uint8_t {
     s8tc_16x32 = 1,
 };
 
+enum class Nvfp4ActMode : uint8_t {
+    auto_pick = 0,
+    a16_only = 1,
+};
+
 struct Dense {
     const void* data = nullptr;
     const void* scales = nullptr;
@@ -220,6 +225,8 @@ struct Dense {
     int map_strips = 0;
     float global_scale = 1.0f;
     const void* swizzled_scales = nullptr;
+    Nvfp4ActMode nvfp4_act_mode = Nvfp4ActMode::auto_pick;
+    float act_scale = 0.0f;
 };
 
 using kernels::Expert;
@@ -419,9 +426,10 @@ inline std::optional<Dense> slice_rows(const Dense& w, int row_off, int rows,
         if (!zero_off_bytes.has_value()) return std::nullopt;
         out.zeros = static_cast<const uint8_t*>(w.zeros) + *zero_off_bytes;
     }
-    if (w.format == DenseFormat::mxfp8 && w.swizzled_scales != nullptr && (row_off % 128) == 0 &&
-        (rows % 128) == 0) {
-        const std::size_t sf_col_tiles = (static_cast<std::size_t>(w.cols / 32) + 3u) / 4u;
+    if ((w.format == DenseFormat::mxfp8 || w.format == DenseFormat::nvfp4) &&
+        w.swizzled_scales != nullptr && (row_off % 128) == 0 && (rows % 128) == 0) {
+        const std::size_t grp = (w.format == DenseFormat::nvfp4) ? 16u : 32u;
+        const std::size_t sf_col_tiles = (static_cast<std::size_t>(w.cols) / grp + 3u) / 4u;
         const auto tile_row_bytes = detail::checked_mul_bytes(sf_col_tiles, std::size_t{512});
         if (!tile_row_bytes.has_value()) return std::nullopt;
         const auto swizzled_off_bytes =
@@ -447,6 +455,18 @@ inline void validate_dense(const Dense& w, int expected_k = 0, bool allow_row_ma
     }
     if (w.format != DenseFormat::nvfp4 && w.global_scale != 1.0f) {
         throw std::runtime_error("weights::validate_dense: global_scale != 1 only valid for nvfp4");
+    }
+    if (w.nvfp4_act_mode != Nvfp4ActMode::auto_pick &&
+        w.nvfp4_act_mode != Nvfp4ActMode::a16_only) {
+        throw std::runtime_error("weights::validate_dense: invalid nvfp4_act_mode");
+    }
+    if (!std::isfinite(w.act_scale) || w.act_scale < 0.0f) {
+        throw std::runtime_error("weights::validate_dense: act_scale must be finite and >= 0");
+    }
+    if (w.format != DenseFormat::nvfp4 &&
+        (w.nvfp4_act_mode != Nvfp4ActMode::auto_pick || w.act_scale != 0.0f)) {
+        throw std::runtime_error(
+            "weights::validate_dense: nvfp4_act_mode/act_scale only valid for nvfp4");
     }
     const FormatSpec spec = dense_spec(w.format);
     if (w.layout == DenseLayout::s8tc_16x32) {

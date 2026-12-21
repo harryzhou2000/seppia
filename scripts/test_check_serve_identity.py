@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import struct
 import sys
 import tempfile
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -28,6 +31,11 @@ class MockState:
         self.post_batch_hit = False
         self.logprobs_requests = 0
         self.concurrent_logprobs_requests = 0
+        self.vision_requests = 0
+        self.saw_vision = False
+        self.post_vision_text_hit = False
+        self.vision_multi_requests = 0
+        self.vision_concurrent_seen = False
 
 
 def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockState]:
@@ -66,14 +74,40 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                 return
             n = int(self.headers.get("Content-Length", "0"))
             req = json.loads(self.rfile.read(n).decode("utf-8"))
-            prompt = str(req["messages"][0]["content"])
-            digest = hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:12]
+            raw_content = req["messages"][0]["content"]
+            image_urls: list[str] = []
+            if isinstance(raw_content, list):
+                text_parts: list[str] = []
+                for part in raw_content:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "text":
+                        text_parts.append(str(part.get("text") or ""))
+                    elif part.get("type") == "image_url":
+                        img_obj = part.get("image_url") or {}
+                        image_urls.append(str(img_obj.get("url") or ""))
+                prompt = "\n".join(text_parts)
+                digest_input = "|".join([prompt, *image_urls])
+            else:
+                prompt = str(raw_content)
+                digest_input = prompt
+            digest = hashlib.sha1(digest_input.encode("utf-8")).hexdigest()[:12]
+            is_vision = len(image_urls) > 0
 
             with state.lock:
                 state.in_flight += 1
                 concurrent = state.in_flight > 1
                 if concurrent:
                     state.saw_concurrent = True
+                    if is_vision:
+                        state.vision_concurrent_seen = True
+                if is_vision:
+                    state.vision_requests += 1
+                    state.saw_vision = True
+                    if len(image_urls) >= 2:
+                        state.vision_multi_requests += 1
+                elif state.saw_vision:
+                    state.post_vision_text_hit = True
                 call_num = state.prompt_calls.get(digest, 0) + 1
                 state.prompt_calls[digest] = call_num
                 after_batch = state.saw_concurrent and not concurrent
@@ -106,12 +140,25 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                     "repeat_micro_tie",
                     "post_batch_micro_tie",
                     "logprobs_unsupported",
+                    "vision_repeat_drift",
+                    "vision_canned_same",
+                    "vision_multi_fail",
+                    "vision_concurrent_fail",
+                    "vision_post_text_drift",
                 ) and not (state.mode in ("post_batch_crash", "post_batch_micro_tie") and after_batch):
                     time.sleep(0.015)
                     with state.lock:
                         if state.in_flight > 1:
                             concurrent = True
                             state.saw_concurrent = True
+                            if is_vision:
+                                state.vision_concurrent_seen = True
+                if state.mode == "vision_multi_fail" and len(image_urls) >= 2:
+                    self._send_json(500, {"error": "multi-image encoder error"})
+                    return
+                if state.mode == "vision_concurrent_fail" and is_vision and concurrent:
+                    self._send_json(500, {"error": "concurrent vision OOM"})
+                    return
                 if state.mode == "logprobs_unsupported" and req.get("logprobs"):
                     self._send_json(400, {"error": "'logprobs' is not supported by this model"})
                     return
@@ -230,6 +277,12 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                                 _tok_row(" tail", -0.02, [(" tail", -0.02)]),
                             ]
                         }
+                elif state.mode == "vision_canned_same" and is_vision:
+                    text = "This is an image."
+                elif state.mode == "vision_repeat_drift" and is_vision and call_num == 2:
+                    text += ":VISION_DRIFT"
+                elif state.mode == "vision_post_text_drift" and (not is_vision) and state.saw_vision:
+                    text += ":KV_CORRUPTED"
                 elif state.mode == "repeat_drift" and call_num == 2:
                     text += ":DRIFT"
                 elif state.mode == "batch_drift" and concurrent:
@@ -654,6 +707,70 @@ def test_adversarial_logprob_margin_edge_cases() -> None:
             s.server_close()
 
 
+def test_vision_png_and_suite() -> None:
+    for label, width_px, height_px, pattern, _prompt in csi.DEFAULT_VISION_CASES:
+        uri = csi.make_test_png_data_uri(width_px, height_px, pattern)
+        assert uri.startswith("data:image/png;base64,"), label
+        raw = base64.b64decode(uri.split(",", 1)[1])
+        assert raw[:8] == b"\x89PNG\r\n\x1a\n", label
+        ihdr_len = struct.unpack(">I", raw[8:12])[0]
+        assert ihdr_len == 13 and raw[12:16] == b"IHDR", label
+        got_w, got_h, depth, color_type = struct.unpack(">IIBB", raw[16:26])
+        assert (got_w, got_h, depth, color_type) == (width_px, height_px, 8, 2), label
+        idat_off = 8 + 4 + 4 + 13 + 4
+        idat_len = struct.unpack(">I", raw[idat_off : idat_off + 4])[0]
+        assert raw[idat_off + 4 : idat_off + 8] == b"IDAT", label
+        scanlines = zlib.decompress(raw[idat_off + 8 : idat_off + 8 + idat_len])
+        assert len(scanlines) == (1 + width_px * 3) * height_px, label
+
+    srv_ok, url_ok, st_ok = _start_mock("clean")
+    srv_rep, url_rep, _ = _start_mock("vision_repeat_drift")
+    srv_same, url_same, _ = _start_mock("vision_canned_same")
+    srv_multi, url_multi, _ = _start_mock("vision_multi_fail")
+    srv_conc, url_conc, _ = _start_mock("vision_concurrent_fail")
+    srv_post, url_post, _ = _start_mock("vision_post_text_drift")
+    try:
+        assert csi.main(["--url", url_ok, "--concurrency", "4", "--no-long-prompt", "--vision"]) == 0
+        assert st_ok.vision_requests >= 12, st_ok.vision_requests
+        assert st_ok.vision_multi_requests == 1, st_ok.vision_multi_requests
+        assert st_ok.vision_concurrent_seen
+        assert st_ok.post_vision_text_hit
+
+        rep_ok = csi.run_identity_suite(url_ok, concurrency=4, run_long_prompt=False, run_vision=True)
+        assert rep_ok["passed"], rep_ok["failures"]
+        for key in (
+            "vision_sizes",
+            "vision_repeat",
+            "vision_multi_image",
+            "vision_concurrent",
+            "vision_post_text",
+            "vision",
+        ):
+            assert rep_ok["checks"][key] == "PASS", (key, rep_ok["checks"])
+        assert "Vision: sizes=6/6, C=4" in csi.format_summary(rep_ok)
+
+        rep_drift = csi.run_identity_suite(url_rep, concurrency=2, run_long_prompt=False, run_vision=True)
+        assert not rep_drift["passed"] and rep_drift["checks"]["vision_repeat"] == "FAIL"
+        assert rep_drift["checks"]["vision"] == "FAIL"
+
+        rep_same = csi.run_identity_suite(url_same, concurrency=2, run_long_prompt=False, run_vision=True)
+        assert not rep_same["passed"] and rep_same["checks"]["vision_sizes"] == "FAIL"
+
+        rep_multi = csi.run_identity_suite(url_multi, concurrency=2, run_long_prompt=False, run_vision=True)
+        assert not rep_multi["passed"] and rep_multi["checks"]["vision_multi_image"] == "FAIL"
+
+        rep_conc = csi.run_identity_suite(url_conc, concurrency=2, run_long_prompt=False, run_vision=True)
+        assert not rep_conc["passed"] and rep_conc["checks"]["vision_concurrent"] == "FAIL"
+
+        rep_post = csi.run_identity_suite(url_post, concurrency=2, run_long_prompt=False, run_vision=True)
+        assert not rep_post["passed"] and rep_post["checks"]["vision_post_text"] == "FAIL"
+        assert rep_post["checks"]["vision"] == "FAIL"
+    finally:
+        for s in (srv_ok, srv_rep, srv_same, srv_multi, srv_conc, srv_post):
+            s.shutdown()
+            s.server_close()
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -665,7 +782,8 @@ def main() -> int:
     test_concurrency_serialization_and_strict_perf()
     test_batch_logprob_margin_equivalence()
     test_adversarial_logprob_margin_edge_cases()
-    print("PASS test_check_serve_identity (10/10)")
+    test_vision_png_and_suite()
+    print("PASS test_check_serve_identity (11/11)")
     return 0
 
 

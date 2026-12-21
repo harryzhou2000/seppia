@@ -8,19 +8,24 @@ endpoint (`temperature=0.0`, `seed=42`, `max_tokens=64`):
   3. Post-batch lifecycle : solo prompt 0 immediately after C=N burst -> must not error or drift.
   4. Long-prompt prefill  : ~1,500-token deterministic prompt (`--long-prompt`) -> valid output.
   5. Cross-mode / build   : `--save-ref` / `--compare-ref` exact greedy diff (e.g. spec vs no-spec).
+  6. Multi-size vision    : `--vision` sweeps `{33x19, 256x256, 1280x720, 720x1280, 2560x1440, 3000x40}`,
+                            repeat determinism, 2-image turn, C=4 concurrent mixed-size burst, and post-vision text turn.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import json
 import math
+import struct
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +49,83 @@ DEFAULT_PROMPTS: tuple[tuple[str, str], ...] = (
 )
 
 SLOT_TAG_RE_PREFIX = "SLOT_TAG_"
+
+DEFAULT_VISION_CASES: tuple[tuple[str, int, int, str, str], ...] = (
+    ("33x19", 33, 19, "red_border", "Describe the main color of this image in one short sentence."),
+    ("256x256", 256, 256, "green_blue_split", "Describe the two colors and layout of this image in one short sentence."),
+    ("1280x720", 1280, 720, "blue_yellow_band", "Describe the colors and orientation of this image in one short sentence."),
+    ("720x1280", 720, 1280, "yellow_purple_stripe", "Describe the colors and vertical layout of this image in one short sentence."),
+    ("2560x1440", 2560, 1440, "cyan_magenta_quad", "Describe the colors and quadrants of this image in one short sentence."),
+    ("3000x40", 3000, 40, "red_white_stripes", "Describe the stripe pattern and aspect ratio of this image in one short sentence."),
+)
+
+
+def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+    crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+
+def make_test_png_bytes(width_px: int, height_px: int, pattern: str = "red_border") -> bytes:
+    if width_px < 1 or height_px < 1:
+        raise ValueError(f"invalid PNG dimensions: {width_px}x{height_px}")
+
+    def solid_row(rgb: tuple[int, int, int]) -> bytes:
+        return b"\x00" + bytes(rgb) * width_px
+
+    if pattern == "red_border":
+        border = solid_row((245, 245, 245))
+        if width_px >= 3:
+            inner = b"\x00" + bytes((245, 245, 245)) + bytes((220, 30, 30)) * (width_px - 2) + bytes((245, 245, 245))
+        else:
+            inner = solid_row((220, 30, 30))
+        raw = b"".join([border if (y == 0 or y == height_px - 1) else inner for y in range(height_px)])
+    elif pattern == "green_blue_split":
+        top_n = height_px // 2
+        raw = solid_row((25, 200, 55)) * top_n + solid_row((25, 65, 220)) * (height_px - top_n)
+    elif pattern == "blue_yellow_band":
+        y0 = height_px // 3
+        y1 = (2 * height_px) // 3
+        blue = solid_row((25, 90, 230))
+        yellow = solid_row((245, 220, 20))
+        raw = blue * y0 + yellow * (y1 - y0) + blue * (height_px - y1)
+    elif pattern == "yellow_purple_stripe":
+        x0 = width_px // 3
+        x1 = (2 * width_px) // 3
+        row = (
+            b"\x00"
+            + bytes((245, 200, 20)) * x0
+            + bytes((140, 30, 210)) * (x1 - x0)
+            + bytes((245, 200, 20)) * (width_px - x1)
+        )
+        raw = row * height_px
+    elif pattern == "cyan_magenta_quad":
+        half_w = width_px // 2
+        half_h = height_px // 2
+        top_row = solid_row((20, 210, 220))
+        bot_row = b"\x00" + bytes((20, 210, 220)) * half_w + bytes((185, 25, 145)) * (width_px - half_w)
+        raw = top_row * half_h + bot_row * (height_px - half_h)
+    elif pattern == "red_white_stripes":
+        stripe_px = max(1, width_px // 12)
+        parts: list[bytes] = [b"\x00"]
+        x = 0
+        toggle = False
+        while x < width_px:
+            run = min(stripe_px, width_px - x)
+            parts.append(bytes((230, 30, 30) if not toggle else (245, 245, 245)) * run)
+            x += run
+            toggle = not toggle
+        raw = b"".join(parts) * height_px
+    else:
+        raw = solid_row((100, 140, 200)) * height_px
+
+    ihdr = struct.pack(">IIBBBBB", width_px, height_px, 8, 2, 0, 0, 0)
+    idat = zlib.compress(raw, level=1)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+
+
+def make_test_png_data_uri(width_px: int, height_px: int, pattern: str = "red_border") -> str:
+    b64 = base64.b64encode(make_test_png_bytes(width_px, height_px, pattern)).decode("ascii")
+    return f"data:image/png;base64,{b64}"
 
 
 def make_long_prompt(target_tokens: int = 1500) -> str:
@@ -149,10 +231,10 @@ def _check_strict_perf(
     return ok
 
 
-def complete_one(
+def _complete_content(
     base_url: str,
     model: str,
-    prompt: str,
+    content: str | list[dict[str, Any]],
     *,
     max_tokens: int,
     seed: int,
@@ -163,7 +245,7 @@ def complete_one(
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [{"role": "user", "content": content}],
         "temperature": 0.0,
         "seed": seed,
         "max_tokens": max_tokens,
@@ -185,9 +267,9 @@ def complete_one(
     if not choices:
         raise RuntimeError(f"missing choices in response: {str(obj)[:200]}")
     msg = choices[0].get("message") or {}
-    content = str(msg.get("content") or "")
+    reply_content = str(msg.get("content") or "")
     reasoning = str(msg.get("reasoning_content") or "")
-    text = f"<think>{reasoning}</think>{content}" if reasoning else content
+    text = f"<think>{reasoning}</think>{reply_content}" if reasoning else reply_content
     finish_reason = str(choices[0].get("finish_reason") or "")
     lp_obj = choices[0].get("logprobs")
     lp_content = lp_obj.get("content") if isinstance(lp_obj, dict) and isinstance(lp_obj.get("content"), list) else None
@@ -198,7 +280,7 @@ def complete_one(
         raise RuntimeError(f"empty completion (finish_reason={finish_reason!r}, usage={usage})")
     res: dict[str, Any] = {
         "text": text,
-        "content": content,
+        "content": reply_content,
         "finish_reason": finish_reason,
         "prompt_tokens": prompt_toks,
         "completion_tokens": comp_toks,
@@ -207,6 +289,57 @@ def complete_one(
     if lp_content is not None:
         res["logprobs"] = lp_content
     return res
+
+
+def complete_one(
+    base_url: str,
+    model: str,
+    prompt: str,
+    *,
+    max_tokens: int,
+    seed: int,
+    api_key: str,
+    timeout_s: float,
+    want_logprobs: bool = False,
+    top_logprobs: int = 5,
+) -> dict[str, Any]:
+    return _complete_content(
+        base_url,
+        model,
+        prompt,
+        max_tokens=max_tokens,
+        seed=seed,
+        api_key=api_key,
+        timeout_s=timeout_s,
+        want_logprobs=want_logprobs,
+        top_logprobs=top_logprobs,
+    )
+
+
+def complete_vision(
+    base_url: str,
+    model: str,
+    image_uris: list[str],
+    prompt: str,
+    *,
+    max_tokens: int,
+    seed: int,
+    api_key: str,
+    timeout_s: float,
+) -> dict[str, Any]:
+    parts: list[dict[str, Any]] = [
+        {"type": "image_url", "image_url": {"url": uri}} for uri in image_uris
+    ]
+    parts.append({"type": "text", "text": prompt})
+    return _complete_content(
+        base_url,
+        model,
+        parts,
+        max_tokens=max_tokens,
+        seed=seed,
+        api_key=api_key,
+        timeout_s=timeout_s,
+    )
 
 
 def _extract_slot_tags(text: str) -> set[str]:
@@ -467,6 +600,165 @@ def _run_concurrent_wave(
     return ok, batch, wall_s, toks, tps, near_ties
 
 
+def _run_vision_checks(
+    base_url: str,
+    model: str,
+    *,
+    solo_text_name: str,
+    solo_text_prompt: str,
+    solo_text_ref: dict[str, Any],
+    max_tokens: int,
+    seed: int,
+    api_key: str,
+    timeout_s: float,
+    checks: dict[str, str],
+    failures: list[str],
+) -> dict[str, Any]:
+    uris: dict[str, str] = {}
+    prompts: dict[str, str] = {}
+    for label, width_px, height_px, pattern, prompt in DEFAULT_VISION_CASES:
+        uris[label] = make_test_png_data_uri(width_px, height_px, pattern)
+        prompts[label] = prompt
+
+    def call_vision(img_uris: list[str], prompt: str) -> dict[str, Any]:
+        return complete_vision(
+            base_url,
+            model,
+            img_uris,
+            prompt,
+            max_tokens=max_tokens,
+            seed=seed,
+            api_key=api_key,
+            timeout_s=timeout_s,
+        )
+
+    def check_vision_health(label: str, res: dict[str, Any]) -> bool:
+        stutter = detect_stutter_corruption(res.get("content") or res["text"])
+        if stutter is not None:
+            failures.append(f"{label}: duplicate-token stutter ({stutter})")
+            return False
+        return True
+
+    # V1: Single-image multi-size sweep
+    sizes_out: dict[str, dict[str, Any]] = {}
+    sizes_ok = True
+    for label, _w, _h, _pat, prompt in DEFAULT_VISION_CASES:
+        try:
+            res = call_vision([uris[label]], prompt)
+            sizes_out[label] = res
+            sizes_ok = check_vision_health(f"vision_sizes[{label}]", res) and sizes_ok
+        except Exception as exc:
+            sizes_out[label] = {"error": str(exc)}
+            failures.append(f"vision_sizes[{label}]: {exc}")
+            sizes_ok = False
+    valid_texts = {r["text"] for r in sizes_out.values() if isinstance(r, dict) and "text" in r}
+    if len(sizes_out) == len(DEFAULT_VISION_CASES) and len(valid_texts) < 2:
+        failures.append("vision_sizes: all distinct color/pattern images produced identical degenerate output")
+        sizes_ok = False
+    checks["vision_sizes"] = "PASS" if sizes_ok else "FAIL"
+
+    # V2: Repeat determinism on the same image (Solo_A == Solo_B)
+    repeat_label = "256x256"
+    repeat_out: dict[str, Any] = {}
+    repeat_ok = False
+    if "text" in sizes_out.get(repeat_label, {}):
+        try:
+            repeat_out = call_vision([uris[repeat_label]], prompts[repeat_label])
+            repeat_ok = _check_equal(
+                f"vision_repeat[{repeat_label}]",
+                sizes_out[repeat_label],
+                repeat_out,
+                failures,
+            )
+        except Exception as exc:
+            repeat_out = {"error": str(exc)}
+            failures.append(f"vision_repeat[{repeat_label}]: {exc}")
+    else:
+        failures.append(f"vision_repeat[{repeat_label}]: reference solo image failed")
+    checks["vision_repeat"] = "PASS" if repeat_ok else "FAIL"
+
+    # V3: Multi-image turn (2 different-size images in one message)
+    multi_out: dict[str, Any] = {}
+    multi_ok = False
+    try:
+        multi_out = call_vision(
+            [uris["33x19"], uris["256x256"]],
+            "Compare the main colors of the first image and the second image in one short sentence.",
+        )
+        multi_ok = check_vision_health("vision_multi_image", multi_out)
+    except Exception as exc:
+        multi_out = {"error": str(exc)}
+        failures.append(f"vision_multi_image: {exc}")
+    checks["vision_multi_image"] = "PASS" if multi_ok else "FAIL"
+
+    # V4: Concurrent C=4 mixed-size image requests
+    conc_labels = ("33x19", "256x256", "720x1280", "3000x40")
+    barrier = threading.Barrier(len(conc_labels))
+    conc_out: dict[str, dict[str, Any]] = {}
+    conc_ok = True
+
+    def vision_worker(label: str) -> tuple[str, dict[str, Any] | None, str | None]:
+        barrier.wait(timeout=15.0)
+        try:
+            return label, call_vision([uris[label]], prompts[label]), None
+        except Exception as exc:
+            return label, None, str(exc)
+
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(conc_labels)) as pool:
+        futs = [pool.submit(vision_worker, lbl) for lbl in conc_labels]
+        for fut in futs:
+            lbl, res, err = fut.result()
+            if err is not None:
+                conc_out[lbl] = {"error": err}
+                failures.append(f"vision_concurrent[{lbl}]: {err}")
+                conc_ok = False
+            elif res is not None:
+                conc_out[lbl] = res
+                conc_ok = check_vision_health(f"vision_concurrent[{lbl}]", res) and conc_ok
+    conc_wall_s = round(time.perf_counter() - t0, 3)
+    checks["vision_concurrent"] = "PASS" if conc_ok else "FAIL"
+
+    # V5: Post-vision text-only turn (proves vision did not corrupt KV / prefix cache)
+    post_text_out: dict[str, Any] = {}
+    post_text_ok = False
+    try:
+        post_text_out = complete_one(
+            base_url,
+            model,
+            solo_text_prompt,
+            max_tokens=max_tokens,
+            seed=seed,
+            api_key=api_key,
+            timeout_s=timeout_s,
+        )
+        post_text_ok = _check_equal(
+            f"vision_post_text[{solo_text_name}]",
+            solo_text_ref,
+            post_text_out,
+            failures,
+        )
+    except Exception as exc:
+        post_text_out = {"error": str(exc)}
+        failures.append(f"vision_post_text[{solo_text_name}]: {exc}")
+    checks["vision_post_text"] = "PASS" if post_text_ok else "FAIL"
+
+    all_ok = sizes_ok and repeat_ok and multi_ok and conc_ok and post_text_ok
+    checks["vision"] = "PASS" if all_ok else "FAIL"
+    return {
+        "sizes": sizes_out,
+        "repeat": repeat_out,
+        "multi_image": multi_out,
+        "concurrent": {
+            "concurrency": len(conc_labels),
+            "wall_s": conc_wall_s,
+            "outputs": conc_out,
+        },
+        "post_text": post_text_out,
+        "passed": all_ok,
+    }
+
+
 def run_identity_suite(
     base_url: str,
     *,
@@ -481,6 +773,7 @@ def run_identity_suite(
     run_long_prompt: bool = True,
     long_prompt_tokens: int = 1500,
     prefill_lengths: list[int] | None = None,
+    run_vision: bool = False,
     compare_ref: dict[str, Any] | None = None,
     require_concurrency: bool = True,
     max_overlap_ratio: float = 0.85,
@@ -628,7 +921,24 @@ def run_identity_suite(
         if len(lengths) > 1:
             checks["long_prompt"] = "PASS" if all_long_ok else "FAIL"
 
-    # 5. Cross-mode / cross-build reference compare
+    # 5. Optional multi-size vision suite (--vision)
+    vision_rep: dict[str, Any] | None = None
+    if run_vision:
+        vision_rep = _run_vision_checks(
+            base_url,
+            resolved_model,
+            solo_text_name=active[0][0],
+            solo_text_prompt=active[0][1],
+            solo_text_ref=solo[active[0][0]],
+            max_tokens=max_tokens,
+            seed=seed,
+            api_key=api_key,
+            timeout_s=timeout_s,
+            checks=checks,
+            failures=failures,
+        )
+
+    # 6. Cross-mode / cross-build reference compare
     if compare_ref is not None:
         ref_ok = True
         compared = 0
@@ -646,7 +956,7 @@ def run_identity_suite(
             failures.append("compare_ref: no overlapping prompt keys found in reference JSON")
         checks["compare_ref"] = "PASS" if ref_ok else "FAIL"
 
-    # 6. Server /v1/stats batch capacity & strict fast-path gate
+    # 7. Server /v1/stats batch capacity & strict fast-path gate
     server_stats = fetch_server_stats(base_url, api_key, timeout_s)
     if require_concurrency and max_c > 1:
         if isinstance(server_stats, dict) and isinstance(server_stats.get("batch"), dict):
@@ -687,6 +997,7 @@ def run_identity_suite(
         "post_batch_solo": post_solo,
         "long_prompt": long_out,
         "long_prompts": long_runs,
+        "vision": vision_rep,
         "failures": failures,
         "passed": len(failures) == 0,
     }
@@ -713,6 +1024,14 @@ def format_summary(rep: dict[str, Any]) -> str:
     else:
         lines.append(
             f"Batch C={rep['concurrency']}: wall={rep['batch_wall_s']:.2f}s, tokens={rep['batch_completion_tokens']}, agg={rep['batch_agg_tok_s']:.1f} tok/s"
+        )
+    vision = rep.get("vision")
+    if isinstance(vision, dict):
+        sizes = vision.get("sizes") or {}
+        ok_sizes = sum(1 for v in sizes.values() if isinstance(v, dict) and "text" in v)
+        conc = vision.get("concurrent") or {}
+        lines.append(
+            f"Vision: sizes={ok_sizes}/{len(sizes)}, C={conc.get('concurrency', 0)} wall={float(conc.get('wall_s') or 0.0):.2f}s"
         )
     for name, status in rep["checks"].items():
         lines.append(f"  [{status}] {name}")
@@ -751,6 +1070,11 @@ def main(argv: list[str] | None = None) -> int:
         "--prefill-lengths",
         default=None,
         help="Comma-separated approximate prefill token lengths (e.g. '1500,8192,32768')",
+    )
+    ap.add_argument(
+        "--vision",
+        action="store_true",
+        help="Run multi-size vision checks: single images {33x19, 256x256, 1280x720, 720x1280, 2560x1440, 3000x40}, repeat determinism, 2-image turn, C=4 concurrent mixed-size burst, and post-vision text turn",
     )
     ap.add_argument("--prompts-json", default=None, help="Optional JSON list of {name, prompt} overrides")
     ap.add_argument("--save-ref", default=None, help="Save greedy outputs JSON for cross-mode/cross-build compare")
@@ -797,6 +1121,7 @@ def main(argv: list[str] | None = None) -> int:
             run_long_prompt=a.long_prompt,
             long_prompt_tokens=a.long_prompt_tokens,
             prefill_lengths=prefill_lengths,
+            run_vision=a.vision,
             compare_ref=compare_ref,
             require_concurrency=a.require_concurrency,
             max_overlap_ratio=a.max_overlap_ratio,

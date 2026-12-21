@@ -3886,6 +3886,73 @@ int main(int argc, char** argv) {
 
         ok &= test_dense_epilogue_matrix(ctx, rng, fast_mode);
 
+        {
+            const Stream s = ctx.stream.get();
+            constexpr int k_cols = 512;
+            for (const F fmt : {F::bf16, F::fp8, F::mxfp8, F::q8_0}) {
+                for (const int rows : {16, 1000, 16384, 20000}) {
+                    const DenseMat mat = make_dense(rng, rows, k_cols, fmt, 0.2);
+                    const weights::Dense src = mat.desc();
+                    const std::size_t raw_bytes =
+                        static_cast<std::size_t>(rows) * static_cast<std::size_t>(k_cols / 32) *
+                        18u;
+                    const std::size_t s8_bytes =
+                        dense::s8tc_matrix_bytes(F::q4_0, rows, k_cols);
+                    DeviceArray<uint8_t> d_raw(raw_bytes);
+                    DeviceArray<uint8_t> d_ref(s8_bytes);
+                    DeviceArray<uint8_t> d_got(s8_bytes);
+                    d_ref.zero(s);
+                    d_got.zero(s);
+
+                    dense::pack_dense_to_q4_0(src, d_raw.get(), s);
+                    dense::repack_to_s8tc(d_raw.get(), F::q4_0, rows, k_cols, d_ref.get(), s);
+                    const int chunk_rows = (rows >= 20000) ? 16384 : 256;
+                    dense::pack_dense_to_q4_0_s8tc_chunked(src, d_got.get(), s, chunk_rows);
+                    ctx.sync();
+
+                    const auto ref_h = d_ref.download();
+                    const auto got_h = d_got.download();
+                    SEPPIA_TEST_EQ(ref_h.size(), got_h.size());
+                    SEPPIA_TEST_EQ(std::memcmp(ref_h.data(), got_h.data(), ref_h.size()), 0);
+                }
+            }
+
+            {
+                constexpr int k_big_rows = 131072;
+                constexpr int k_big_cols = 256;
+                SEPPIA_TEST_CHECK(
+                    dense::q4_0_s8tc_chunk_scratch_bytes(k_big_rows, k_big_cols) <=
+                    (std::size_t{20} << 20));
+                const DenseMat big = make_dense(rng, k_big_rows, k_big_cols, F::bf16, 0.1);
+                const std::size_t s8_bytes =
+                    dense::s8tc_matrix_bytes(F::q4_0, k_big_rows, k_big_cols);
+                DeviceArray<uint8_t> d_got(s8_bytes);
+                ctx.sync();
+                std::size_t free_before = 0, total_before = 0;
+                std::size_t free_after = 0, total_after = 0;
+                CUDA_CHECK(cudaMemGetInfo(&free_before, &total_before));
+                dense::pack_dense_to_q4_0_s8tc_chunked(big.desc(), d_got.get(), s);
+                ctx.sync();
+                CUDA_CHECK(cudaMemGetInfo(&free_after, &total_after));
+                SEPPIA_TEST_EQ(free_before, free_after);
+
+                const weights::Dense src_ok = big.desc();
+                SEPPIA_TEST_THROWS(
+                    dense::pack_dense_to_q4_0_s8tc_chunked(src_ok, d_got.get(), s, 0),
+                    std::runtime_error);
+                SEPPIA_TEST_THROWS(
+                    dense::pack_dense_to_q4_0_s8tc_chunked(src_ok, d_got.get(), s, 15),
+                    std::runtime_error);
+                SEPPIA_TEST_THROWS(
+                    dense::pack_dense_to_q4_0_s8tc_chunked(src_ok, d_got.get(), s, 24),
+                    std::runtime_error);
+                SEPPIA_TEST_THROWS(
+                    dense::pack_dense_to_q4_0_s8tc_chunked(src_ok, nullptr, s, 256),
+                    std::runtime_error);
+            }
+            std::printf("PASS test_pack_dense_to_q4_0_s8tc_chunked\n");
+        }
+
         SEPPIA_TEST_CHECK(ok);
     });
 }

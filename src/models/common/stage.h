@@ -5,6 +5,7 @@
 #include "core/checkpoint.h"
 #include "core/convert.h"
 #include "core/math.h"
+#include "seppia/weights.h"
 
 #include <array>
 #include <cstddef>
@@ -137,5 +138,21 @@ inline void upload_pair(const void* a, std::size_t a_bytes, const void* b, std::
     out_a = da;
     out_b = db;
 }
+
+struct TensorUploadPart {
+    const checkpoint::TensorInfo* info = nullptr;
+    int rows = 0;
+};
+
+inline constexpr std::size_t k_chunked_upload_stage_bytes = std::size_t{16} << 20;
+
+void upload_repack_s8tc_chunked(std::span<const TensorUploadPart> parts, int total_rows, int cols,
+                                weights::DenseFormat fmt, void* dst_s8tc, cuda::Uploader& uploader,
+                                Stream stream,
+                                std::size_t max_stage_bytes = k_chunked_upload_stage_bytes);
+
+void upload_split_q8_0_chunked(std::span<const TensorUploadPart> parts, int total_rows, int cols,
+                               void* dst_qs, void* dst_ds, cuda::Uploader& uploader, Stream stream,
+                               std::size_t max_stage_bytes = k_chunked_upload_stage_bytes);
 
 }  // namespace seppia::model

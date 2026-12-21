@@ -18,14 +18,20 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <barrier>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1587,9 +1593,30 @@ void test_api_key_cache_isolation_modes() {
     }
 }
 
-std::string make_solid_bmp_data_uri(int width, int height) {
-    const int row_stride = ((width * 3 + 3) / 4) * 4;
-    const uint32_t pixel_bytes = static_cast<uint32_t>(row_stride * height);
+std::string encode_base64(std::span<const uint8_t> bytes) {
+    static constexpr char k_b64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((bytes.size() + 2u) / 3u) * 4u);
+    std::size_t i = 0;
+    for (; i + 2u < bytes.size(); i += 3u) {
+        const unsigned v =
+            (unsigned(bytes[i]) << 16) | (unsigned(bytes[i + 1]) << 8) | unsigned(bytes[i + 2]);
+        out += {k_b64[v >> 18], k_b64[(v >> 12) & 63], k_b64[(v >> 6) & 63], k_b64[v & 63]};
+    }
+    if (i + 1u == bytes.size()) {
+        const unsigned v = unsigned(bytes[i]) << 16;
+        out += {k_b64[v >> 18], k_b64[(v >> 12) & 63], '=', '='};
+    } else if (i + 2u == bytes.size()) {
+        const unsigned v = (unsigned(bytes[i]) << 16) | (unsigned(bytes[i + 1]) << 8);
+        out += {k_b64[v >> 18], k_b64[(v >> 12) & 63], k_b64[(v >> 6) & 63], '='};
+    }
+    return out;
+}
+
+std::string make_solid_bmp_data_uri(int width_px, int height_px) {
+    const int row_stride_bytes = ((width_px * 3 + 3) / 4) * 4;
+    const uint32_t pixel_bytes = static_cast<uint32_t>(row_stride_bytes * height_px);
     const uint32_t file_bytes = 54u + pixel_bytes;
     std::vector<uint8_t> bmp(file_bytes, 0u);
     auto put_u16 = [&](std::size_t off, uint16_t v) {
@@ -1607,28 +1634,491 @@ std::string make_solid_bmp_data_uri(int width, int height) {
     put_u32(2, file_bytes);
     put_u32(10, 54u);
     put_u32(14, 40u);
-    put_u32(18, static_cast<uint32_t>(width));
-    put_u32(22, static_cast<uint32_t>(height));
+    put_u32(18, static_cast<uint32_t>(width_px));
+    put_u32(22, static_cast<uint32_t>(height_px));
     put_u16(26, 1u);
     put_u16(28, 24u);
     put_u32(34, pixel_bytes);
-    static constexpr char k_b64[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out = "data:image/bmp;base64,";
-    out.reserve(out.size() + ((bmp.size() + 2u) / 3u) * 4u);
-    std::size_t i = 0;
-    for (; i + 2u < bmp.size(); i += 3u) {
-        const unsigned v = (unsigned(bmp[i]) << 16) | (unsigned(bmp[i + 1]) << 8) | unsigned(bmp[i + 2]);
-        out += {k_b64[v >> 18], k_b64[(v >> 12) & 63], k_b64[(v >> 6) & 63], k_b64[v & 63]};
+    return "data:image/bmp;base64," + encode_base64(bmp);
+}
+
+uint32_t crc32_update(uint32_t crc, std::span<const uint8_t> bytes) noexcept {
+    static constexpr auto k_table = [] {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256u; ++i) {
+            uint32_t c = i;
+            for (int bit = 0; bit < 8; ++bit) {
+                c = (c & 1u) != 0u ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    uint32_t c = crc ^ 0xFFFFFFFFu;
+    for (const uint8_t b : bytes) c = k_table[(c ^ b) & 0xFFu] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+void append_be32(std::vector<uint8_t>& out, uint32_t value) {
+    out.push_back(static_cast<uint8_t>((value >> 24) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>(value & 0xFFu));
+}
+
+void append_png_chunk(std::vector<uint8_t>& out, const char (&tag)[5],
+                      std::span<const uint8_t> payload) {
+    append_be32(out, static_cast<uint32_t>(payload.size()));
+    const std::array<uint8_t, 4> hdr = {
+        static_cast<uint8_t>(tag[0]), static_cast<uint8_t>(tag[1]),
+        static_cast<uint8_t>(tag[2]), static_cast<uint8_t>(tag[3]),
+    };
+    out.insert(out.end(), hdr.begin(), hdr.end());
+    out.insert(out.end(), payload.begin(), payload.end());
+    uint32_t crc = crc32_update(0u, hdr);
+    crc = crc32_update(crc, payload);
+    append_be32(out, crc);
+}
+
+std::vector<uint8_t> make_gradient_png_bytes(int width_px, int height_px, uint8_t red,
+                                             uint8_t green, uint8_t blue, uint8_t step_red = 1,
+                                             uint8_t step_green = 2, uint8_t step_blue = 3) {
+    std::vector<uint8_t> idat;
+    idat.reserve(static_cast<std::size_t>(height_px) * 16u + 64u);
+    idat.push_back(0x78u);
+    idat.push_back(0x01u);
+
+    uint32_t bit_buf = 0u;
+    int bit_count = 0;
+    auto push_lsb = [&](uint32_t bits, int count) {
+        bit_buf |= bits << bit_count;
+        bit_count += count;
+        while (bit_count >= 8) {
+            idat.push_back(static_cast<uint8_t>(bit_buf & 0xFFu));
+            bit_buf >>= 8;
+            bit_count -= 8;
+        }
+    };
+    auto push_msb = [&](uint32_t code, int count) {
+        for (int shift = count - 1; shift >= 0; --shift) {
+            push_lsb((code >> shift) & 1u, 1);
+        }
+    };
+    auto emit_lit = [&](uint8_t byte_val) {
+        if (byte_val <= 143u) {
+            push_msb(0x30u + byte_val, 8);
+        } else {
+            push_msb(0x190u + static_cast<uint32_t>(byte_val - 144u), 9);
+        }
+    };
+    auto emit_repeat_dist3 = [&](int byte_count) {
+        while (byte_count >= 258) {
+            push_msb(197u, 8);
+            push_msb(2u, 5);
+            byte_count -= 258;
+        }
+        while (byte_count >= 9) {
+            push_msb(7u, 7);
+            push_msb(2u, 5);
+            byte_count -= 9;
+        }
+        if (byte_count >= 3) {
+            push_msb(static_cast<uint32_t>(byte_count - 2), 7);
+            push_msb(2u, 5);
+        }
+    };
+
+    constexpr uint64_t k_adler_mod = 65521ull;
+    uint64_t adler_s1 = 1ull;
+    uint64_t adler_s2 = 0ull;
+    auto adler_byte = [&](uint8_t b) {
+        adler_s1 = (adler_s1 + b) % k_adler_mod;
+        adler_s2 = (adler_s2 + adler_s1) % k_adler_mod;
+    };
+    auto adler_repeat_rgb = [&](uint8_t r, uint8_t g, uint8_t b, int pixel_count) {
+        if (pixel_count <= 0) return;
+        const uint64_t n = static_cast<uint64_t>(pixel_count);
+        const uint64_t sum = uint64_t(r) + uint64_t(g) + uint64_t(b);
+        const uint64_t tri = (n * (n - 1ull)) / 2ull;
+        const uint64_t delta_s2 =
+            3ull * n * adler_s1 + 3ull * sum * tri + n * (3ull * r + 2ull * g + b);
+        adler_s2 = (adler_s2 + delta_s2) % k_adler_mod;
+        adler_s1 = (adler_s1 + n * sum) % k_adler_mod;
+    };
+
+    push_lsb(1u, 1);
+    push_lsb(1u, 2);
+
+    emit_lit(1u);
+    adler_byte(1u);
+    emit_lit(red);
+    emit_lit(green);
+    emit_lit(blue);
+    adler_repeat_rgb(red, green, blue, 1);
+    if (width_px > 1) {
+        emit_lit(step_red);
+        emit_lit(step_green);
+        emit_lit(step_blue);
+        emit_repeat_dist3((width_px - 2) * 3);
+        adler_repeat_rgb(step_red, step_green, step_blue, width_px - 1);
     }
-    if (i + 1u == bmp.size()) {
-        const unsigned v = unsigned(bmp[i]) << 16;
-        out += {k_b64[v >> 18], k_b64[(v >> 12) & 63], '=', '='};
-    } else if (i + 2u == bmp.size()) {
-        const unsigned v = (unsigned(bmp[i]) << 16) | (unsigned(bmp[i + 1]) << 8);
-        out += {k_b64[v >> 18], k_b64[(v >> 12) & 63], k_b64[(v >> 6) & 63], '='};
+
+    const uint8_t vert_red = step_green;
+    const uint8_t vert_green = step_blue;
+    const uint8_t vert_blue = step_red;
+    for (int row = 1; row < height_px; ++row) {
+        emit_lit(2u);
+        adler_byte(2u);
+        emit_lit(vert_red);
+        emit_lit(vert_green);
+        emit_lit(vert_blue);
+        emit_repeat_dist3((width_px - 1) * 3);
+        adler_repeat_rgb(vert_red, vert_green, vert_blue, width_px);
     }
-    return out;
+
+    push_msb(0u, 7);
+    if (bit_count > 0) idat.push_back(static_cast<uint8_t>(bit_buf & 0xFFu));
+    append_be32(idat, static_cast<uint32_t>((adler_s2 << 16) | adler_s1));
+
+    std::vector<uint8_t> png = {0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n'};
+    png.reserve(png.size() + idat.size() + 64u);
+    std::vector<uint8_t> ihdr;
+    ihdr.reserve(13u);
+    append_be32(ihdr, static_cast<uint32_t>(width_px));
+    append_be32(ihdr, static_cast<uint32_t>(height_px));
+    ihdr.insert(ihdr.end(), {8u, 2u, 0u, 0u, 0u});
+    append_png_chunk(png, "IHDR", ihdr);
+    append_png_chunk(png, "IDAT", idat);
+    append_png_chunk(png, "IEND", {});
+    return png;
+}
+
+std::string make_gradient_png_data_uri(int width_px, int height_px, uint8_t red, uint8_t green,
+                                       uint8_t blue, uint8_t step_red = 1, uint8_t step_green = 2,
+                                       uint8_t step_blue = 3) {
+    return "data:image/png;base64," +
+           encode_base64(make_gradient_png_bytes(width_px, height_px, red, green, blue, step_red,
+                                                 step_green, step_blue));
+}
+
+Json make_vision_chat_req(std::string_view model, std::string_view text_prompt,
+                          std::span<const std::string> image_uris, int max_tokens = 16) {
+    Json parts = Json::array();
+    for (const std::string& uri : image_uris) {
+        parts.push_back({{"type", "image_url"}, {"image_url", {{"url", uri}}}});
+    }
+    parts.push_back({{"type", "text"}, {"text", std::string(text_prompt)}});
+    return Json{
+        {"model", std::string(model)},
+        {"max_tokens", max_tokens},
+        {"messages", Json::array({{{"role", "user"}, {"content", std::move(parts)}}})},
+    };
+}
+
+void test_vision_multi_size_http_matrix() {
+    struct DecodedImageInfo {
+        int width_px = 0;
+        int height_px = 0;
+        int token_pos = 0;
+        int tokens = 0;
+        std::size_t rgb_bytes = 0;
+        bool all_neg_ids = false;
+    };
+    struct CapturedVisionCall {
+        int prompt_tokens = 0;
+        std::vector<DecodedImageInfo> images;
+    };
+
+    const text::ChatFormat fmt = make_qwen4_chat_format();
+    constexpr image::GridSpec k_grid{.tile_px = 32};
+    constexpr int k_chunk_cap_tokens = 2048;
+
+    std::mutex capture_mu;
+    std::vector<CapturedVisionCall> captures;
+
+    FakeConfig cfg = make_reply_cfg("vision-matrix", fmt, "</think>ok<|im_end|>", 16384);
+    cfg.has_vision = true;
+    cfg.vision_grid = k_grid;
+    cfg.max_batch = 4;
+    cfg.max_batch_slots = 4;
+    cfg.initial_stats.prefill_chunk_tokens = k_chunk_cap_tokens;
+    cfg.responder = [&fmt, &capture_mu, &captures, k_grid](const Prompt& prompt) {
+        CapturedVisionCall rec;
+        rec.prompt_tokens = static_cast<int>(prompt.ids.size());
+        rec.images.reserve(prompt.images.size());
+        for (const PromptImage& img : prompt.images) {
+            const int tok_count = image::tokens(img.height_px, img.width_px, k_grid);
+            bool all_neg = tok_count > 0 && img.token_pos >= 0 &&
+                           img.token_pos + tok_count <= static_cast<int>(prompt.ids.size());
+            for (int k = 0; all_neg && k < tok_count; ++k) {
+                if (prompt.ids[static_cast<std::size_t>(img.token_pos + k)] >= 0) all_neg = false;
+            }
+            rec.images.push_back(DecodedImageInfo{
+                .width_px = img.width_px,
+                .height_px = img.height_px,
+                .token_pos = img.token_pos,
+                .tokens = tok_count,
+                .rgb_bytes = img.rgb ? img.rgb->size() : std::size_t{0},
+                .all_neg_ids = all_neg,
+            });
+        }
+        {
+            std::lock_guard<std::mutex> lock(capture_mu);
+            captures.push_back(std::move(rec));
+        }
+        return fmt.tokenizer().encode("</think>ok<|im_end|>", true);
+    };
+
+    serve::ServerOptions opts;
+    opts.max_model_len = 16384;
+    opts.images.enabled = true;
+    opts.images.limits.max_tokens = 4096;
+    TestServer ts(std::move(cfg), fmt, opts);
+    ts.cli.set_read_timeout(15, 0);
+
+    struct SizeCase {
+        const char* label;
+        int width_px;
+        int height_px;
+        bool expect_downscale;
+    };
+    const std::array<SizeCase, 10> size_cases = {{
+        {"1x1", 1, 1, false},
+        {"33x19", 33, 19, false},
+        {"256x256", 256, 256, false},
+        {"1280x720", 1280, 720, false},
+        {"720x1280", 720, 1280, false},
+        {"1920x1080", 1920, 1080, false},
+        {"1080x1920", 1080, 1920, false},
+        {"3840x2160", 3840, 2160, true},
+        {"3000x40", 3000, 40, false},
+        {"40x3000", 40, 3000, false},
+    }};
+
+    for (std::size_t idx = 0; idx < size_cases.size(); ++idx) {
+        const SizeCase& sc = size_cases[idx];
+        const std::string uri = make_gradient_png_data_uri(
+            sc.width_px, sc.height_px, static_cast<uint8_t>(20u + idx * 19u),
+            static_cast<uint8_t>(40u + idx * 17u), static_cast<uint8_t>(60u + idx * 13u));
+        const std::array<std::string, 1> uris = {uri};
+        const Json resp = post_json(
+            ts.cli, "/v1/chat/completions",
+            make_vision_chat_req("vision-matrix", std::string("describe ") + sc.label, uris), 200);
+        SEPPIA_TEST_EQ(resp.at("choices").at(0).at("message").at("content").get<std::string>(),
+                       "ok");
+
+        const auto calls = ts.engine.calls();
+        SEPPIA_TEST_CHECK(!calls.empty());
+        SEPPIA_TEST_EQ(calls.back().image_count, 1);
+
+        CapturedVisionCall last;
+        {
+            std::lock_guard<std::mutex> lock(capture_mu);
+            SEPPIA_TEST_CHECK(!captures.empty());
+            last = captures.back();
+        }
+        SEPPIA_TEST_EQ(last.images.size(), std::size_t{1});
+        const DecodedImageInfo& got = last.images[0];
+        SEPPIA_TEST_CHECK(got.all_neg_ids);
+        SEPPIA_TEST_CHECK(got.tokens > 0 && got.tokens <= k_chunk_cap_tokens);
+        SEPPIA_TEST_EQ(calls.back().image_tokens, got.tokens);
+        SEPPIA_TEST_EQ(got.rgb_bytes,
+                       static_cast<std::size_t>(got.width_px) * static_cast<std::size_t>(got.height_px) * 3u);
+
+        if (sc.expect_downscale) {
+            SEPPIA_TEST_CHECK(got.width_px > 0 && got.width_px < sc.width_px);
+            SEPPIA_TEST_CHECK(got.height_px > 0 && got.height_px < sc.height_px);
+            SEPPIA_TEST_CHECK(static_cast<int64_t>(got.width_px) * got.height_px <
+                              static_cast<int64_t>(sc.width_px) * sc.height_px);
+            SEPPIA_TEST_CHECK(got.tokens >= 1800 && got.tokens <= k_chunk_cap_tokens);
+            const double src_aspect = static_cast<double>(sc.width_px) / static_cast<double>(sc.height_px);
+            const double dst_aspect = static_cast<double>(got.width_px) / static_cast<double>(got.height_px);
+            SEPPIA_TEST_CHECK(std::abs(dst_aspect - src_aspect) < 0.05);
+        } else {
+            SEPPIA_TEST_EQ(got.width_px, sc.width_px);
+            SEPPIA_TEST_EQ(got.height_px, sc.height_px);
+            SEPPIA_TEST_EQ(got.tokens, image::tokens(sc.height_px, sc.width_px, k_grid));
+        }
+    }
+
+    {
+        const std::array<std::string, 3> multi_uris = {
+            make_gradient_png_data_uri(33, 19, 210, 30, 30),
+            make_gradient_png_data_uri(256, 256, 30, 210, 40),
+            make_gradient_png_data_uri(720, 1280, 30, 60, 220),
+        };
+        const Json resp = post_json(
+            ts.cli, "/v1/chat/completions",
+            make_vision_chat_req("vision-matrix", "compare three images", multi_uris), 200);
+        SEPPIA_TEST_EQ(resp.at("choices").at(0).at("message").at("content").get<std::string>(),
+                       "ok");
+
+        const auto calls = ts.engine.calls();
+        SEPPIA_TEST_EQ(calls.back().image_count, 3);
+        const int expect_t0 = image::tokens(19, 33, k_grid);
+        const int expect_t1 = image::tokens(256, 256, k_grid);
+        const int expect_t2 = image::tokens(1280, 720, k_grid);
+        SEPPIA_TEST_EQ(calls.back().image_tokens, expect_t0 + expect_t1 + expect_t2);
+
+        CapturedVisionCall last;
+        {
+            std::lock_guard<std::mutex> lock(capture_mu);
+            last = captures.back();
+        }
+        SEPPIA_TEST_EQ(last.images.size(), std::size_t{3});
+        const std::array<std::pair<int, int>, 3> expect_dims = {
+            {{33, 19}, {256, 256}, {720, 1280}},
+        };
+        for (std::size_t i = 0; i < 3u; ++i) {
+            const DecodedImageInfo& got = last.images[i];
+            SEPPIA_TEST_EQ(got.width_px, expect_dims[i].first);
+            SEPPIA_TEST_EQ(got.height_px, expect_dims[i].second);
+            SEPPIA_TEST_EQ(got.rgb_bytes,
+                           static_cast<std::size_t>(got.width_px) *
+                               static_cast<std::size_t>(got.height_px) * 3u);
+            SEPPIA_TEST_CHECK(got.all_neg_ids);
+            if (i > 0u) {
+                SEPPIA_TEST_CHECK(last.images[i - 1u].token_pos + last.images[i - 1u].tokens <=
+                                  got.token_pos);
+            }
+        }
+    }
+
+    {
+        constexpr int k_clients = 4;
+        const std::array<std::pair<int, int>, k_clients> conc_dims = {
+            {{33, 19}, {256, 256}, {720, 1280}, {3000, 40}},
+        };
+        std::array<std::string, k_clients> conc_bodies;
+        for (int i = 0; i < k_clients; ++i) {
+            const auto [w, h] = conc_dims[static_cast<std::size_t>(i)];
+            const std::array<std::string, 1> uris = {
+                make_gradient_png_data_uri(w, h, static_cast<uint8_t>(30 + i * 50),
+                                           static_cast<uint8_t>(200 - i * 40),
+                                           static_cast<uint8_t>(80 + i * 35)),
+            };
+            conc_bodies[static_cast<std::size_t>(i)] =
+                make_vision_chat_req("vision-matrix", "concurrent slot " + std::to_string(i), uris)
+                    .dump();
+        }
+
+        std::size_t before_captures = 0;
+        {
+            std::lock_guard<std::mutex> lock(capture_mu);
+            before_captures = captures.size();
+        }
+
+        std::barrier sync_point(k_clients);
+        std::array<std::exception_ptr, k_clients> worker_errors{};
+        std::array<int, k_clients> worker_statuses{};
+        std::array<std::string, k_clients> worker_replies{};
+        std::vector<std::thread> workers;
+        workers.reserve(k_clients);
+        const int server_port = ts.server.port();
+
+        for (int i = 0; i < k_clients; ++i) {
+            workers.emplace_back([&, i] {
+                struct BarrierGuard {
+                    std::barrier<>& barrier;
+                    bool armed = true;
+                    ~BarrierGuard() noexcept {
+                        if (armed) barrier.arrive_and_drop();
+                    }
+                } guard{sync_point};
+
+                try {
+                    httplib::Client cli("127.0.0.1", server_port);
+                    cli.set_read_timeout(15, 0);
+                    guard.armed = false;
+                    sync_point.arrive_and_wait();
+
+                    const auto res = cli.Post("/v1/chat/completions",
+                                              conc_bodies[static_cast<std::size_t>(i)],
+                                              "application/json");
+                    if (!res) throw std::runtime_error("HTTP client failed during concurrent vision");
+                    worker_statuses[static_cast<std::size_t>(i)] = res->status;
+                    if (res->status == 200) {
+                        const Json parsed = Json::parse(res->body);
+                        worker_replies[static_cast<std::size_t>(i)] =
+                            parsed.at("choices").at(0).at("message").at("content").get<std::string>();
+                    }
+                } catch (...) {
+                    worker_errors[static_cast<std::size_t>(i)] = std::current_exception();
+                }
+            });
+        }
+        for (std::thread& t : workers) t.join();
+        for (int i = 0; i < k_clients; ++i) {
+            if (worker_errors[static_cast<std::size_t>(i)]) {
+                std::rethrow_exception(worker_errors[static_cast<std::size_t>(i)]);
+            }
+            SEPPIA_TEST_EQ(worker_statuses[static_cast<std::size_t>(i)], 200);
+            SEPPIA_TEST_EQ(worker_replies[static_cast<std::size_t>(i)], "ok");
+        }
+
+        std::vector<std::pair<int, int>> got_dims;
+        {
+            std::lock_guard<std::mutex> lock(capture_mu);
+            SEPPIA_TEST_EQ(captures.size(), before_captures + static_cast<std::size_t>(k_clients));
+            for (std::size_t idx = before_captures; idx < captures.size(); ++idx) {
+                SEPPIA_TEST_EQ(captures[idx].images.size(), std::size_t{1});
+                const DecodedImageInfo& info = captures[idx].images[0];
+                SEPPIA_TEST_CHECK(info.all_neg_ids);
+                SEPPIA_TEST_EQ(info.tokens, image::tokens(info.height_px, info.width_px, k_grid));
+                SEPPIA_TEST_EQ(info.rgb_bytes,
+                               static_cast<std::size_t>(info.width_px) *
+                                   static_cast<std::size_t>(info.height_px) * 3u);
+                got_dims.emplace_back(info.width_px, info.height_px);
+            }
+        }
+        std::vector<std::pair<int, int>> expected_dims(conc_dims.begin(), conc_dims.end());
+        std::sort(got_dims.begin(), got_dims.end());
+        std::sort(expected_dims.begin(), expected_dims.end());
+        SEPPIA_TEST_CHECK(got_dims == expected_dims);
+    }
+
+    {
+        const std::vector<uint8_t> valid_png = make_gradient_png_bytes(64, 64, 10, 20, 30);
+        const std::vector<uint8_t> truncated_png(valid_png.begin(), valid_png.begin() + 24);
+        const std::vector<std::string> bad_uris = {
+            "data:image/png;base64,not!!valid==base64",
+            "data:image/png;base64," + encode_base64(truncated_png),
+            "data:image/png;base64,",
+            "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+            "data:text/plain;base64,aGVsbG8=",
+            "data:image/png,rawbytes",
+            "ftp://example.com/image.png",
+        };
+        const std::size_t calls_before = ts.engine.calls().size();
+        for (const std::string& bad_uri : bad_uris) {
+            const std::array<std::string, 1> uris = {bad_uri};
+            const Json err = post_json(
+                ts.cli, "/v1/chat/completions",
+                make_vision_chat_req("vision-matrix", "bad image", uris), 400);
+            check_openai_error(err, "invalid_request_error", 400, "messages");
+        }
+        SEPPIA_TEST_EQ(ts.engine.calls().size(), calls_before);
+    }
+
+    {
+        FakeConfig cap_cfg = make_reply_cfg("vision-px-cap", fmt, "</think>ok<|im_end|>", 8192);
+        cap_cfg.has_vision = true;
+        cap_cfg.vision_grid = k_grid;
+        serve::ServerOptions cap_opts;
+        cap_opts.images.enabled = true;
+        cap_opts.images.limits.max_pixels = 2'000'000;
+        TestServer cap_ts(std::move(cap_cfg), fmt, cap_opts);
+        const std::array<std::string, 1> uhd_uri = {
+            make_gradient_png_data_uri(3840, 2160, 15, 25, 35),
+        };
+        const Json err = post_json(
+            cap_ts.cli, "/v1/chat/completions",
+            make_vision_chat_req("vision-px-cap", "4k over max_pixels", uhd_uri), 400);
+        check_openai_error(err, "invalid_request_error", 400, "messages");
+        SEPPIA_TEST_CHECK(err.at("error").at("message").get<std::string>().find("too large") !=
+                          std::string::npos);
+        SEPPIA_TEST_CHECK(cap_ts.engine.calls().empty());
+    }
 }
 
 void test_vision_chunk_clamp_and_invalid_arg_http400() {
@@ -1695,5 +2185,6 @@ int main() {
         test_legacy_completions_and_openrouter_compliance();
         test_api_key_cache_isolation_modes();
         test_vision_chunk_clamp_and_invalid_arg_http400();
+        test_vision_multi_size_http_matrix();
     });
 }

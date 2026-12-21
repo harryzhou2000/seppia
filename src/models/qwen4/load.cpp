@@ -1263,24 +1263,11 @@ class Loader {
         const std::size_t aligned_need = math::align_up(total_bytes, std::size_t{256});
 
         if (aligned_need > k_q8_batch_bytes) {
-            cuda::DeviceBuffer temp_stage(aligned_need);
-            auto* dst_base = static_cast<std::byte*>(temp_stage.data());
-            std::vector<cuda::UploadSlice> slices;
-            slices.reserve(parts.size());
-            std::size_t part_off = 0;
-            for (const auto& [tp, rp] : parts) {
-                slices.push_back(cuda::UploadSlice{
-                    tp->mapped,
-                    tp->file_offset,
-                    tp->bytes,
-                    dst_base + part_off,
-                    tp->mapped ? nullptr : tp->data,
-                });
-                part_off += tp->bytes;
-            }
-            uploader_.upload(slices, stream_);
-            kernels::dense::repack_to_s8tc(temp_stage.data(), fmt, total_rows, cols, dst, stream_);
-            cuda::sync_setup(stream_);
+            std::vector<model::TensorUploadPart> up_parts;
+            up_parts.reserve(parts.size());
+            for (const auto& [tp, rp] : parts) up_parts.push_back(model::TensorUploadPart{tp, rp});
+            model::upload_repack_s8tc_chunked(up_parts, total_rows, cols, fmt, dst, uploader_,
+                                              stream_);
             return weights::Dense{dst, nullptr, nullptr, nullptr, total_rows, cols, 0, fmt, 0, 0,
                                   0, weights::DenseLayout::s8tc_16x32};
         }
@@ -1320,24 +1307,11 @@ class Loader {
         const std::size_t aligned_need = math::align_up(total_bytes, std::size_t{256});
 
         if (aligned_need > k_q8_batch_bytes) {
-            cuda::DeviceBuffer temp_stage(aligned_need);
-            auto* dst_base = static_cast<std::byte*>(temp_stage.data());
-            std::vector<cuda::UploadSlice> slices;
-            slices.reserve(parts.size());
-            std::size_t part_off = 0;
-            for (const auto& [tp, rp] : parts) {
-                slices.push_back(cuda::UploadSlice{
-                    tp->mapped,
-                    tp->file_offset,
-                    tp->bytes,
-                    dst_base + part_off,
-                    tp->mapped ? nullptr : tp->data,
-                });
-                part_off += tp->bytes;
-            }
-            uploader_.upload(slices, stream_);
-            kernels::dense::split_q8_0(temp_stage.data(), n_blk, d, ds_dst, stream_);
-            cuda::sync_setup(stream_);
+            std::vector<model::TensorUploadPart> up_parts;
+            up_parts.reserve(parts.size());
+            for (const auto& [tp, rp] : parts) up_parts.push_back(model::TensorUploadPart{tp, rp});
+            model::upload_split_q8_0_chunked(up_parts, total_rows, cols, d, ds_dst, uploader_,
+                                             stream_);
             return weights::Dense{d, ds_dst, nullptr, nullptr, total_rows, cols, 0,
                                   weights::DenseFormat::q8_0};
         }
