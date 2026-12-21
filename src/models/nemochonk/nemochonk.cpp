@@ -155,11 +155,6 @@ NemochonkRuntime::~NemochonkRuntime() noexcept {
     }
 }
 
-draft::Kind NemochonkRuntime::drafter_kind_for_path(const std::filesystem::path& path) const {
-    if (dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
-    return is_nemochonk_mtp_checkpoint(path) ? draft::Kind::hybrid : draft::Kind::none;
-}
-
 std::size_t NemochonkRuntime::kv_bytes_for(int ctx_tokens) const noexcept {
     const ArchConfig& arch = weights_->arch;
     const KvLayerBytes lb = single_layer_kv_bytes(state_->kv_fmt, ctx_tokens, model_);
@@ -200,10 +195,9 @@ std::size_t NemochonkRuntime::finalize_reserve_bytes() const noexcept {
 }
 
 SpillStats NemochonkRuntime::spill_stats() const noexcept {
-    if (weights_ != nullptr && weights_->spill_moe != nullptr) {
-        return weights_->spill_moe->stats();
-    }
-    return {};
+    if (weights_ == nullptr) return {};
+    return model::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
+                                        cfg_.memory_plan);
 }
 
 }  // namespace seppia::models::nemochonk

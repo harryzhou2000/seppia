@@ -2,6 +2,8 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/math.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "kernels/head/head.h"
 #include "kernels/norm/mhc.h"
@@ -41,8 +43,9 @@ std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan 
 DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     : cfg_(cfg),
       edit_plan_(std::move(edit_plan)),
-      kv_format_(cfg.profile.precision.kv == kv::Format::bf16 ? kv::Format::bf16 : kv::Format::fp8),
+      kv_format_(validate_runtime_contract(cfg.profile.precision.kv, edit_plan_)),
       max_ctx_(cfg.max_ctx_tokens > 0 ? cfg.max_ctx_tokens : k_max_context_tokens) {
+    CUDA_CHECK(cudaGetDevice(&device_index_));
     stream_ = cuda::OwnedStream::create();
     if (cfg_.model.num_layers <= 0) cfg_.model = default_config();
     schedule_ = Schedule::from_model_path(cfg_.model_path, cfg_.model);
@@ -59,7 +62,7 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     const std::size_t scratch_bytes =
         measure_scratch_bytes(*weights_, cfg_.facts, cfg_.profile.precision.paths,
                               k_prefill_chunk_tokens, max_ctx_);
-    state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, cfg_.profile.precision.kv,
+    state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_,
                                             max_ctx_, 8, scratch_bytes, stream_.get());
     reserve_state_engram_stages();
 
@@ -74,14 +77,39 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     batch_sampler_.init(weights_->cfg.vocab_size, 1, 8);
 
     uint64_t h = 14695981039346656037ULL;
-    auto mix = [&](uint64_t v) {
-        h ^= v;
-        h *= 1099511628211ULL;
+    const ModelConfig& mc = weights_->cfg;
+    const auto mix_i = [&](int v) noexcept {
+        h = math::hash_combine(h, static_cast<uint64_t>(static_cast<uint32_t>(v)));
     };
-    mix(static_cast<uint64_t>(weights_->cfg.num_layers));
-    mix(static_cast<uint64_t>(weights_->cfg.hidden));
-    mix(static_cast<uint64_t>(weights_->cfg.vocab_size));
-    mix(weights_->active_lora_hash);
+    mix_i(mc.num_layers);
+    mix_i(mc.hidden);
+    mix_i(mc.vocab_size);
+    mix_i(mc.experts);
+    mix_i(mc.top_k);
+    mix_i(mc.q_heads);
+    mix_i(mc.kv_heads);
+    mix_i(mc.head_dim);
+    mix_i(mc.inter_size);
+    mix_i(mc.shared_inter_size);
+    mix_i(mc.q_lora_rank);
+    mix_i(mc.o_lora_rank);
+    mix_i(mc.o_groups);
+    mix_i(mc.kv_lora_rank);
+    mix_i(mc.qk_rope_head_dim);
+    mix_i(mc.rotary_dim);
+    mix_i(mc.hc_count);
+    mix_i(mc.ple_layer_idx);
+    mix_i(mc.ple_embed_dim);
+    mix_i(mc.num_nextn_predict_layers);
+    mix_i(mc.kv_bytes_per_token_fp8);
+    mix_i(mc.kv_bytes_per_token_fp16);
+    mix_i(mc.has_vision ? 1 : 0);
+    mix_i(mc.has_mtp ? 1 : 0);
+    h = math::fnv1a64(os::path_utf8(cfg_.model_path), h);
+    for (const auto& extra : cfg_.extra_weights) {
+        h = math::fnv1a64(os::path_utf8(extra), h);
+    }
+    h = math::hash_combine(h, weights_->active_lora_hash);
     model_hash_ = h;
 }
 
@@ -301,10 +329,10 @@ GraphKey DeepSeekRuntime::make_graph_key(int m, bool record_taps, int island) co
         .record_taps = record_taps,
         .spec_mode = m > 1 ? 1 : 0,
         .active_lora_hash = weights_->active_lora_hash,
-        .edit_plan_hash = static_cast<uint64_t>(edit_plan_.attn.size() * 131u + edit_plan_.mlp.size()),
+        .edit_plan_hash = edit_plan_.hash,
         .max_active_experts = 0,
         .has_images = false,
-        .device_index = 0,
+        .device_index = device_index_,
         .island = island,
     };
 }

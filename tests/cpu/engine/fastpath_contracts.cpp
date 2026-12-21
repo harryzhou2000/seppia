@@ -1,0 +1,396 @@
+#include "cli/args.h"
+#include "core/perf.h"
+#include "engine/fake.h"
+#include "engine/options.h"
+#include "engine/plan.h"
+#include "inkling2_chat_fixture.h"
+#include "models/common/batch.h"
+#include "models/common/head_policy.h"
+#include "models/common/model.h"
+#include "models/common/registry.h"
+#include "models/common/spec/round.h"
+#include "models/deepseek/probe.h"
+#include "serve/http.h"
+#include "serve_fixture.h"
+#include "test_support.h"
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+#include <atomic>
+#include <barrier>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace seppia;
+using Json = nlohmann::json;
+
+struct ScopedStrictFastpathReset {
+    bool prev = perf::strict_fastpath();
+    explicit ScopedStrictFastpathReset(bool strict_val) noexcept {
+        perf::set_console_echo(false);
+        perf::set_strict_fastpath(strict_val);
+    }
+    ~ScopedStrictFastpathReset() noexcept {
+        perf::set_strict_fastpath(prev);
+        perf::set_console_echo(true);
+        perf::state().reset();
+    }
+};
+
+bool strict_emit_throws(const perf::RequestScope& sc, std::string_view expected_substr) {
+    perf::set_strict_fastpath(true);
+    bool threw = false;
+    try {
+        perf::emit(sc, perf::Summary{});
+    } catch (const std::runtime_error& e) {
+        threw = std::string_view(e.what()).find(expected_substr) != std::string_view::npos;
+    }
+    perf::set_strict_fastpath(false);
+    return threw;
+}
+
+void test_registered_model_family_contracts() {
+    const std::span<const models::Family> fams = models::families();
+    SEPPIA_TEST_CHECK(fams.size() >= 3);
+
+    int checked_default_cfgs = 0;
+    for (const models::Family& fam : fams) {
+        SEPPIA_TEST_CHECK(fam.id != models::ArchFamily::unknown);
+        SEPPIA_TEST_CHECK(!fam.name.empty());
+        SEPPIA_TEST_CHECK(fam.matches_arch != nullptr);
+        SEPPIA_TEST_CHECK(fam.parse_json != nullptr);
+        SEPPIA_TEST_CHECK(fam.parse_gguf != nullptr);
+        SEPPIA_TEST_CHECK(models::find_family(fam.id) == &fam);
+        SEPPIA_TEST_CHECK(models::classify_arch(fam.name) == fam.id ||
+                          fam.matches_arch(fam.name) || fam.id == models::ArchFamily::deepseek);
+
+        if (fam.default_config != nullptr) {
+            const ModelConfig cfg = fam.default_config();
+            SEPPIA_TEST_CHECK(cfg.hidden > 0);
+            SEPPIA_TEST_CHECK(cfg.num_layers > 0);
+            SEPPIA_TEST_CHECK(cfg.vocab_size > 0);
+            SEPPIA_TEST_CHECK(cfg.q_heads > 0);
+            SEPPIA_TEST_CHECK(cfg.kv_heads > 0);
+            SEPPIA_TEST_CHECK(cfg.head_dim > 0);
+            SEPPIA_TEST_CHECK(cfg.kv_heads <= cfg.q_heads);
+            SEPPIA_TEST_EQ(cfg.q_heads % cfg.kv_heads, 0);
+            SEPPIA_TEST_CHECK(fam.caps.max_verify_nodes >= 2 && fam.caps.max_verify_nodes <= 16);
+            SEPPIA_TEST_CHECK(fam.caps.supports_vision_resident);
+            if (cfg.has_mtp) SEPPIA_TEST_CHECK(cfg.max_mtp_depth >= 3);
+            if (fam.id == models::ArchFamily::nemochonk) {
+                SEPPIA_TEST_EQ(cfg.max_mtp_depth, 6);
+                SEPPIA_TEST_EQ(fam.caps.max_verify_nodes, 8);
+                SEPPIA_TEST_CHECK(fam.drafter_for_path != nullptr);
+            }
+            if (!fam.caps.supports_peer_vram_experts) {
+                gpu::MemoryPlan peer_plan{};
+                peer_plan.expert_layers.push_back(gpu::LayerExpertPlan{
+                    .layer = 0,
+                    .peer_device_id = 1,
+                    .peer_vram_slots = 8,
+                });
+                SEPPIA_TEST_THROWS(models::validate_family_plan(fam.id, peer_plan),
+                                   std::invalid_argument);
+            }
+            ++checked_default_cfgs;
+        }
+    }
+    SEPPIA_TEST_CHECK(checked_default_cfgs >= 5);
+
+    {
+        edit::Plan empty_edit{};
+        SEPPIA_TEST_EQ(models::deepseek::validate_runtime_contract(kv::Format::fp8, empty_edit),
+                       kv::Format::fp8);
+        SEPPIA_TEST_EQ(models::deepseek::validate_runtime_contract(kv::Format::bf16, empty_edit),
+                       kv::Format::bf16);
+        SEPPIA_TEST_THROWS(
+            (void)models::deepseek::validate_runtime_contract(kv::Format::int8, empty_edit),
+            std::invalid_argument);
+        SEPPIA_TEST_THROWS(
+            (void)models::deepseek::validate_runtime_contract(kv::Format::k8v4, empty_edit),
+            std::invalid_argument);
+        edit::Plan ablate_edit{};
+        ablate_edit.kind = edit::Kind::ablation;
+        SEPPIA_TEST_THROWS(
+            (void)models::deepseek::validate_runtime_contract(kv::Format::fp8, ablate_edit),
+            std::invalid_argument);
+    }
+
+    {
+        gpu::Facts f4090{};
+        f4090.cc_major = 8;
+        f4090.cc_minor = 9;
+        f4090.sms = 128;
+        f4090.vram_bytes = std::size_t{24} << 30;
+        f4090.has_fp8 = true;
+        f4090.has_l2_evict_first = true;
+        const ResolvedOptions res = resolve_options(Options{}, f4090);
+        for (const models::Family& fam : fams) {
+            if (fam.default_config == nullptr) continue;
+            models::DetectedModel det{};
+            det.family = fam.id;
+            det.config = fam.default_config();
+            const draft::Kind k_mtp = resolve_drafter_kind(
+                res, det, res.options.drafter, false, det.config.has_mtp, true);
+            const draft::Kind want =
+                (!fam.caps.default_drafter_requires_mtp || det.config.has_mtp)
+                    ? fam.caps.default_drafter
+                    : draft::Kind::none;
+            SEPPIA_TEST_EQ(k_mtp, want);
+            const draft::Kind k_no_embed = resolve_drafter_kind(
+                res, det, res.options.drafter, false, det.config.has_mtp, false);
+            SEPPIA_TEST_EQ(k_no_embed, draft::Kind::none);
+        }
+    }
+}
+
+void test_mega_graph_head_policy_and_strict_fastpath() {
+    ScopedStrictFastpathReset guard(false);
+
+    const models::SoloConstraintGate unconstrained =
+        models::eval_solo_constraint_gate(nullptr, 64, 8, 15, 16);
+    SEPPIA_TEST_CHECK(!unconstrained.constrain_round);
+    SEPPIA_TEST_CHECK(unconstrained.allow_mega);
+    SEPPIA_TEST_CHECK(unconstrained.allow_wide);
+    SEPPIA_TEST_CHECK(unconstrained.allow_cascade);
+
+    const models::SoloConstraintGate short_rem =
+        models::eval_solo_constraint_gate(nullptr, 4, 8, 15, 16);
+    SEPPIA_TEST_CHECK(!short_rem.allow_mega);
+    SEPPIA_TEST_CHECK(!short_rem.allow_wide);
+    SEPPIA_TEST_CHECK(!short_rem.allow_cascade);
+
+    models::HeadQuery hq{};
+    hq.m = 8;
+    hq.top_k = 1;
+    hq.has_pruned = true;
+    SEPPIA_TEST_EQ(models::select_head_path(hq), models::HeadPath::pruned_argmax);
+    hq.m = 16;
+    hq.has_s8tc_q6k = false;
+    SEPPIA_TEST_EQ(models::select_head_path(hq), models::HeadPath::dense_logits);
+    hq.has_s8tc_q6k = true;
+    SEPPIA_TEST_EQ(models::select_head_path(hq), models::HeadPath::s8tc_q6k_topk);
+
+    {
+        perf::EnginePerf ep{};
+        perf::RequestScope sc(&ep);
+        perf::state().record_mega_graph(true);
+        const std::string line = perf::format_summary(sc, perf::Summary{});
+        SEPPIA_TEST_CHECK(line.find("mega_graph=ON(replays=1)") != std::string::npos);
+        SEPPIA_TEST_CHECK(perf::format_warnings(sc).empty());
+        SEPPIA_TEST_CHECK(!strict_emit_throws(sc, "strict_fastpath"));
+    }
+
+    {
+        perf::EnginePerf ep{};
+        perf::RequestScope sc(&ep);
+        perf::state().record_mega_graph(false, "constraint", false);
+        const std::string line = perf::format_summary(sc, perf::Summary{});
+        SEPPIA_TEST_CHECK(line.find("mega_graph=OFF(constraint)") != std::string::npos);
+        SEPPIA_TEST_CHECK(perf::format_warnings(sc).empty());
+        SEPPIA_TEST_CHECK(!strict_emit_throws(sc, "strict_fastpath"));
+    }
+
+    {
+        perf::EnginePerf ep{};
+        perf::RequestScope sc(&ep);
+        perf::state().record_mega_graph(false, "non_mega_head", true);
+        const std::string line = perf::format_summary(sc, perf::Summary{});
+        const std::string warns = perf::format_warnings(sc);
+        SEPPIA_TEST_CHECK(line.find("mega_graph=OFF(non_mega_head)") != std::string::npos);
+        SEPPIA_TEST_CHECK(warns.find("mega_graph=OFF(non_mega_head)") != std::string::npos);
+        SEPPIA_TEST_CHECK(strict_emit_throws(sc, "mega_graph=OFF(non_mega_head)"));
+    }
+}
+
+void test_l2_persist_telemetry_strict_flag_and_http_exposure() {
+    ScopedStrictFastpathReset guard(false);
+
+    {
+        perf::EnginePerf ep{};
+        perf::RequestScope sc(&ep);
+        perf::state().l2_persist.hit(true);
+        SEPPIA_TEST_CHECK(perf::format_summary(sc, perf::Summary{}).find("l2_persist=ON") !=
+                          std::string::npos);
+        SEPPIA_TEST_CHECK(perf::format_warnings(sc).empty());
+
+        perf::state().l2_persist.hit(false, "apply_failed", true);
+        SEPPIA_TEST_CHECK(
+            perf::format_summary(sc, perf::Summary{}).find("l2_persist=OFF(apply_failed)") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(perf::format_warnings(sc).find("l2_persist=OFF(apply_failed)") !=
+                          std::string::npos);
+        SEPPIA_TEST_CHECK(strict_emit_throws(sc, "l2_persist=OFF(apply_failed)"));
+    }
+
+    const auto parse_engine = [](std::initializer_list<const char*> args_in) {
+        std::vector<std::string> storage;
+        storage.emplace_back("seppia");
+        for (const char* a : args_in) storage.emplace_back(a);
+        std::vector<char*> argv;
+        argv.reserve(storage.size());
+        for (std::string& s : storage) argv.push_back(s.data());
+        cli::EngineFlags flags{};
+        cli::ArgParser ap("seppia", "test");
+        cli::add_engine_flags(ap, flags);
+        ap.parse(static_cast<int>(argv.size()), argv.data());
+        return cli::build_engine_options(ap, flags, false);
+    };
+    SEPPIA_TEST_CHECK(parse_engine({"--strict-fastpath", "on"}).strict_fastpath);
+    SEPPIA_TEST_CHECK(parse_engine({"--strict-fastpath"}).strict_fastpath);
+    SEPPIA_TEST_CHECK(!parse_engine({"--no-strict-fastpath"}).strict_fastpath);
+
+    {
+        const text::ChatFormat fmt = test::make_inkling2_test_format();
+        FakeConfig cfg = test::make_reply_cfg("contract-test", fmt, "ok", 4096);
+        cfg.initial_stats.perf_gates.decode_graph = "ON(replays=12)";
+        cfg.initial_stats.perf_gates.spec_graph = "ON(replays=6)";
+        cfg.initial_stats.perf_gates.mega_graph = "ON(replays=6)";
+        cfg.initial_stats.perf_gates.wide_suffix = "N/A";
+        cfg.initial_stats.perf_gates.batch_tree = "ON(replays=2)";
+        cfg.initial_stats.perf_gates.l2_hints = "ON";
+        cfg.initial_stats.perf_gates.l2_persist = "ON";
+        cfg.initial_stats.perf_gates.prefill_gemm_pin = "ON";
+        cfg.initial_stats.perf_gates.sliding_l2_split = "ON";
+        cfg.initial_stats.perf_gates.moe_mma = "ON";
+        cfg.max_batch = 16;
+        cfg.max_batch_slots = 16;
+        cfg.initial_stats.batch_size_max = 16;
+
+        serve::ServerOptions opts;
+        opts.model_id = "contract-test";
+        test::TestServer ts(std::move(cfg), fmt, opts);
+
+        const Json stats = test::get_json(ts.cli, "/v1/stats");
+        const Json& pg = stats.at("perf_gates");
+        SEPPIA_TEST_EQ(pg.at("mega_graph").get<std::string>(), std::string("ON(replays=6)"));
+        SEPPIA_TEST_EQ(pg.at("l2_persist").get<std::string>(), std::string("ON"));
+        SEPPIA_TEST_EQ(pg.at("batch_tree").get<std::string>(), std::string("ON(replays=2)"));
+        SEPPIA_TEST_EQ(stats.at("batch").at("max").get<int>(), 16);
+
+        const auto mres = test::get_raw(ts.cli, "/metrics");
+        SEPPIA_TEST_CHECK(
+            mres.body.find("seppia_perf_gate_active{model=\"contract-test\",gate=\"mega_graph\"} 1") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            mres.body.find("seppia_perf_gate_active{model=\"contract-test\",gate=\"l2_persist\"} 1") !=
+            std::string::npos);
+    }
+}
+
+void test_batch_spec_contract_invariants() {
+    models::BatchSpec ok{};
+    ok.page_tokens = 16;
+    ok.min_prefix_align_tokens = 16;
+    ok.max_slots = 32;
+    ok.recommended_max_slots = 16;
+    ok.max_kv_pages = 1024;
+    ok.mapped_kv_pages = 256;
+    ok.checkpoint_slots = 4;
+    ok.kv_page_bytes = 65536;
+    ok.supports_device_drafts = true;
+    ok.supports_batch_trees = true;
+    SEPPIA_TEST_CHECK(models::validate_batch_spec(ok) == nullptr);
+    SEPPIA_TEST_CHECK(ok.supports_batching());
+
+    {
+        models::BatchSpec shrunk = ok;
+        shrunk.max_slots = 4;
+        shrunk.recommended_max_slots = 32;
+        SEPPIA_TEST_CHECK(models::validate_batch_spec(shrunk) == nullptr);
+        plan::PoolPlanInput in{};
+        in.spec = shrunk;
+        in.target_ctx_tokens = 1024;
+        in.free_vram_bytes = std::size_t{1} << 30;
+        SEPPIA_TEST_CHECK(plan::pool(in).pool.max_slots <= shrunk.max_slots);
+    }
+    {
+        models::BatchSpec bad = ok;
+        bad.supports_device_drafts = false;
+        bad.supports_batch_trees = true;
+        SEPPIA_TEST_CHECK(models::validate_batch_spec(bad) != nullptr);
+    }
+    {
+        models::BatchSpec bad = ok;
+        bad.recommended_max_slots = 0;
+        SEPPIA_TEST_CHECK(models::validate_batch_spec(bad) != nullptr);
+    }
+    {
+        models::BatchSpec bad = ok;
+        bad.mapped_kv_pages = 2048;
+        SEPPIA_TEST_CHECK(models::validate_batch_spec(bad) != nullptr);
+    }
+    {
+        models::BatchSpec bad = ok;
+        bad.kv_page_bytes = 0;
+        SEPPIA_TEST_CHECK(models::validate_batch_spec(bad) != nullptr);
+    }
+    {
+        models::BatchSpec bad = ok;
+        bad.page_tokens = 12;
+        SEPPIA_TEST_CHECK(models::validate_batch_spec(bad) != nullptr);
+    }
+    {
+        models::BatchSpec serial{};
+        serial.max_slots = 1;
+        serial.recommended_max_slots = 1;
+        SEPPIA_TEST_CHECK(models::validate_batch_spec(serial) == nullptr);
+        SEPPIA_TEST_CHECK(!serial.supports_batching());
+    }
+}
+
+void test_perf_gates_multithreaded_tsan() {
+    ScopedStrictFastpathReset guard(false);
+    perf::EnginePerf ep{};
+
+    constexpr int k_threads = 8;
+    constexpr int k_iters = 64;
+    std::barrier sync_point(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        threads.emplace_back([&, t] {
+            try {
+                sync_point.arrive_and_wait();
+                for (int i = 0; i < k_iters; ++i) {
+                    perf::RequestScope sc(&ep);
+                    const bool active = ((t + i) % 3) != 0;
+                    perf::state().record_mega_graph(active, active ? "" : "constraint", false);
+                    perf::state().l2_persist.hit((t & 1) == 0, "disabled by profile", false);
+                    const std::string s = perf::format_summary(sc, perf::Summary{});
+                    if (s.find("mega_graph=") == std::string::npos ||
+                        s.find("l2_persist=") == std::string::npos) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (std::thread& th : threads) th.join();
+
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_relaxed), 0);
+    SEPPIA_TEST_CHECK(ep.mega_graph.replays.load(std::memory_order_relaxed) > 0);
+    SEPPIA_TEST_CHECK(ep.l2_persist.seen.load(std::memory_order_relaxed));
+}
+
+}  // namespace
+
+int main() {
+    test_registered_model_family_contracts();
+    test_mega_graph_head_policy_and_strict_fastpath();
+    test_l2_persist_telemetry_strict_flag_and_http_exposure();
+    test_batch_spec_contract_invariants();
+    test_perf_gates_multithreaded_tsan();
+    return 0;
+}
