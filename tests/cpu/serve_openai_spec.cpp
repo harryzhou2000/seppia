@@ -2167,6 +2167,167 @@ void test_vision_chunk_clamp_and_invalid_arg_http400() {
     }
 }
 
+void test_vision_deferred_f32_and_sliced_small_chunk() {
+    const text::ChatFormat fmt = make_qwen4_chat_format();
+    constexpr image::GridSpec k_deferred_grid{
+        .tile_px = 28,
+        .row_extra_tokens = 1,
+        .image_extra_tokens = 0,
+        .min_pixels = 0,
+        .max_tokens = 3080,
+        .max_side_px = 1540,
+        .resize_policy = image::ResizePolicy::max_side_deferred_f32,
+        .alpha_bg = image::AlphaBg::white,
+    };
+
+    struct SizeSpec {
+        int w;
+        int h;
+        std::string uri;
+    };
+    const std::vector<SizeSpec> all_sizes = {
+        {16, 16, make_gradient_png_data_uri(16, 16, 20, 40, 60)},
+        {28, 28, make_gradient_png_data_uri(28, 28, 30, 50, 70)},
+        {29, 29, make_gradient_png_data_uri(29, 29, 40, 60, 80)},
+        {256, 192, make_gradient_png_data_uri(256, 192, 50, 80, 120)},
+        {256, 256, make_gradient_png_data_uri(256, 256, 60, 90, 140)},
+        {448, 336, make_gradient_png_data_uri(448, 336, 70, 100, 160)},
+        {1568, 112, make_gradient_png_data_uri(1568, 112, 80, 110, 180)},
+        {1024, 32, make_gradient_png_data_uri(1024, 32, 100, 130, 210)},
+        {32, 1024, make_gradient_png_data_uri(32, 1024, 110, 140, 220)},
+    };
+    const SizeSpec full_2d_over_max_side = {
+        1600, 1200, make_gradient_png_data_uri(1600, 1200, 85, 115, 185)};
+    const std::string long_text_prompt(400, 'a');
+
+    struct PolicyCase {
+        int chunk_cap_tokens;
+        int image_max_tokens;
+        bool sweep_all_sizes;
+    };
+    const std::array<PolicyCase, 2> policy_cases = {{
+        {.chunk_cap_tokens = 32, .image_max_tokens = 4096, .sweep_all_sizes = true},
+        {.chunk_cap_tokens = 4096, .image_max_tokens = 128, .sweep_all_sizes = false},
+    }};
+
+    for (const PolicyCase& pc : policy_cases) {
+        struct ModelCell {
+            std::string id;
+            bool sliced;
+            image::ResizePolicy policy;
+            image::GridSpec grid;
+            int eff_cap;
+            std::unique_ptr<FakeEngine> engine;
+        };
+        std::vector<ModelCell> cells;
+        std::vector<serve::ModelSpec> specs;
+        for (const bool sliced : {true, false}) {
+            for (const image::ResizePolicy policy :
+                 {image::ResizePolicy::max_side_deferred_f32, image::ResizePolicy::area_u8}) {
+                image::GridSpec grid = k_deferred_grid;
+                grid.resize_policy = policy;
+                const int eff_cap =
+                    sliced ? std::min(grid.max_tokens, pc.image_max_tokens)
+                           : std::min({grid.max_tokens, pc.image_max_tokens, pc.chunk_cap_tokens});
+                const std::string id = std::string("vision-") + (sliced ? "s1-" : "s0-") +
+                                       (policy == image::ResizePolicy::max_side_deferred_f32 ? "df32" : "u8");
+                FakeConfig cfg = make_reply_cfg(id, fmt, "</think>ok<|im_end|>", 16384);
+                cfg.has_vision = true;
+                cfg.vision_grid = grid;
+                cfg.supports_sliced_vision = sliced;
+                cfg.initial_stats.prefill_chunk_tokens = pc.chunk_cap_tokens;
+                auto eng = std::make_unique<FakeEngine>(std::move(cfg));
+                serve::ModelSpec sp;
+                sp.id = id;
+                sp.max_model_len = 16384;
+                specs.push_back(std::move(sp));
+                cells.push_back(ModelCell{id, sliced, policy, grid, eff_cap, std::move(eng)});
+            }
+        }
+        serve::RouterOptions ropts;
+        ropts.max_loaded_models = static_cast<int>(cells.size());
+        serve::ModelRouter router(specs, ropts);
+        for (auto& cell : cells) {
+            router.adopt_loaded(cell.id, std::make_unique<BorrowedEngine>(*cell.engine), fmt);
+        }
+        serve::ServerOptions opts;
+        opts.max_model_len = 16384;
+        opts.images.enabled = true;
+        opts.images.limits.max_tokens = pc.image_max_tokens;
+        opts.images.max_total_tokens = 16384;
+        serve::Server server(router, std::move(opts));
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        struct ServerStopGuard {
+            serve::Server& s;
+            ~ServerStopGuard() { s.stop(); }
+        } stop_guard{server};
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+
+        for (auto& cell : cells) {
+            auto check_size_spec = [&](const SizeSpec& sz, const char* prompt) {
+                const std::array<std::string, 1> uris = {sz.uri};
+                const Json resp = post_json(
+                    cli, "/v1/chat/completions",
+                    make_vision_chat_req(cell.id, prompt, uris), 200);
+                SEPPIA_TEST_EQ(
+                    resp.at("choices").at(0).at("message").at("content").get<std::string>(),
+                    "ok");
+                const FakeEngine::Call call = cell.engine->calls().back();
+                SEPPIA_TEST_EQ(call.image_count, 1);
+                SEPPIA_TEST_CHECK(call.image_tokens > 0 && call.image_tokens <= cell.eff_cap);
+                if (cell.grid.tokens(sz.h, sz.w) <= cell.eff_cap) {
+                    SEPPIA_TEST_EQ(call.image_tokens, cell.grid.tokens(sz.h, sz.w));
+                }
+            };
+            auto check_single_image = [&](std::size_t idx, const char* prompt) {
+                check_size_spec(all_sizes[idx], prompt);
+            };
+
+            const Json hi_resp = post_json(
+                cli, "/v1/chat/completions",
+                chat_req(cell.id, "Say hi.", {{"max_tokens", 8}}), 200);
+            SEPPIA_TEST_EQ(
+                hi_resp.at("choices").at(0).at("message").at("content").get<std::string>(),
+                "ok");
+
+            check_single_image(6u, "large image");
+            if (cell.sliced && cell.policy == image::ResizePolicy::max_side_deferred_f32 &&
+                pc.sweep_all_sizes) {
+                check_size_spec(full_2d_over_max_side, "2d over max_side image");
+            }
+            if (!pc.sweep_all_sizes) continue;
+
+            const Json long_resp = post_json(
+                cli, "/v1/chat/completions",
+                chat_req(cell.id, long_text_prompt, {{"max_tokens", 8}}), 200);
+            SEPPIA_TEST_EQ(
+                long_resp.at("choices").at(0).at("message").at("content").get<std::string>(),
+                "ok");
+
+            for (const std::size_t idx : {0u, 1u, 2u, 3u, 4u, 5u, 7u, 8u}) {
+                check_single_image(idx, "geometry sweep");
+            }
+
+            const std::array<std::string, 2> multi_uris = {
+                all_sizes[3].uri,
+                all_sizes[5].uri,
+            };
+            const Json multi_resp = post_json(
+                cli, "/v1/chat/completions",
+                make_vision_chat_req(cell.id, "compare both images", multi_uris), 200);
+            SEPPIA_TEST_EQ(
+                multi_resp.at("choices").at(0).at("message").at("content").get<std::string>(),
+                "ok");
+            const FakeEngine::Call multi_call = cell.engine->calls().back();
+            SEPPIA_TEST_EQ(multi_call.image_count, 2);
+            SEPPIA_TEST_CHECK(multi_call.image_tokens > 0 &&
+                              multi_call.image_tokens <= 2 * cell.eff_cap);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2185,6 +2346,7 @@ int main() {
         test_legacy_completions_and_openrouter_compliance();
         test_api_key_cache_isolation_modes();
         test_vision_chunk_clamp_and_invalid_arg_http400();
+        test_vision_deferred_f32_and_sliced_small_chunk();
         test_vision_multi_size_http_matrix();
     });
 }
