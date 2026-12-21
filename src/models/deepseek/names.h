@@ -24,6 +24,7 @@ struct TensorSlot {
     std::string weight;
     std::string scale;
     std::string factor;
+    std::string input_scale;
 };
 
 struct LayerTensorMap {

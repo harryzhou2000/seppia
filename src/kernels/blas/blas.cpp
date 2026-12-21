@@ -388,8 +388,8 @@ bool pick_fp8_tile_candidate(const cublasLtMatmulHeuristicResult_t* picks, int f
     return false;
 }
 
-CachedAlgo select_algo(int device, const Gemm& g, Descs& d, std::size_t ws_bytes, bool want_pinned,
-                       const Int8Pin& sm86_pin) {
+CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, std::size_t ws_bytes,
+                       bool want_pinned, const Int8Pin& sm86_pin) {
     CachedAlgo entry{};
     cublasLtHandle_t lt_handle = handle(device);
     if (want_pinned && g.ab_type == CUDA_R_16BF) {
@@ -426,7 +426,15 @@ CachedAlgo select_algo(int device, const Gemm& g, Descs& d, std::size_t ws_bytes
                                                    &mask, sizeof(mask)),
               "PREF_REDUCTION");
     };
-    if (ws_bytes > 0) set_workspace(ws_bytes);
+    // Ada sm_89 FP8 TC accumulates in ~FP22; variable split-K shifts K-truncation across M.
+    const bool ada_fp8_no_splitk =
+        (cc == 89) && g.ab_type == CUDA_R_8F_E4M3 && g.block_scale == BlockScaleMode::none;
+    if (ada_fp8_no_splitk) {
+        set_workspace(0);
+        set_reduction(CUBLASLT_REDUCTION_SCHEME_NONE);
+    } else if (ws_bytes > 0) {
+        set_workspace(ws_bytes);
+    }
     const bool scan_fp8 = want_pinned && g.ab_type == CUDA_R_8F_E4M3;
     const bool scan_nvfp4 = (g.block_scale == BlockScaleMode::nvfp4_vec16);
     const int req_count = (scan_fp8 || scan_nvfp4) ? k_heuristic_candidates : 1;
@@ -442,7 +450,15 @@ CachedAlgo select_algo(int device, const Gemm& g, Descs& d, std::size_t ws_bytes
         set_reduction(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE);
     }
     entry.found = query_heuristic();
-    if (!entry.found && g.ab_type == CUDA_R_16BF) {
+    if (!entry.found && ada_fp8_no_splitk) {
+        set_workspace(ws_bytes);
+        set_reduction(CUBLASLT_REDUCTION_SCHEME_MASK);
+        entry.found = query_heuristic();
+        if (entry.found) {
+            perf::state().note("cublaslt_fp8_splitk_fallback",
+                               "Ada FP8 GEMM fell back to split-K cuBLASLt heuristic");
+        }
+    } else if (!entry.found && g.ab_type == CUDA_R_16BF) {
         set_workspace(0);
         set_reduction(CUBLASLT_REDUCTION_SCHEME_NONE);
         entry.found = query_heuristic();
@@ -514,7 +530,7 @@ bool run_gemm(const Gemm& g, Stream stream) {
     if (it == algo_cache.end()) {
         Descs built;
         build_descs(g, built, ldw, ldx, ldy);
-        CachedAlgo entry = select_algo(device, g, built, ws_bytes, want_pinned, sm86_pin);
+        CachedAlgo entry = select_algo(device, cc, g, built, ws_bytes, want_pinned, sm86_pin);
         if (entry.found) {
             if (built.pref != nullptr) {
                 cublasLtMatmulPreferenceDestroy(built.pref);

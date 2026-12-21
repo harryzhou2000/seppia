@@ -10,6 +10,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "kernels/blas/blas.h"
 #include "kernels/common/s8tc_moe_layout.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/cache.h"
@@ -394,7 +395,7 @@ class Loader {
     Loader(const checkpoint::Bundle& bundle, cuda::Uploader& uploader, cuda::Heap& heap,
            Stream stream, weights::DenseFormat target_dense,
            weights::Exl3DenseMode exl3_dense_mode = weights::Exl3DenseMode::native,
-           bool dense_fp8_repack = false)
+           bool dense_fp8_repack = false, bool allow_nvfp4_lt = false)
         : bundle_(bundle),
           uploader_(uploader),
           heap_(heap),
@@ -402,6 +403,7 @@ class Loader {
           target_dense_(target_dense),
           exl3_dense_mode_(exl3_dense_mode),
           dense_fp8_repack_(dense_fp8_repack),
+          allow_nvfp4_lt_(allow_nvfp4_lt),
           is_gguf_(bundle.container() == weights::Container::gguf) {
         if (!is_gguf_) {
             if (bundle_.contains("model.language_model.embed_tokens.weight")) {
@@ -487,6 +489,13 @@ class Loader {
 
     void flush() {
         host_stage_.flush_to(pending_, uploader_, stream_);
+        if (!pending_nvfp4_swizzle_.empty()) {
+            for (const model::Nvfp4SwizzleJob& j : pending_nvfp4_swizzle_) {
+                kernels::dense::swizzle_nvfp4_scales_128x4(j.src_scales, j.rows, j.cols,
+                                                           j.dst_swizzled, stream_);
+            }
+            pending_nvfp4_swizzle_.clear();
+        }
         if (!pending_host_reads_.empty()) {
             uploader_.read_host_batch(pending_host_reads_);
             pending_host_reads_.clear();
@@ -968,28 +977,25 @@ class Loader {
     weights::Dense dense(std::string_view name, int rows, int cols,
                          std::optional<weights::DenseFormat> force_fmt = std::nullopt,
                          bool allow_exl3_transcode = true, bool allow_s8tc = true,
-                         bool allow_fp8_repack = true) {
+                         bool allow_fp8_repack = true, bool allow_nvfp4_swizzle = true) {
         if (has_lora(name)) {
             return dense_lora(name, rows, cols, force_fmt, allow_fp8_repack);
         }
-        if (!is_gguf_ && !bundle_.contains(name)) {
+        if (!is_gguf_) {
             const std::string_view stem = lora::strip_weight_suffix(name);
-            if (const auto ct = model::detect_ct_nvfp4(bundle_, stem); ct.has_value()) {
+            if (const auto nv = model::detect_nvfp4_dense(bundle_, stem); nv.has_value()) {
                 SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % 16) == 0,
-                             "qwen4 load: CT-NVFP4 dense requires cols % 16 == 0 for " +
+                             "qwen4 load: nvfp4 dense requires cols % 16 == 0 for " +
                                  std::string(name));
-                const checkpoint::TensorInfo& tp = bundle_.require(ct->weight_packed);
-                const checkpoint::TensorInfo& ts = bundle_.require(ct->weight_scale);
+                const checkpoint::TensorInfo& tp = bundle_.require(nv->weight);
+                const checkpoint::TensorInfo& ts = bundle_.require(nv->weight_scale);
                 const std::size_t expect_w =
                     static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 2);
                 const std::size_t expect_s =
                     static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
                 SEPPIA_CHECK(tp.bytes == expect_w && ts.bytes == expect_s,
-                             "qwen4 load: CT-NVFP4 dense size mismatch for " + std::string(name));
-                const std::vector<float> gs = bundle_.read_f32(ct->weight_global_scale);
-                SEPPIA_CHECK(gs.size() == 1u && std::isfinite(gs[0]) && gs[0] > 0.0f,
-                             "qwen4 load: invalid CT-NVFP4 weight_global_scale for " +
-                                 std::string(name));
+                             "qwen4 load: nvfp4 dense size mismatch for " + std::string(name));
+                const model::Nvfp4DenseScales scales = model::read_nvfp4_dense_scales(bundle_, *nv);
                 void* d_ptr = raw_upload(tp);
                 void* sc_ptr = raw_upload(ts);
                 weights::Dense out{};
@@ -998,10 +1004,20 @@ class Loader {
                 out.rows = rows;
                 out.cols = cols;
                 out.format = weights::DenseFormat::nvfp4;
-                out.global_scale = 1.0f / gs[0];
+                out.global_scale = scales.global_scale;
+                out.act_scale = scales.act_scale;
+                if (allow_nvfp4_swizzle &&
+                    model::should_swizzle_nvfp4_dense(rows, cols, out.act_scale, out.nvfp4_act_mode,
+                                                      allow_nvfp4_lt_)) {
+                    auto* swz = static_cast<uint8_t*>(
+                        heap_.alloc(kernels::dense::nvfp4_swizzled_scale_bytes(rows, cols), 256));
+                    out.swizzled_scales = swz;
+                    pending_nvfp4_swizzle_.push_back(model::Nvfp4SwizzleJob{
+                        static_cast<const uint8_t*>(sc_ptr), swz, rows, cols});
+                }
                 return out;
             }
-            if (has_exl3_module(bundle_, stem)) {
+            if (!bundle_.contains(name) && has_exl3_module(bundle_, stem)) {
                 if (allow_exl3_transcode && exl3_dense_mode_ == weights::Exl3DenseMode::q8_0) {
                     const std::string stem_s(stem);
                     const std::size_t need =
@@ -2295,6 +2311,7 @@ class Loader {
     weights::DenseFormat target_dense_ = weights::DenseFormat::bf16;
     weights::Exl3DenseMode exl3_dense_mode_ = weights::Exl3DenseMode::native;
     bool dense_fp8_repack_ = false;
+    bool allow_nvfp4_lt_ = false;
     bool is_gguf_ = false;
     std::string hf_prefix_;
     static constexpr std::size_t k_q8_batch_bytes = std::size_t{32} << 20;
@@ -2340,6 +2357,7 @@ class Loader {
     };
 
     std::vector<cuda::UploadSlice> pending_;
+    std::vector<model::Nvfp4SwizzleJob> pending_nvfp4_swizzle_;
     std::vector<cuda::HostReadSlice> pending_host_reads_;
     model::HostStage host_stage_;
     cuda::DeviceBuffer quant_stage_;
@@ -2722,8 +2740,10 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         dense_fmt = weights::DenseFormat::int8;
     }
     const bool dense_fp8_repack = cfg.policy.dense_fp8_repack && cfg.facts.has_fp8;
+    const bool allow_nvfp4_lt =
+        cfg.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
     Loader ld(bundle, uploader, w->heap, stream, dense_fmt, cfg.profile.precision.exl3_dense,
-              dense_fp8_repack);
+              dense_fp8_repack, allow_nvfp4_lt);
 
     const int hidden = model.hidden;
     const int vocab = model.vocab_size;
@@ -2897,7 +2917,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         }
     } else {
         w->embed = ld.dense(embed_name, vocab, hidden, weights::DenseFormat::bf16, true, false,
-                            false);
+                            false, false);
         w->embed_on_host = false;
     }
 
@@ -2920,7 +2940,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         head_fmt = weights::DenseFormat::int8;
     }
     w->lm_head =
-        ld.dense(head_name, vocab, hidden, head_fmt, false, allow_head_s8tc, false);
+        ld.dense(head_name, vocab, hidden, head_fmt, false, allow_head_s8tc, false, false);
 
     w->layers.resize(static_cast<std::size_t>(model.num_layers));
     w->resolved_policy.wproj.resize(static_cast<std::size_t>(model.num_layers), dense_fmt);
@@ -3443,8 +3463,10 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
         dense_fmt = weights::DenseFormat::int8;
     }
     const bool dense_fp8_repack = cfg.policy.dense_fp8_repack && cfg.facts.has_fp8;
+    const bool allow_nvfp4_lt =
+        cfg.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
     Loader ld(bundle, uploader, w->heap, stream, dense_fmt, cfg.profile.precision.exl3_dense,
-              dense_fp8_repack);
+              dense_fp8_repack, allow_nvfp4_lt);
 
     const int hidden = model.hidden;
     const int hc_count = model.hc_count > 0 ? model.hc_count : k_hc_count;

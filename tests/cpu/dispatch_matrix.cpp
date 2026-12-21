@@ -1073,6 +1073,60 @@ int audit_moe_decode_reachability_2d() {
     return dead;
 }
 
+void test_nvfp4_act_scale_routing_sm120a_vs_sm89() {
+    DummyBuffers buf{};
+    alignas(256) std::array<std::byte, 4096> swz_buf{};
+    const auto profiles = make_gpu_profiles();
+    const auto& sm86 = profiles[0];
+    const auto& sm89 = profiles[1];
+    const auto& sm120a = profiles[3];
+
+    struct Case {
+        int rows;
+        int cols;
+        float global_scale;
+        float act_scale;
+    };
+    constexpr std::array<Case, 2> k_cases{{
+        {512, 2048, 7.59306422e-5f, 0.00767299114f},
+        {2048, 512, 1.16257441e-4f, 0.0077659972f},
+    }};
+    for (const Case& tc : k_cases) {
+        weights::Dense w =
+            make_dense_weight(buf, weights::DenseFormat::nvfp4, weights::DenseLayout::row_major,
+                              tc.rows, tc.cols);
+        w.global_scale = tc.global_scale;
+        w.act_scale = tc.act_scale;
+        w.swizzled_scales = swz_buf.data();
+
+        for (int m : {64, 128, 512}) {
+            SEPPIA_TEST_EQ(
+                nn::pick_linear_path(w, m, sm120a.facts, sm120a.paths, true, nullptr, true),
+                nn::LinearPath::nvfp4_lt);
+            SEPPIA_TEST_EQ(
+                nn::pick_linear_path(w, m, sm89.facts, sm89.paths, true, nullptr, true),
+                nn::LinearPath::fp8_dequant);
+            SEPPIA_TEST_CHECK(
+                nn::pick_linear_path(w, m, sm86.facts, sm86.paths, true, nullptr, true) !=
+                nn::LinearPath::nvfp4_lt);
+        }
+        for (int m : {1, 8, 32}) {
+            SEPPIA_TEST_CHECK(
+                nn::pick_linear_path(w, m, sm120a.facts, sm120a.paths, true, nullptr, true) !=
+                nn::LinearPath::nvfp4_lt);
+        }
+
+        weights::Dense w_no_act = w;
+        w_no_act.act_scale = 0.0f;
+        w_no_act.swizzled_scales = nullptr;
+        for (int m : {64, 128, 512}) {
+            SEPPIA_TEST_CHECK(
+                nn::pick_linear_path(w_no_act, m, sm120a.facts, sm120a.paths, true, nullptr,
+                                     true) != nn::LinearPath::nvfp4_lt);
+        }
+    }
+}
+
 void test_dispatch_reachability_2d() {
     int total_dead = 0;
     total_dead += audit_linear_reachability_2d();
@@ -1091,6 +1145,7 @@ int main() {
         test_moe_prefill_dispatch_matrix();
         test_split_mlp_dispatch_matrix();
         test_head_dispatch_matrix();
+        test_nvfp4_act_scale_routing_sm120a_vs_sm89();
         test_dispatch_reachability_2d();
     });
 }
