@@ -21,6 +21,41 @@ void DmaBatch::copy_per_op_async(std::span<const DmaCopy> ops, Stream stream) {
     }
 }
 
+#if CUDART_VERSION >= 13000
+namespace {
+
+bool batch_needs_device_alias() noexcept {
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return true;
+    }
+    int can_use_host_pointer = 0;
+    if (cudaDeviceGetAttribute(&can_use_host_pointer,
+                               cudaDevAttrCanUseHostPointerForRegisteredMem, device) !=
+        cudaSuccess) {
+        (void)cudaGetLastError();
+        return true;
+    }
+    return can_use_host_pointer == 0;
+}
+
+template <typename T>
+T* batch_operand(T* ptr) noexcept {
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return ptr;
+    }
+    if (attr.type == cudaMemoryTypeHost && attr.devicePointer != nullptr) {
+        return static_cast<T*>(attr.devicePointer);
+    }
+    return ptr;
+}
+
+}  // namespace
+#endif
+
 void DmaBatch::copy_async(std::span<const DmaCopy> ops, Stream stream) {
     if (ops.empty()) return;
     bool has_nonzero = false;
@@ -51,6 +86,7 @@ void DmaBatch::copy_async(std::span<const DmaCopy> ops, Stream stream) {
     attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
     std::size_t attr_idx = 0;
+    const bool use_device_alias = batch_needs_device_alias();
 
     std::size_t offset = 0;
     while (offset < ops.size()) {
@@ -59,8 +95,8 @@ void DmaBatch::copy_async(std::span<const DmaCopy> ops, Stream stream) {
         while (offset < ops.size() && count < k_max_wave_ops) {
             const DmaCopy& op = ops[offset++];
             if (op.bytes == 0) continue;
-            dsts[count] = op.dst;
-            srcs[count] = op.src;
+            dsts[count] = use_device_alias ? batch_operand(op.dst) : op.dst;
+            srcs[count] = use_device_alias ? batch_operand(op.src) : op.src;
             sizes[count] = op.bytes;
             ++count;
         }
