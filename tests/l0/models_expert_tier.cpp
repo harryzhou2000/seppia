@@ -171,10 +171,12 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
     }
 
     {
-        std::vector<uint8_t> host_mem(static_cast<std::size_t>(experts) * stride_bytes);
+        const std::size_t host_bytes = static_cast<std::size_t>(experts) * stride_bytes;
+        cuda::MappedHost host_mem(host_bytes);
+        auto* host_data = static_cast<uint8_t*>(host_mem.data());
         for (int e = 0; e < experts; ++e) {
             for (std::size_t b = 0; b < stride_bytes; ++b) {
-                host_mem[static_cast<std::size_t>(e) * stride_bytes + b] = expert_byte(0, e, b);
+                host_data[static_cast<std::size_t>(e) * stride_bytes + b] = expert_byte(0, e, b);
             }
         }
         std::vector<ExpertLayerDesc> uva_descs(1);
@@ -186,7 +188,8 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
         uva_descs[0].nvme_slots = 0;
         uva_descs[0].plane_count = 1;
         uva_descs[0].planes[0].stride_bytes = stride_bytes;
-        uva_descs[0].planes[0].host_src = reinterpret_cast<const std::byte*>(host_mem.data());
+        uva_descs[0].planes[0].host_src =
+            static_cast<const std::byte*>(host_mem.device_ptr());
 
         ExpertTier uva_tier;
         uva_tier.init(0, uva_descs, std::size_t{4} << 20, 0x9999ULL, ctx.stream.get());
@@ -243,10 +246,12 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
 
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count >= 2) {
-        std::vector<uint8_t> peer_src(static_cast<std::size_t>(experts) * stride_bytes);
+        const std::size_t peer_bytes = static_cast<std::size_t>(experts) * stride_bytes;
+        cuda::MappedHost peer_src(peer_bytes);
+        auto* peer_data = static_cast<uint8_t*>(peer_src.data());
         for (int e = 0; e < experts; ++e) {
             for (std::size_t b = 0; b < stride_bytes; ++b) {
-                peer_src[static_cast<std::size_t>(e) * stride_bytes + b] = expert_byte(1, e, b);
+                peer_data[static_cast<std::size_t>(e) * stride_bytes + b] = expert_byte(1, e, b);
             }
         }
         int can_p2p = 0;
@@ -261,7 +266,8 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
         peer_descs[0].supports_p2p = (can_p2p != 0);
         peer_descs[0].plane_count = 1;
         peer_descs[0].planes[0].stride_bytes = stride_bytes;
-        peer_descs[0].planes[0].host_src = reinterpret_cast<const std::byte*>(peer_src.data());
+        peer_descs[0].planes[0].host_src =
+            static_cast<const std::byte*>(peer_src.device_ptr());
 
         ExpertTier peer_tier;
         peer_tier.init(0, peer_descs, 0, 0x2222ULL, ctx.stream.get());
