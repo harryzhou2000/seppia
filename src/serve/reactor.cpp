@@ -1168,7 +1168,9 @@ struct AsyncServer::Impl {
                     ConnState& c = *it->second;
                     if (os::has_mask(ev.mask, os::NetEventMask::error) ||
                         os::has_mask(ev.mask, os::NetEventMask::hangup)) {
-                        if (os::has_mask(ev.mask, os::NetEventMask::readable) &&
+                        if ((os::has_mask(ev.mask, os::NetEventMask::readable) ||
+                             os::has_mask(ev.mask, os::NetEventMask::hangup) ||
+                             os::has_mask(ev.mask, os::NetEventMask::error)) &&
                             (c.phase == ConnState::Phase::reading_headers ||
                              c.phase == ConnState::Phase::reading_body)) {
                             handle_readable(shard, c);
